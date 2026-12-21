@@ -1,0 +1,11 @@
+h264
+Copyright 2026 The h264 authors
+
+This crate is a new implementation of ITU-T Recommendation H.264 (Advanced video coding for
+generic audiovisual services). The tables in the source (the default scaling lists, and in later
+milestones the CABAC context initialisation values, the VLC tables, the deblocking tables and
+the chroma QP table) come from that Recommendation.
+
+Other decoders are used only as CI-only oracle tools and as design references. No code or
+tables are copied from them. The conformance bitstreams (ITU-T H.264.1) are used only in CI as
+parity inputs; they are downloaded at build time and never committed.
