@@ -1,0 +1,79 @@
+name: parity
+on:
+  pull_request: {}
+  push: { branches: [main] }
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: 'Gates to run, space separated (default: tests/parity/gates)'
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - id: o
+        name: Select gates and check for the oracle
+        env:
+          GATES_IN: ${{ inputs.gates }}
+        run: |
+          gates=$GATES_IN
+          [ -n "$gates" ] || gates=$(cat tests/parity/gates)
+          echo "gates=$gates" >> "$GITHUB_OUTPUT"
+          if [ -f examples/oracle.rs ]; then
+            echo "have=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=no" >> "$GITHUB_OUTPUT"
+            echo "oracle not built yet" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.o.outputs.have == 'yes'
+        name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.o.outputs.have == 'yes'
+        name: Install the Rust toolchain
+        run: rustup toolchain install && rustc --version > /dev/null
+      - if: steps.o.outputs.have == 'yes'
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: parity-data
+          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
+      - if: steps.o.outputs.have == 'yes'
+        id: fetch
+        name: Fetch the conformance streams
+        env: { GATES: "${{ steps.o.outputs.gates }}" }
+        run: sh tests/parity/fetch.sh parity-data "$GATES"
+      - if: always() && steps.o.outputs.have == 'yes' && steps.fetch.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: parity-data
+          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
+      - if: steps.o.outputs.have == 'yes'
+        name: Build the oracle
+        run: cargo build --locked --release --example oracle
+      - if: steps.o.outputs.have == 'yes'
+        name: Run the parity comparison
+        env:
+          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
+          GATES: ${{ steps.o.outputs.gates }}
+        run: sh tests/parity/run.sh parity-data report "$GATES"
+      - if: always() && steps.o.outputs.have == 'yes'
+        run: '[ ! -f report/summary.md ] || cat report/summary.md >> "$GITHUB_STEP_SUMMARY"'
+      - if: always() && steps.o.outputs.have == 'yes'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: parity-report
+          path: report
+          if-no-files-found: ignore
+      - if: steps.o.outputs.have == 'yes'
+        run: exit "$(cat report/status)"
