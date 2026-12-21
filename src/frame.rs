@@ -1,0 +1,267 @@
+//! The picture under construction (coded size, before cropping) and the per-macroblock data
+//! that slice decoding writes and the deblocking filter reads.
+//!
+//! Layout: three 8-bit planes, row-major with `stride[c]` samples per row. Y is
+//! `16 * width_mbs` by `16 * height_mbs` samples; Cb and Cr are `8 * width_mbs` by
+//! `8 * height_mbs` (4:2:0). `mbs` holds one [`MbInfo`] per macroblock in raster order: the
+//! macroblock at address `addr` (CurrMbAddr) is at column `addr % width_mbs`, row
+//! `addr / width_mbs` (6.4.1 for frames). Every buffer is charged to the ledger in
+//! [`Frame::new`] and released when the frame drops.
+
+#![allow(dead_code, reason = "m1a skeleton: read by mb.rs, intra.rs and deblock.rs")]
+
+use crate::error::{Error, Result};
+use crate::ledger::{Held, Ledger};
+use crate::{Info, Picture, Plane};
+
+/// 6.4.3 (Figure 6-10): the upper-left luma sample `(x, y)` of the 4x4 block luma4x4BlkIdx
+/// inside its macroblock. The first four entries are also the chroma 4x4 blocks
+/// chroma4x4BlkIdx 0..=3 of an 8x8 chroma block (6.4.7, 4:2:0).
+pub(crate) const BLK_XY: [(usize, usize); 16] = [
+    (0, 0),
+    (4, 0),
+    (0, 4),
+    (4, 4),
+    (8, 0),
+    (12, 0),
+    (8, 4),
+    (12, 4),
+    (0, 8),
+    (4, 8),
+    (0, 12),
+    (4, 12),
+    (8, 8),
+    (12, 8),
+    (8, 12),
+    (12, 12),
+];
+
+/// 6.4.13.1: luma4x4BlkIdx of the 4x4 block holding luma sample `(x, y)` of a macroblock,
+/// `x` and `y` in 0..16. The inverse of [`BLK_XY`].
+pub(crate) fn blk_at(x: usize, y: usize) -> usize {
+    8 * (y / 8) + 4 * (x / 8) + 2 * ((y % 8) / 4) + (x % 8) / 4
+}
+
+/// How a macroblock was coded, as far as prediction, nC and deblocking need to know.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MbKind {
+    /// Not decoded (yet): not available for prediction or nC, and left alone by the
+    /// deblocking filter.
+    #[default]
+    NotDecoded,
+    /// I_NxN with transform_size_8x8_flag 0 (Intra_4x4).
+    I4x4,
+    /// I_16x16_* (Intra_16x16).
+    I16x16,
+    /// I_PCM.
+    Pcm,
+}
+
+impl MbKind {
+    /// Coded in an intra prediction mode (all M1a kinds).
+    pub(crate) fn is_intra(self) -> bool {
+        matches!(self, Self::I4x4 | Self::I16x16 | Self::Pcm)
+    }
+}
+
+/// What later macroblocks and the deblocking filter need from a decoded macroblock. mb.rs
+/// writes the whole record once the macroblock is decoded; until then it is the Default
+/// (`kind` NotDecoded).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MbInfo {
+    pub kind: MbKind,
+    /// Number of the slice in its picture, 0, 1, ... in decoding order. Two macroblocks are in
+    /// the same slice when this is equal.
+    pub slice: u32,
+    /// qPp / qPq of the luma deblocking filter (8.7.2): QPY of the macroblock, 0 for I_PCM.
+    /// This is not QPY,PRED for the next macroblock: after an I_PCM macroblock that stays the
+    /// QPY before it (mb_qp_delta is inferred 0, 7.4.5); mb.rs keeps it in a local.
+    pub qp_y: u8,
+    /// qPp / qPq of the chroma deblocking filter: QPC of Cb and Cr (8.5.8, Table 8-15)
+    /// derived from `qp_y` (so from 0 for I_PCM) with chroma_qp_index_offset and
+    /// second_chroma_qp_index_offset.
+    pub qp_c: [u8; 2],
+    /// Intra4x4PredMode (0..=8) by luma4x4BlkIdx. Meaningful only when `kind` is I4x4; 8.3.1.1
+    /// uses 2 (DC) for a neighbour of any other kind.
+    pub intra4x4_modes: [u8; 16],
+    /// TotalCoeff(coeff_token) of each 4x4 block, for nC (9.2.1) and later the bS of inter
+    /// edges: luma by luma4x4BlkIdx at 0..16 (the Intra16x16ACLevel block for I16x16; the DC
+    /// block is not counted), Cb by chroma4x4BlkIdx at 16..20, Cr at 20..24 (the AC blocks).
+    /// 0 for a block that was not coded; 16 in every entry for I_PCM.
+    pub total_coeff: [u8; 24],
+    /// disable_deblocking_filter_idc of the slice (0, 1 or 2).
+    pub filter_idc: u8,
+    /// FilterOffsetA = slice_alpha_c0_offset_div2 << 1 of the slice (7.4.3), -12..=12.
+    pub filter_offset_a: i8,
+    /// FilterOffsetB = slice_beta_offset_div2 << 1 of the slice, -12..=12.
+    pub filter_offset_b: i8,
+}
+
+/// The decoded picture under construction, before cropping.
+#[derive(Debug)]
+pub(crate) struct Frame<'l> {
+    /// PicWidthInMbs.
+    pub width_mbs: usize,
+    /// FrameHeightInMbs.
+    pub height_mbs: usize,
+    /// Y, Cb and Cr samples (all 0 at the start).
+    pub planes: [Vec<u8>; 3],
+    /// Samples per row: `16 * width_mbs`, then `8 * width_mbs` for Cb and Cr.
+    pub stride: [usize; 3],
+    /// One record per macroblock, by CurrMbAddr.
+    pub mbs: Vec<MbInfo>,
+    _held: Held<'l>,
+}
+
+/// A vector of `len` copies of `v`, or [`Error::OutOfMemory`].
+fn filled<T: Clone>(len: usize, v: T) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    out.resize(len, v);
+    Ok(out)
+}
+
+impl<'l> Frame<'l> {
+    /// A frame of `width_mbs` x `height_mbs` macroblocks (from the SPS, already checked against
+    /// the limits), charged to `ledger` until it drops.
+    pub(crate) fn new(width_mbs: u32, height_mbs: u32, ledger: &'l Ledger) -> Result<Self> {
+        let (w, h) = (width_mbs as usize, height_mbs as usize);
+        let n = w.checked_mul(h).ok_or(Error::PixelLimit)?;
+        // 256 luma and 2 x 64 chroma samples and one record per macroblock.
+        let per_mb = 384 + size_of::<MbInfo>();
+        let bytes = n.checked_mul(per_mb).ok_or(Error::PixelLimit)?;
+        let held = ledger.charge(bytes)?;
+        let (luma, chroma) = (n * 256, n * 64);
+        Ok(Self {
+            width_mbs: w,
+            height_mbs: h,
+            planes: [filled(luma, 0)?, filled(chroma, 0)?, filled(chroma, 0)?],
+            stride: [16 * w, 8 * w, 8 * w],
+            mbs: filled(n, MbInfo::default())?,
+            _held: held,
+        })
+    }
+
+    /// The macroblock at column `x`, row `y`, or None outside the picture.
+    pub(crate) fn mb(&self, x: usize, y: usize) -> Option<&MbInfo> {
+        if x >= self.width_mbs {
+            return None;
+        }
+        let i = y.checked_mul(self.width_mbs)?.checked_add(x)?;
+        self.mbs.get(i)
+    }
+
+    /// The neighbour at offset `(dx, dy)` of the macroblock at `(x, y)` when it is available in
+    /// the sense of 6.4.8 for a macroblock of slice `slice`: inside the picture, decoded, and in
+    /// the same slice. mbAddrA is `(-1, 0)`, B `(0, -1)`, C `(1, -1)`, D `(-1, -1)` (6.4.9).
+    pub(crate) fn avail(
+        &self,
+        x: usize,
+        y: usize,
+        dx: isize,
+        dy: isize,
+        slice: u32,
+    ) -> Option<&MbInfo> {
+        let nx = x.checked_add_signed(dx)?;
+        let ny = y.checked_add_signed(dy)?;
+        let m = self.mb(nx, ny)?;
+        if m.kind == MbKind::NotDecoded || m.slice != slice {
+            return None;
+        }
+        Some(m)
+    }
+
+    /// Copies the frame cropped to the conformance window (after deblocking) into an output
+    /// picture. `info` is the SPS's [`Info`] (its `width` and `height` are the cropped size),
+    /// `crop` the SPS's left, right, top and bottom crop in luma samples. The copy is charged
+    /// to `ledger` and stays charged: it leaves the call.
+    pub(crate) fn output(
+        &self,
+        info: &Info,
+        crop: [u32; 4],
+        poc: i32,
+        ledger: &Ledger,
+    ) -> Result<Picture> {
+        let [left, _, top, _] = crop;
+        let luma = info.width as usize * info.height as usize;
+        ledger.reserve(luma + luma / 2 + size_of::<Picture>())?;
+        let mut planes = Vec::with_capacity(3);
+        for (c, (src, stride)) in self.planes.iter().zip(self.stride).enumerate() {
+            let sub = if c == 0 { 1 } else { 2 };
+            let w = (info.width / sub) as usize;
+            let h = (info.height / sub) as usize;
+            let x0 = (left / sub) as usize;
+            let y0 = (top / sub) as usize;
+            let mut data = filled(w * h, 0u8)?;
+            for (row, dst) in data.chunks_exact_mut(w.max(1)).enumerate() {
+                let start = (y0 + row) * stride + x0;
+                let Some(line) = src.get(start..start + w) else {
+                    return Err(Error::InvalidData("cropping window"));
+                };
+                dst.copy_from_slice(line);
+            }
+            planes.push(Plane {
+                width: w as u32,
+                height: h as u32,
+                data,
+            });
+        }
+        Ok(Picture {
+            info: info.clone(),
+            planes,
+            poc,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::SMALL;
+
+    #[test]
+    fn block_index_round_trips() {
+        for (i, &(x, y)) in BLK_XY.iter().enumerate() {
+            assert_eq!(blk_at(x, y), i);
+            assert_eq!(blk_at(x + 3, y + 3), i);
+        }
+    }
+
+    #[test]
+    fn frame_is_charged_and_cropped() {
+        let l = Ledger::default();
+        // 2 x 1 macroblocks: 512 + 256 samples and two records.
+        let need = 768 + 2 * size_of::<MbInfo>();
+        l.reset(SMALL + need - 1).unwrap();
+        assert_eq!(Frame::new(2, 1, &l).unwrap_err(), Error::AllocLimit);
+        l.reset(SMALL + need + 4096).unwrap();
+        let mut f = Frame::new(2, 1, &l).unwrap();
+        assert_eq!(f.stride, [32, 16, 16]);
+        for (i, s) in f.planes[0].iter_mut().enumerate() {
+            *s = (i % 251) as u8;
+        }
+        f.mbs[0].kind = MbKind::I16x16;
+        assert!(f.avail(1, 0, -1, 0, 0).is_some());
+        assert!(f.avail(1, 0, -1, 0, 1).is_none());
+        assert!(f.avail(0, 0, -1, 0, 0).is_none());
+        assert!(f.avail(0, 0, 1, 0, 0).is_none());
+        // Crop 2 left, 4 right, 2 top, 0 bottom: 26 x 14 luma, 13 x 7 chroma.
+        let info = Info {
+            width: 26,
+            height: 14,
+            coded_width: 32,
+            coded_height: 16,
+            profile_idc: 66,
+            level_idc: 10,
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        };
+        let p = f.output(&info, [2, 4, 2, 0], 7, &l).unwrap();
+        assert_eq!(p.poc, 7);
+        assert_eq!((p.planes[0].width, p.planes[0].height), (26, 14));
+        assert_eq!(p.planes[0].data.len(), 26 * 14);
+        assert_eq!(p.planes[0].data[0], (2 * 32 + 2) as u8);
+        assert_eq!((p.planes[1].width, p.planes[2].height), (13, 7));
+        assert_eq!(p.planes[2].data.len(), 13 * 7);
+    }
+}

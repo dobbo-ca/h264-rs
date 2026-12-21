@@ -107,6 +107,8 @@ pub(crate) struct SliceHeader {
     pub disable_deblocking_filter_idc: u8,
     pub slice_alpha_c0_offset_div2: i32,
     pub slice_beta_offset_div2: i32,
+    /// Length of the header in bits: slice_data() starts at this bit position of the RBSP.
+    pub header_bits: usize,
 }
 
 /// Parses the slice header in the RBSP of a slice NAL unit (nal_unit_type 1 or 5) against the
@@ -255,6 +257,7 @@ pub(crate) fn parse(
         disable_deblocking_filter_idc,
         slice_alpha_c0_offset_div2,
         slice_beta_offset_div2,
+        header_bits: r.pos(),
     })
 }
 
@@ -460,6 +463,8 @@ pub(crate) mod tests {
         assert_eq!(h.slice_qp, 23);
         assert_eq!(h.disable_deblocking_filter_idc, 1);
         assert_eq!(h.slice_alpha_c0_offset_div2, 0);
+        // 1 + 7 + 1 + 4 + 3 + 6 + 2 + 1 + 3 bits, then slice_data().
+        assert_eq!(h.header_bits, 28);
     }
 
     #[test]

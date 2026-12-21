@@ -1,12 +1,11 @@
 //! H.264 (ITU-T H.264, AVC) decoding under strict resource limits, written from the
 //! Recommendation. The build plan is `docs/design.md`.
 //!
-//! Status: milestone M1a is in progress. NAL units, sequence and picture parameter sets and
-//! slice headers are parsed; slice decoding is not implemented, so [`decode`] returns
-//! [`Error::Unsupported`] once it has parsed the first slice header. Milestone 1 covers
-//! progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO,
-//! other chroma formats, other bit depths, SP/SI slices and data partitioning are rejected
-//! with [`Error::Unsupported`].
+//! Status: milestone M1a is in progress: CAVLC I slices (Intra_4x4, Intra_16x16, I_PCM, the
+//! 4x4 transform, 4x4 scaling lists), deblocking and cropping. P and B slices, CABAC and the 8x8
+//! transform are [`Error::Unsupported`] for now. Milestone 1 covers progressive frames, 8-bit
+//! 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO, other chroma formats, other bit
+//! depths, SP/SI slices and data partitioning are rejected with [`Error::Unsupported`].
 //!
 //! # Resource limits
 //!
@@ -69,21 +68,28 @@
 )]
 
 mod bits;
+mod cavlc;
+mod deblock;
+mod decoder;
 mod error;
+mod frame;
+mod intra;
 mod ledger;
 mod limits;
+mod mb;
 mod nal;
 mod ps;
 mod slice;
+mod transform;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use error::Error;
 pub use limits::Limits;
 
+use decoder::Decoder;
 use error::Result;
 use ledger::Ledger;
-use ps::ParamSets;
 
 /// Decode switches. Default: the deblocking filter on (conforming output).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,51 +169,66 @@ pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
     Err(Error::NoPicture)
 }
 
-/// Decodes an Annex B byte stream into pictures in output order.
+/// Decodes an Annex B byte stream and appends the pictures to `out` in output order. After an
+/// error, the pictures completed before it are still appended (in output order) and the
+/// picture being decoded is dropped.
 ///
-/// Slice decoding is not implemented yet: the parameter sets and the first slice header are
-/// parsed, and then the call returns [`Error::Unsupported`].
-///
-/// Limits enforced: `max_alloc`, `max_width`, `max_height` and `max_pixels`.
+/// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels` and `max_pictures`.
+/// The cancel flag is read before every NAL unit.
 ///
 /// # Errors
 ///
-/// [`Error::NoPicture`] when the stream has no slice; [`Error::Unsupported`] with
-/// `"slice decoding"` at the first slice; [`Error::InvalidData`], the limit errors,
-/// [`Error::OutOfMemory`] and [`Error::Cancelled`].
-pub fn decode(
+/// [`Error::NoPicture`] when the stream has no picture; [`Error::Unsupported`] for P and B
+/// slices, CABAC and transform_8x8_mode_flag (not yet decoded) and the features outside
+/// milestone 1; [`Error::InvalidData`], the limit errors, [`Error::OutOfMemory`] and
+/// [`Error::Cancelled`].
+pub fn decode_into(
     stream: &[u8],
-    _options: &Options,
+    options: &Options,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> Result<Vec<Picture>> {
+    out: &mut Vec<Picture>,
+) -> Result<()> {
     let ledger = Ledger::default();
     ledger.reset(limits.max_alloc)?;
-    let mut sets = ParamSets::default();
+    let before = out.len();
+    let mut dec = Decoder::new(&ledger, limits, options);
+    let fed = feed(&mut dec, stream, cancel);
+    let finished = dec.finish(fed.is_ok(), out);
+    fed?;
+    finished?;
+    if out.len() == before {
+        return Err(Error::NoPicture);
+    }
+    Ok(())
+}
+
+/// Passes every NAL unit of `stream` to `dec`.
+fn feed(dec: &mut Decoder<'_>, stream: &[u8], cancel: &AtomicBool) -> Result<()> {
     for nal in nal::annexb(stream) {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let nal = nal?;
-        match nal.kind {
-            7 => {
-                let (_held, rbsp) = nal::unescape(nal.payload, &ledger)?;
-                sets.set_sps(ps::parse_sps(&rbsp, limits)?, &ledger)?;
-            }
-            8 => {
-                let (_held, rbsp) = nal::unescape(nal.payload, &ledger)?;
-                sets.set_pps(ps::parse_pps(&rbsp)?, &ledger)?;
-            }
-            2..=4 => return Err(Error::Unsupported("data partitioning")),
-            1 | 5 => {
-                let (_held, rbsp) = nal::unescape(nal.payload, &ledger)?;
-                slice::parse(&rbsp, nal.ref_idc, nal.kind, &sets)?;
-                return Err(Error::Unsupported("slice decoding"));
-            }
-            _ => {}
-        }
+        dec.push_nal(&nal?)?;
     }
-    Err(Error::NoPicture)
+    Ok(())
+}
+
+/// Decodes an Annex B byte stream into pictures in output order: [`decode_into`] with a new
+/// vector, without the pictures before an error.
+///
+/// # Errors
+///
+/// Those of [`decode_into`].
+pub fn decode(
+    stream: &[u8],
+    options: &Options,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Vec<Picture>> {
+    let mut out = Vec::new();
+    decode_into(stream, options, limits, cancel, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -256,12 +277,19 @@ mod tests {
     }
 
     #[test]
-    fn decode_stops_at_the_first_slice() {
+    fn a_slice_without_data_is_an_error() {
         let mut s = sps_nal();
         s.extend(pps_nal());
         assert_eq!(run(&s).unwrap_err(), Error::NoPicture);
+        // The IDR slice header is followed by no slice_data(): the picture is dropped and the
+        // error is not NoPicture.
         s.extend(idr_nal());
-        assert_eq!(run(&s).unwrap_err(), Error::Unsupported("slice decoding"));
+        let limits = Limits::default();
+        let none = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let r = decode_into(&s, &Options::default(), &limits, &none, &mut out);
+        assert_ne!(r.unwrap_err(), Error::NoPicture);
+        assert!(out.is_empty());
     }
 
     #[test]
