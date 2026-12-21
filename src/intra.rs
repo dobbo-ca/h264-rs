@@ -273,7 +273,10 @@ fn fill(
 
 /// Vertical (`kind` 0), Horizontal (1) and Plane (3) prediction of an `n` x `n` block; `k` is
 /// 5 for Intra_16x16 (8-124) and 34 for chroma (8-146).
-#[allow(clippy::too_many_arguments, reason = "internal helper shared by two callers")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by two callers"
+)]
 fn directional(
     plane: &mut [u8],
     stride: usize,

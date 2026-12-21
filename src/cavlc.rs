@@ -195,8 +195,7 @@ pub(crate) fn residual_block(r: &mut BitReader<'_>, nc: i32, coeff: &mut [i32]) 
             } else {
                 (-code - 1) >> 1
             };
-            *level = i32::try_from(v)
-                .map_err(|_| Error::InvalidData("level out of range"))?;
+            *level = i32::try_from(v).map_err(|_| Error::InvalidData("level out of range"))?;
             suffix_len = suffix_len.max(1);
             if v.abs() > (3i64 << (suffix_len - 1)) && suffix_len < 6 {
                 suffix_len += 1;

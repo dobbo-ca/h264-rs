@@ -123,14 +123,14 @@ impl<'a> BitReader<'a> {
     /// more_rbsp_data() of 7.2: true when a bit before the rbsp_stop_one_bit (the last 1 bit of
     /// the RBSP) is still to be read.
     pub fn more_rbsp_data(&self) -> bool {
-        let Some(i) = self.data.iter().rposition(|&b| b != 0) else {
-            return false;
-        };
-        let Some(&b) = self.data.get(i) else {
-            return false;
-        };
-        let stop = i * 8 + 7 - b.trailing_zeros() as usize;
-        self.pos < stop
+        self.stop_bit().is_some_and(|s| self.pos < s)
+    }
+
+    /// Bit position of the rbsp_stop_one_bit, or None when the RBSP is all zero.
+    pub fn stop_bit(&self) -> Option<usize> {
+        let i = self.data.iter().rposition(|&b| b != 0)?;
+        let b = *self.data.get(i)?;
+        Some(i * 8 + 7 - b.trailing_zeros() as usize)
     }
 }
 

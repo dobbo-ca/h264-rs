@@ -8,7 +8,10 @@
 //! `addr / width_mbs` (6.4.1 for frames). Every buffer is charged to the ledger in
 //! [`Frame::new`] and released when the frame drops.
 
-#![allow(dead_code, reason = "m1a skeleton: read by mb.rs, intra.rs and deblock.rs")]
+#![allow(
+    dead_code,
+    reason = "m1a skeleton: read by mb.rs, intra.rs and deblock.rs"
+)]
 
 use crate::error::{Error, Result};
 use crate::ledger::{Held, Ledger};

@@ -292,7 +292,10 @@ mod tests {
         step(&mut f, 16, 100, 110);
         deblock_frame(&mut f);
         for row in f.planes[0].chunks(32) {
-            assert_eq!(row[11..21], [100, 100, 101, 103, 104, 106, 108, 109, 110, 110]);
+            assert_eq!(
+                row[11..21],
+                [100, 100, 101, 103, 104, 106, 108, 109, 110, 110]
+            );
             assert!(row[21..].iter().all(|&s| s == 110));
         }
     }

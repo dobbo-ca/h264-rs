@@ -56,11 +56,12 @@ pub(crate) fn decode_slice(
         .filter(|&q| q <= 51)
         .ok_or(Error::InvalidData("slice QP"))?;
     let mut addr = s.header.first_mb_in_slice as usize;
+    let stop = r.stop_bit().unwrap_or(0);
     loop {
         macroblock(r, s, f, addr, &mut qp)?;
         // `macroblock` checked addr < the number of macroblocks.
         addr += 1;
-        if !r.more_rbsp_data() {
+        if r.pos() >= stop {
             return Ok(());
         }
     }
@@ -493,7 +494,9 @@ mod tests {
     }
 
     fn all(p: &Picture, c: usize, v: u8) -> bool {
-        p.planes.get(c).is_some_and(|p| p.data.iter().all(|&s| s == v))
+        p.planes
+            .get(c)
+            .is_some_and(|p| p.data.iter().all(|&s| s == v))
     }
 
     #[test]

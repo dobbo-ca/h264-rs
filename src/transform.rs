@@ -54,7 +54,10 @@ pub(crate) fn chroma_qp(qp_y: u8, offset: i32) -> u8 {
 /// LevelScale4x4 (8.5.9, 8-313) of every 4x4 list of `m`: weightScale4x4 is the list in
 /// raster order (inverse zig-zag of 8.5.6), times normAdjust4x4 (8-314, 8-315). Called once
 /// per picture.
-#[allow(clippy::indexing_slicing, reason = "fixed-size arrays, every index below 16 or 6")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size arrays, every index below 16 or 6"
+)]
 pub(crate) fn level_scale(m: &ScalingMatrix) -> LevelScale {
     let mut out = [[[0; 16]; 6]; 6];
     for (list, scale) in m.l4.iter().zip(out.iter_mut()) {
@@ -129,7 +132,10 @@ pub(crate) fn luma_dc(c: &[i32; 16], qp: u8, ls: &ListScale) -> [i32; 16] {
 /// c = [[c0, c1], [c2, c3]] (8-304), `qp` QP'C of the component, `ls` LevelScale4x4 of its
 /// list (1 for Cb, 2 for Cr). Returns dcC, scaled (8-326), indexed by chroma4x4BlkIdx (0 top
 /// left, 1 top right, 2 bottom left, 3 bottom right).
-#[allow(clippy::indexing_slicing, reason = "fixed-size arrays, every index below 6")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size arrays, every index below 6"
+)]
 pub(crate) fn chroma_dc(c: &[i32; 4], qp: u8, ls: &ListScale) -> [i32; 4] {
     let [c0, c1, c2, c3] = *c;
     let (s0, s1) = (c0.wrapping_add(c1), c0.wrapping_sub(c1));
@@ -150,7 +156,10 @@ pub(crate) fn chroma_dc(c: &[i32; 4], qp: u8, ls: &ListScale) -> [i32; 4] {
 /// Intra16x16ACLevel or ChromaACLevel values at `c[1..]`). `dc`: for Intra_16x16 luma and for
 /// chroma, the already scaled DC from [`luma_dc`] or [`chroma_dc`], stored as d_00 unchanged;
 /// None for Intra_4x4 luma, where c_00 is scaled like the others. Returns d in raster order.
-#[allow(clippy::indexing_slicing, reason = "fixed-size arrays, every index below 16 or 6")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size arrays, every index below 16 or 6"
+)]
 pub(crate) fn dequant_4x4(c: &[i32; 16], dc: Option<i32>, qp: u8, ls: &ListScale) -> [i32; 16] {
     let qp = u32::from(qp.min(51));
     let row = &ls[(qp % 6) as usize];
