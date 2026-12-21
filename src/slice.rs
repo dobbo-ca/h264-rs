@@ -184,10 +184,13 @@ pub(crate) fn parse(
         let [default0, default1] = pps.num_ref_idx_default;
         (n0, n1) = (default0, if is_b { default1 } else { 0 });
         if r.flag()? {
-            n0 = r.ue_max(31, "num_ref_idx_l0_active_minus1")? + 1;
+            n0 = r.ue_max(15, "num_ref_idx_l0_active_minus1")? + 1;
             if is_b {
-                n1 = r.ue_max(31, "num_ref_idx_l1_active_minus1")? + 1;
+                n1 = r.ue_max(15, "num_ref_idx_l1_active_minus1")? + 1;
             }
+        }
+        if n0 > 16 || n1 > 16 {
+            return Err(Error::InvalidData("num_ref_idx_active"));
         }
     }
     let mods0 = if slice_type != SliceType::I {
