@@ -1,0 +1,834 @@
+//! Parameter sets: the sequence parameter set (7.3.2.1.1) with its scaling lists (7.3.2.1.1.1)
+//! and the picture parameter set (7.3.2.2).
+//!
+//! Only what milestone 1 decodes is accepted: profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits,
+//! frame pictures, one slice group. Everything else is `Error::Unsupported`. The VUI is not
+//! parsed: it is the last syntax structure of the SPS, so it is left as trailing data.
+
+#![allow(dead_code, reason = "read by the decoding stages of later milestones")]
+
+use crate::bits::BitReader;
+use crate::error::{Error, Result};
+use crate::ledger::Ledger;
+use crate::limits::Limits;
+use crate::Info;
+
+/// Table 7-3, Default_4x4_Intra, in scan (zig-zag) order as coded in the bitstream.
+#[rustfmt::skip]
+const DEF4_INTRA: [u8; 16] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42];
+/// Table 7-3, Default_4x4_Inter, in scan order.
+#[rustfmt::skip]
+const DEF4_INTER: [u8; 16] = [10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34];
+/// Table 7-4, Default_8x8_Intra, in scan order.
+#[rustfmt::skip]
+const DEF8_INTRA: [u8; 64] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25, 25,
+    25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31,
+    31, 31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+];
+/// Table 7-4, Default_8x8_Inter, in scan order.
+#[rustfmt::skip]
+const DEF8_INTER: [u8; 64] = [
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22, 22,
+    22, 22, 22, 22, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
+    27, 27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+];
+
+/// The scaling lists in force: six 4x4 lists (Y, Cb, Cr intra, then Y, Cb, Cr inter) and two 8x8
+/// lists (Y intra, Y inter), each in scan order. Flat_4x4_16 and Flat_8x8_16 when no matrix is
+/// sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScalingMatrix {
+    pub l4: [[u8; 16]; 6],
+    pub l8: [[u8; 64]; 2],
+}
+
+impl ScalingMatrix {
+    const FLAT: Self = Self {
+        l4: [[16; 16]; 6],
+        l8: [[16; 64]; 2],
+    };
+}
+
+/// A scaling list as coded: its present flag, and then either the list or the
+/// useDefaultScalingMatrixFlag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coded<const N: usize> {
+    /// scaling_list_present_flag is 0: the fall-back rule applies.
+    Absent,
+    /// useDefaultScalingMatrixFlag: the default list of Tables 7-3 and 7-4.
+    Default,
+    List([u8; N]),
+}
+
+/// The coded 4x4 and 8x8 lists of a parameter set.
+type Lists = ([Coded<16>; 6], [Coded<64>; 2]);
+
+/// scaling_list() (7.3.2.1.1.1). `None` is useDefaultScalingMatrixFlag.
+fn scaling_list<const N: usize>(r: &mut BitReader) -> Result<Option<[u8; N]>> {
+    let mut list = [0u8; N];
+    let (mut last, mut next) = (8i32, 8i32);
+    for (j, slot) in list.iter_mut().enumerate() {
+        if next != 0 {
+            let delta = r.se_range(-128, 127, "delta_scale")?;
+            next = (last + delta + 256) % 256;
+            if j == 0 && next == 0 {
+                return Ok(None);
+            }
+        }
+        let v = if next == 0 { last } else { next };
+        *slot = u8::try_from(v).unwrap_or(u8::MAX);
+        last = v;
+    }
+    Ok(Some(list))
+}
+
+fn coded_list<const N: usize>(r: &mut BitReader) -> Result<Coded<N>> {
+    if !r.flag()? {
+        return Ok(Coded::Absent);
+    }
+    Ok(match scaling_list::<N>(r)? {
+        None => Coded::Default,
+        Some(list) => Coded::List(list),
+    })
+}
+
+/// Reads the six 4x4 present flags and lists, then `n8` 8x8 ones (2 in an SPS; 2 or 0 in a PPS,
+/// by transform_8x8_mode_flag). 8x8 lists that are not read stay `Absent`.
+fn read_lists(r: &mut BitReader, n8: usize) -> Result<Lists> {
+    let mut l4 = [Coded::Absent; 6];
+    let mut l8 = [Coded::Absent; 2];
+    for slot in &mut l4 {
+        *slot = coded_list(r)?;
+    }
+    for slot in l8.iter_mut().take(n8) {
+        *slot = coded_list(r)?;
+    }
+    Ok((l4, l8))
+}
+
+/// Resolves coded lists with the fall-back rules of Table 7-2. `seq` is the sequence-level
+/// matrix for rule set B (a PPS under an SPS that sends a matrix); `None` is rule set A. `group`
+/// is the number of lists that share one default and one fall-back start: 3 for the 4x4 lists
+/// (intra Y, Cb, Cr), 1 for the 8x8 lists.
+fn resolve<const N: usize, const M: usize>(
+    coded: &[Coded<N>; M],
+    seq: Option<&[[u8; N]; M]>,
+    group: usize,
+    intra: [u8; N],
+    inter: [u8; N],
+) -> [[u8; N]; M] {
+    let mut out = [[0u8; N]; M];
+    let mut prev = [16u8; N];
+    for (i, (slot, c)) in out.iter_mut().zip(coded).enumerate() {
+        let default = if i < group { intra } else { inter };
+        *slot = match c {
+            Coded::List(list) => *list,
+            Coded::Default => default,
+            Coded::Absent if i.is_multiple_of(group) => {
+                seq.and_then(|s| s.get(i)).copied().unwrap_or(default)
+            }
+            Coded::Absent => prev,
+        };
+        prev = *slot;
+    }
+    out
+}
+
+/// pic_order_cnt_type and its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PocType {
+    /// Type 0.
+    Lsb { log2_max_lsb: u32 },
+    /// Type 1. `offset_for_ref_frame` holds at most 255 entries.
+    Cycle {
+        delta_pic_order_always_zero: bool,
+        offset_for_non_ref_pic: i32,
+        offset_for_top_to_bottom_field: i32,
+        offset_for_ref_frame: Vec<i32>,
+    },
+    /// Type 2.
+    Frame,
+}
+
+/// A sequence parameter set, for the supported subset (frame pictures, 4:2:0, 8 bits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sps {
+    pub id: u8,
+    pub profile_idc: u8,
+    pub level_idc: u8,
+    /// seq_scaling_matrix_present_flag.
+    pub scaling_present: bool,
+    /// The lists in force (rule set A resolved), flat when none is sent.
+    pub scaling: ScalingMatrix,
+    /// log2_max_frame_num_minus4 + 4, at most 16.
+    pub log2_max_frame_num: u32,
+    pub poc: PocType,
+    pub max_num_ref_frames: u32,
+    pub gaps_in_frame_num_allowed: bool,
+    pub width_mbs: u32,
+    pub height_mbs: u32,
+    pub direct_8x8_inference: bool,
+    /// Frame cropping in luma samples: left, right, top, bottom.
+    pub crop: [u32; 4],
+}
+
+impl Sps {
+    pub(crate) fn info(&self) -> Info {
+        let coded_width = self.width_mbs.saturating_mul(16);
+        let coded_height = self.height_mbs.saturating_mul(16);
+        let [left, right, top, bottom] = self.crop;
+        Info {
+            width: coded_width.saturating_sub(left).saturating_sub(right),
+            height: coded_height.saturating_sub(top).saturating_sub(bottom),
+            coded_width,
+            coded_height,
+            profile_idc: self.profile_idc,
+            level_idc: self.level_idc,
+            // Nothing else is accepted.
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        }
+    }
+}
+
+/// A crop offset in chroma units (2 luma samples each, for 4:2:0) as luma samples.
+fn crop_samples(units: u64) -> Result<u32> {
+    u32::try_from(units * 2).map_err(|_| Error::InvalidData("frame cropping"))
+}
+
+/// Parses seq_parameter_set_data() (7.3.2.1.1) from the RBSP of an SPS NAL unit and checks the
+/// ranges of 7.4.2.1.1 and the picture size against `limits`.
+pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
+    let mut r = BitReader::new(rbsp);
+    let profile_idc = r.byte()?;
+    if !matches!(profile_idc, 66 | 77 | 88 | 100) {
+        return Err(Error::Unsupported("profile_idc"));
+    }
+    r.u(8)?; // constraint_set0..5_flag, reserved_zero_2bits
+    let level_idc = r.byte()?;
+    let id = r.ue_u8(31, "seq_parameter_set_id")?;
+
+    let mut scaling_present = false;
+    let mut scaling = ScalingMatrix::FLAT;
+    if profile_idc == 100 {
+        if r.ue_max(3, "chroma_format_idc")? != 1 {
+            return Err(Error::Unsupported("chroma_format_idc"));
+        }
+        let luma = r.ue_max(6, "bit_depth_luma_minus8")?;
+        let chroma = r.ue_max(6, "bit_depth_chroma_minus8")?;
+        if luma != 0 || chroma != 0 {
+            return Err(Error::Unsupported("bit depth"));
+        }
+        if r.flag()? {
+            return Err(Error::InvalidData("qpprime_y_zero_transform_bypass_flag"));
+        }
+        scaling_present = r.flag()?;
+        if scaling_present {
+            let (l4, l8) = read_lists(&mut r, 2)?;
+            scaling = ScalingMatrix {
+                l4: resolve(&l4, None, 3, DEF4_INTRA, DEF4_INTER),
+                l8: resolve(&l8, None, 1, DEF8_INTRA, DEF8_INTER),
+            };
+        }
+    }
+
+    let log2_max_frame_num = r.ue_max(12, "log2_max_frame_num_minus4")? + 4;
+    let poc = match r.ue_max(2, "pic_order_cnt_type")? {
+        0 => PocType::Lsb {
+            log2_max_lsb: r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")? + 4,
+        },
+        1 => {
+            let delta_pic_order_always_zero = r.flag()?;
+            let offset_for_non_ref_pic = r.se()?;
+            let offset_for_top_to_bottom_field = r.se()?;
+            let n = r.ue_max(255, "num_ref_frames_in_pic_order_cnt_cycle")?;
+            // At most 255 entries: bounded by the syntax, covered by `ledger::SMALL`.
+            let mut offset_for_ref_frame = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                offset_for_ref_frame.push(r.se()?);
+            }
+            PocType::Cycle {
+                delta_pic_order_always_zero,
+                offset_for_non_ref_pic,
+                offset_for_top_to_bottom_field,
+                offset_for_ref_frame,
+            }
+        }
+        _ => PocType::Frame,
+    };
+    let max_num_ref_frames = r.ue_max(16, "max_num_ref_frames")?;
+    let gaps_in_frame_num_allowed = r.flag()?;
+    let width_mbs = u64::from(r.ue()?) + 1;
+    let height_mbs = u64::from(r.ue()?) + 1;
+    if !r.flag()? {
+        return Err(Error::Unsupported("interlace"));
+    }
+    let direct_8x8_inference = r.flag()?;
+
+    let (width, height) = (width_mbs * 16, height_mbs * 16);
+    if width > u64::from(limits.max_width) {
+        return Err(Error::WidthLimit);
+    }
+    if height > u64::from(limits.max_height) {
+        return Err(Error::HeightLimit);
+    }
+    let pixels = width.checked_mul(height);
+    if pixels.is_none_or(|p| p > limits.max_pixels) {
+        return Err(Error::PixelLimit);
+    }
+
+    let mut crop = [0u32; 4];
+    if r.flag()? {
+        // 7.4.2.1.1: CropUnitX and CropUnitY are 2 for 4:2:0 frames, and at least one sample
+        // must be left.
+        let left = u64::from(r.ue()?);
+        let right = u64::from(r.ue()?);
+        let top = u64::from(r.ue()?);
+        let bottom = u64::from(r.ue()?);
+        if left + right + 1 > width / 2 || top + bottom + 1 > height / 2 {
+            return Err(Error::InvalidData("frame cropping"));
+        }
+        crop = [
+            crop_samples(left)?,
+            crop_samples(right)?,
+            crop_samples(top)?,
+            crop_samples(bottom)?,
+        ];
+    }
+    // vui_parameters_present_flag and the VUI follow; they are not needed.
+
+    Ok(Sps {
+        id,
+        profile_idc,
+        level_idc,
+        scaling_present,
+        scaling,
+        log2_max_frame_num,
+        poc,
+        max_num_ref_frames,
+        gaps_in_frame_num_allowed,
+        width_mbs: u32::try_from(width_mbs).map_err(|_| Error::WidthLimit)?,
+        height_mbs: u32::try_from(height_mbs).map_err(|_| Error::HeightLimit)?,
+        direct_8x8_inference,
+        crop,
+    })
+}
+
+/// A picture parameter set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pps {
+    pub id: u8,
+    pub sps_id: u8,
+    /// entropy_coding_mode_flag: true is CABAC.
+    pub cabac: bool,
+    pub bottom_field_pic_order_in_frame_present: bool,
+    /// num_ref_idx_l0_default_active_minus1 + 1 and the same for list 1.
+    pub num_ref_idx_default: [u32; 2],
+    pub weighted_pred: bool,
+    pub weighted_bipred_idc: u8,
+    /// 26 + pic_init_qp_minus26.
+    pub pic_init_qp: i32,
+    /// 26 + pic_init_qs_minus26.
+    pub pic_init_qs: i32,
+    pub chroma_qp_index_offset: i32,
+    /// Equal to `chroma_qp_index_offset` when the PPS does not carry it.
+    pub second_chroma_qp_index_offset: i32,
+    pub deblocking_filter_control_present: bool,
+    pub constrained_intra_pred: bool,
+    pub redundant_pic_cnt_present: bool,
+    pub transform_8x8_mode: bool,
+    /// The lists of pic_scaling_matrix_present_flag = 1, to be resolved against the SPS.
+    scaling: Option<Lists>,
+}
+
+impl Pps {
+    /// The scaling lists in force for this PPS under `sps` (7.4.2.2): the SPS lists when the PPS
+    /// sends none, otherwise the PPS lists with fall-back rule set B when the SPS sends a
+    /// matrix, set A when it does not.
+    pub(crate) fn scaling_matrix(&self, sps: &Sps) -> ScalingMatrix {
+        let Some((c4, c8)) = &self.scaling else {
+            return sps.scaling;
+        };
+        let seq = sps.scaling_present.then_some(&sps.scaling);
+        ScalingMatrix {
+            l4: resolve(c4, seq.map(|s| &s.l4), 3, DEF4_INTRA, DEF4_INTER),
+            l8: resolve(c8, seq.map(|s| &s.l8), 1, DEF8_INTRA, DEF8_INTER),
+        }
+    }
+}
+
+/// Parses pic_parameter_set_rbsp() (7.3.2.2) from the RBSP of a PPS NAL unit and checks the
+/// ranges of 7.4.2.2. A PPS that does not carry the High profile fields (transform_8x8_mode_flag,
+/// pic_scaling_matrix, second_chroma_qp_index_offset) gets their inferred values.
+pub(crate) fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
+    let mut r = BitReader::new(rbsp);
+    let id = r.ue_u8(255, "pic_parameter_set_id")?;
+    let sps_id = r.ue_u8(31, "seq_parameter_set_id")?;
+    let cabac = r.flag()?;
+    let bottom_field_pic_order_in_frame_present = r.flag()?;
+    if r.ue_max(7, "num_slice_groups_minus1")? > 0 {
+        return Err(Error::Unsupported("FMO"));
+    }
+    let num_ref_idx_default = [
+        r.ue_max(31, "num_ref_idx_l0_default_active_minus1")? + 1,
+        r.ue_max(31, "num_ref_idx_l1_default_active_minus1")? + 1,
+    ];
+    let weighted_pred = r.flag()?;
+    let weighted_bipred_idc = r.u(2)? as u8;
+    if weighted_bipred_idc == 3 {
+        return Err(Error::InvalidData("weighted_bipred_idc"));
+    }
+    let pic_init_qp = 26 + r.se_range(-26, 25, "pic_init_qp_minus26")?;
+    let pic_init_qs = 26 + r.se_range(-26, 25, "pic_init_qs_minus26")?;
+    let chroma_qp_index_offset = r.se_range(-12, 12, "chroma_qp_index_offset")?;
+    let deblocking_filter_control_present = r.flag()?;
+    let constrained_intra_pred = r.flag()?;
+    let redundant_pic_cnt_present = r.flag()?;
+    let mut transform_8x8_mode = false;
+    let mut scaling = None;
+    let mut second_chroma_qp_index_offset = chroma_qp_index_offset;
+    if r.more_rbsp_data() {
+        transform_8x8_mode = r.flag()?;
+        if r.flag()? {
+            let n8 = if transform_8x8_mode { 2 } else { 0 };
+            scaling = Some(read_lists(&mut r, n8)?);
+        }
+        second_chroma_qp_index_offset = r.se_range(-12, 12, "second_chroma_qp_index_offset")?;
+    }
+    Ok(Pps {
+        id,
+        sps_id,
+        cabac,
+        bottom_field_pic_order_in_frame_present,
+        num_ref_idx_default,
+        weighted_pred,
+        weighted_bipred_idc,
+        pic_init_qp,
+        pic_init_qs,
+        chroma_qp_index_offset,
+        second_chroma_qp_index_offset,
+        deblocking_filter_control_present,
+        constrained_intra_pred,
+        redundant_pic_cnt_present,
+        transform_8x8_mode,
+        scaling,
+    })
+}
+
+/// The parameter sets received so far, by id. Each stored set is charged to the ledger.
+pub(crate) struct ParamSets {
+    sps: [Option<Box<Sps>>; 32],
+    pps: [Option<Box<Pps>>; 256],
+}
+
+impl Default for ParamSets {
+    fn default() -> Self {
+        Self {
+            sps: std::array::from_fn(|_| None),
+            pps: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+/// Stores `v` in `slot`, charging one `T` for an empty slot (a replacement has the same size).
+fn put<T>(slot: &mut Option<Box<T>>, v: T, ledger: &Ledger) -> Result<()> {
+    if slot.is_none() {
+        ledger.reserve(size_of::<T>())?;
+    }
+    *slot = Some(Box::new(v));
+    Ok(())
+}
+
+impl ParamSets {
+    pub(crate) fn set_sps(&mut self, sps: Sps, ledger: &Ledger) -> Result<()> {
+        let slot = self
+            .sps
+            .get_mut(usize::from(sps.id))
+            .ok_or(Error::InvalidData("seq_parameter_set_id"))?;
+        put(slot, sps, ledger)
+    }
+
+    pub(crate) fn set_pps(&mut self, pps: Pps, ledger: &Ledger) -> Result<()> {
+        let slot = self
+            .pps
+            .get_mut(usize::from(pps.id))
+            .ok_or(Error::InvalidData("pic_parameter_set_id"))?;
+        put(slot, pps, ledger)
+    }
+
+    pub(crate) fn sps(&self, id: u8) -> Option<&Sps> {
+        self.sps.get(usize::from(id))?.as_deref()
+    }
+
+    pub(crate) fn pps(&self, id: u8) -> Option<&Pps> {
+        self.pps.get(usize::from(id))?.as_deref()
+    }
+}
+
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::bits::BitWriter;
+    use crate::ledger::SMALL;
+
+    /// An SPS RBSP, id 3, level 40, frame_num of 4 bits, 2 reference frames. `poc_type` 0 has
+    /// a 6-bit lsb; type 1 has the cycle [1, -2, 5]. `scaling` writes what follows the
+    /// qpprime_y_zero_transform_bypass_flag (profile 100 only), starting with
+    /// seq_scaling_matrix_present_flag.
+    pub(crate) fn sps_rbsp(
+        profile: u32,
+        poc_type: u32,
+        size_mbs: (u32, u32),
+        frame_mbs_only: bool,
+        crop: Option<[u32; 4]>,
+        scaling: impl FnOnce(&mut BitWriter),
+    ) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(8, profile);
+        w.u(8, 0);
+        w.u(8, 40);
+        w.ue(3);
+        if profile == 100 {
+            w.ue(1); // chroma_format_idc
+            w.ue(0);
+            w.ue(0);
+            w.flag(false);
+            scaling(&mut w);
+        }
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(poc_type);
+        match poc_type {
+            0 => w.ue(2),
+            1 => {
+                w.flag(false);
+                w.se(-3);
+                w.se(4);
+                w.ue(3);
+                for v in [1, -2, 5] {
+                    w.se(v);
+                }
+            }
+            _ => {}
+        }
+        w.ue(2); // max_num_ref_frames
+        w.flag(false);
+        w.ue(size_mbs.0 - 1);
+        w.ue(size_mbs.1 - 1);
+        w.flag(frame_mbs_only);
+        if !frame_mbs_only {
+            w.flag(false);
+        }
+        w.flag(true); // direct_8x8_inference_flag
+        match crop {
+            Some(c) => {
+                w.flag(true);
+                for v in c {
+                    w.ue(v);
+                }
+            }
+            None => w.flag(false),
+        }
+        w.flag(false); // vui_parameters_present_flag
+        w.finish()
+    }
+
+    /// A PPS RBSP: 3 reference indices by default for list 0, pic_init_qp 23, chroma offset 2,
+    /// deblocking control present. `tail` writes what follows redundant_pic_cnt_present_flag.
+    pub(crate) fn pps_rbsp(
+        ids: (u32, u32),
+        cabac: bool,
+        slice_groups_minus1: u32,
+        weighted_pred: bool,
+        tail: impl FnOnce(&mut BitWriter),
+    ) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(ids.0);
+        w.ue(ids.1);
+        w.flag(cabac);
+        w.flag(false);
+        w.ue(slice_groups_minus1);
+        w.ue(2);
+        w.ue(0);
+        w.flag(weighted_pred);
+        w.u(2, 0);
+        w.se(-3);
+        w.se(0);
+        w.se(2);
+        w.flag(true);
+        w.flag(false);
+        w.flag(false);
+        tail(&mut w);
+        w.finish()
+    }
+
+    /// Writes the delta_scale values of a list that starts with `vals`.
+    fn put_list(w: &mut BitWriter, vals: &[u8]) {
+        let mut last = 8i32;
+        for &v in vals {
+            w.se((i32::from(v) - last + 128).rem_euclid(256) - 128);
+            last = i32::from(v);
+        }
+    }
+
+    /// seq_scaling_matrix_present_flag and its lists: 0 is [20, 24, 24, ...], 1 absent, 2 uses
+    /// the default, 3 to 5 absent, 6 is 1..=64, 7 absent.
+    fn seq_matrix(w: &mut BitWriter) {
+        w.flag(true);
+        w.flag(true);
+        put_list(w, &[20, 24]);
+        w.se(-24);
+        w.flag(false);
+        w.flag(true);
+        w.se(-8);
+        for _ in 0..3 {
+            w.flag(false);
+        }
+        w.flag(true);
+        put_list(w, &ramp());
+        w.flag(false);
+    }
+
+    fn ramp() -> [u8; 64] {
+        let mut a = [0u8; 64];
+        for (v, slot) in (1u8..).zip(a.iter_mut()) {
+            *slot = v;
+        }
+        a
+    }
+
+    fn no_matrix(w: &mut BitWriter) {
+        w.flag(false);
+    }
+
+    fn parse(rbsp: &[u8]) -> Result<Sps> {
+        parse_sps(rbsp, &Limits::default())
+    }
+
+    /// A baseline SPS of the given size in macroblocks.
+    fn baseline(size_mbs: (u32, u32), crop: Option<[u32; 4]>) -> Vec<u8> {
+        sps_rbsp(66, 0, size_mbs, true, crop, no_matrix)
+    }
+
+    #[test]
+    fn baseline_sps() {
+        let sps = parse(&baseline((11, 9), None)).unwrap();
+        assert_eq!((sps.id, sps.profile_idc, sps.level_idc), (3, 66, 40));
+        assert_eq!(sps.log2_max_frame_num, 4);
+        assert_eq!(sps.poc, PocType::Lsb { log2_max_lsb: 6 });
+        assert_eq!(sps.max_num_ref_frames, 2);
+        assert!(sps.direct_8x8_inference);
+        assert!(!sps.gaps_in_frame_num_allowed);
+        assert!(!sps.scaling_present);
+        assert_eq!(sps.scaling, ScalingMatrix::FLAT);
+        assert_eq!(sps.crop, [0; 4]);
+        let want = Info {
+            width: 176,
+            height: 144,
+            coded_width: 176,
+            coded_height: 144,
+            profile_idc: 66,
+            level_idc: 40,
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        };
+        assert_eq!(sps.info(), want);
+    }
+
+    #[test]
+    fn poc_types() {
+        let sps = parse(&sps_rbsp(77, 1, (11, 9), true, None, no_matrix)).unwrap();
+        let want = PocType::Cycle {
+            delta_pic_order_always_zero: false,
+            offset_for_non_ref_pic: -3,
+            offset_for_top_to_bottom_field: 4,
+            offset_for_ref_frame: vec![1, -2, 5],
+        };
+        assert_eq!(sps.poc, want);
+        let sps = parse(&sps_rbsp(88, 2, (11, 9), true, None, no_matrix)).unwrap();
+        assert_eq!(sps.poc, PocType::Frame);
+    }
+
+    #[test]
+    fn cropping() {
+        let rbsp = sps_rbsp(100, 0, (120, 68), true, Some([0, 0, 0, 4]), no_matrix);
+        let sps = parse(&rbsp).unwrap();
+        assert_eq!(sps.crop, [0, 0, 0, 8]);
+        let info = sps.info();
+        assert_eq!((info.coded_width, info.coded_height), (1920, 1088));
+        assert_eq!((info.width, info.height), (1920, 1080));
+        // Two columns are left: 176 - 2 * 43 - 2 * 44.
+        let sps = parse(&baseline((11, 9), Some([43, 44, 0, 0]))).unwrap();
+        assert_eq!(sps.info().width, 2);
+        // No column is left.
+        let bad = baseline((11, 9), Some([44, 44, 0, 0]));
+        let err = parse(&bad).unwrap_err();
+        assert_eq!(err, Error::InvalidData("frame cropping"));
+    }
+
+    #[test]
+    fn scaling_lists_with_fall_back_rule_a() {
+        let sps = parse(&sps_rbsp(100, 0, (11, 9), true, None, seq_matrix)).unwrap();
+        assert!(sps.scaling_present);
+        let mut list0 = [24u8; 16];
+        list0[0] = 20;
+        let l4 = sps.scaling.l4;
+        assert_eq!(l4[0], list0);
+        // Absent and not the first of its group: the previous list.
+        assert_eq!(l4[1], list0);
+        // useDefaultScalingMatrixFlag.
+        assert_eq!(l4[2], DEF4_INTRA);
+        // Absent, first of the inter group: the rule set A default.
+        assert_eq!(l4[3], DEF4_INTER);
+        assert_eq!(l4[4], DEF4_INTER);
+        assert_eq!(l4[5], DEF4_INTER);
+        assert_eq!(sps.scaling.l8[0], ramp());
+        assert_eq!(sps.scaling.l8[1], DEF8_INTER);
+    }
+
+    #[test]
+    fn default_tables_have_the_spec_ends() {
+        assert_eq!((DEF4_INTRA[0], DEF4_INTRA[15]), (6, 42));
+        assert_eq!((DEF4_INTER[0], DEF4_INTER[15]), (10, 34));
+        assert_eq!((DEF8_INTRA[0], DEF8_INTRA[63]), (6, 42));
+        assert_eq!((DEF8_INTER[0], DEF8_INTER[63]), (9, 35));
+    }
+
+    #[test]
+    fn sps_rejections() {
+        let high = sps_rbsp(110, 0, (11, 9), true, None, no_matrix);
+        let err = parse(&high).unwrap_err();
+        assert_eq!(err, Error::Unsupported("profile_idc"));
+        let interlace = sps_rbsp(77, 0, (11, 9), false, None, no_matrix);
+        let err = parse(&interlace).unwrap_err();
+        assert_eq!(err, Error::Unsupported("interlace"));
+        let good = baseline((11, 9), None);
+        assert!(parse(good.get(..4).unwrap()).is_err());
+    }
+
+    #[test]
+    fn sps_limits() {
+        let good = baseline((11, 9), None);
+        let lim = Limits::default();
+        let narrow = Limits {
+            max_width: 175,
+            ..lim
+        };
+        assert_eq!(parse_sps(&good, &narrow).unwrap_err(), Error::WidthLimit);
+        let short = Limits {
+            max_height: 143,
+            ..lim
+        };
+        assert_eq!(parse_sps(&good, &short).unwrap_err(), Error::HeightLimit);
+        let few = Limits {
+            max_pixels: 176 * 144 - 1,
+            ..lim
+        };
+        assert_eq!(parse_sps(&good, &few).unwrap_err(), Error::PixelLimit);
+        // Exactly at the limits is accepted.
+        let exact = Limits {
+            max_width: 176,
+            max_height: 144,
+            max_pixels: 176 * 144,
+            ..lim
+        };
+        assert!(parse_sps(&good, &exact).is_ok());
+    }
+
+    #[test]
+    fn pps_fields() {
+        let sps = parse(&baseline((11, 9), None)).unwrap();
+        let pps = parse_pps(&pps_rbsp((7, 3), true, 0, true, |_| {})).unwrap();
+        assert_eq!((pps.id, pps.sps_id), (7, 3));
+        assert!(pps.cabac && pps.weighted_pred);
+        assert!(pps.deblocking_filter_control_present);
+        assert!(!pps.constrained_intra_pred);
+        assert!(!pps.redundant_pic_cnt_present);
+        assert_eq!(pps.num_ref_idx_default, [3, 1]);
+        assert_eq!(pps.weighted_bipred_idc, 0);
+        assert_eq!((pps.pic_init_qp, pps.pic_init_qs), (23, 26));
+        assert_eq!(pps.chroma_qp_index_offset, 2);
+        assert_eq!(pps.second_chroma_qp_index_offset, 2);
+        assert!(!pps.transform_8x8_mode);
+        assert_eq!(pps.scaling_matrix(&sps), sps.scaling);
+
+        let high = |w: &mut BitWriter| {
+            w.flag(true); // transform_8x8_mode_flag
+            w.flag(false); // pic_scaling_matrix_present_flag
+            w.se(-5);
+        };
+        let pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, high)).unwrap();
+        assert!(pps.transform_8x8_mode && !pps.cabac);
+        assert_eq!(pps.second_chroma_qp_index_offset, -5);
+    }
+
+    #[test]
+    fn pps_rejections() {
+        let fmo = pps_rbsp((0, 3), false, 1, false, |_| {});
+        assert_eq!(parse_pps(&fmo).unwrap_err(), Error::Unsupported("FMO"));
+        let bad_sps = pps_rbsp((0, 32), false, 0, false, |_| {});
+        let err = parse_pps(&bad_sps).unwrap_err();
+        assert_eq!(err, Error::InvalidData("seq_parameter_set_id"));
+        let good = pps_rbsp((0, 3), false, 0, false, |_| {});
+        assert!(parse_pps(good.get(..3).unwrap()).is_err());
+    }
+
+    #[test]
+    fn pps_scaling_lists_use_rule_a_or_b() {
+        let pic = |w: &mut BitWriter| {
+            w.flag(true); // transform_8x8_mode_flag
+            w.flag(true); // pic_scaling_matrix_present_flag
+            w.flag(true);
+            put_list(w, &[30]);
+            w.se(-30); // list 0 is [30, 30, ...]
+            for _ in 0..7 {
+                w.flag(false);
+            }
+            w.se(1);
+        };
+        let pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, pic)).unwrap();
+        assert_eq!(pps.second_chroma_qp_index_offset, 1);
+
+        // The SPS sends a matrix: rule set B, absent first lists come from the SPS.
+        let seq = sps_rbsp(100, 0, (11, 9), true, None, seq_matrix);
+        let seq = parse(&seq).unwrap();
+        let m = pps.scaling_matrix(&seq);
+        assert_eq!(m.l4[0], [30; 16]);
+        assert_eq!(m.l4[1], [30; 16]);
+        assert_eq!(m.l4[2], [30; 16]);
+        assert_eq!(m.l4[3], DEF4_INTER);
+        assert_eq!(m.l8, seq.scaling.l8);
+
+        // The SPS sends none: rule set A, absent first lists are the defaults.
+        let base = parse(&baseline((11, 9), None)).unwrap();
+        let m = pps.scaling_matrix(&base);
+        assert_eq!(m.l4[0], [30; 16]);
+        assert_eq!(m.l4[3], DEF4_INTER);
+        assert_eq!(m.l8, [DEF8_INTRA, DEF8_INTER]);
+    }
+
+    #[test]
+    fn param_sets_are_charged_once_per_slot() {
+        let sps = parse(&baseline((11, 9), None)).unwrap();
+        let pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        let ledger = Ledger::default();
+        let budget = SMALL + size_of::<Sps>() + size_of::<Pps>();
+        ledger.reset(budget).unwrap();
+        let mut sets = ParamSets::default();
+        assert!(sets.sps(3).is_none() && sets.pps(0).is_none());
+        sets.set_sps(sps.clone(), &ledger).unwrap();
+        sets.set_pps(pps.clone(), &ledger).unwrap();
+        // Replacing a set costs nothing more.
+        sets.set_sps(sps.clone(), &ledger).unwrap();
+        assert_eq!(sets.sps(3), Some(&sps));
+        assert_eq!(sets.pps(0), Some(&pps));
+        // Another id does not fit the budget.
+        let mut other = sps.clone();
+        other.id = 4;
+        let err = sets.set_sps(other, &ledger).unwrap_err();
+        assert_eq!(err, Error::AllocLimit);
+        assert!(sets.sps(4).is_none());
+        assert!(sets.sps(200).is_none());
+    }
+}
