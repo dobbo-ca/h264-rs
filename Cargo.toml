@@ -1,0 +1,18 @@
+[package]
+name = "h264"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+description = "H.264 (AVC) decoder with strict resource limits, written from the ITU-T H.264 Recommendation."
+publish = false
+exclude = ["tests/fuzz", "tests/parity"]
+
+[dependencies]
+
+# The tests decode whole streams; keep them fast enough under `cargo test`.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+codegen-units = 1
