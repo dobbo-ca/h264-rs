@@ -7,11 +7,11 @@
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
 
+use crate::Info;
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::limits::Limits;
-use crate::Info;
 
 /// Table 7-3, Default_4x4_Intra, in scan (zig-zag) order as coded in the bitstream.
 #[rustfmt::skip]
@@ -465,7 +465,6 @@ impl ParamSets {
         self.pps.get(usize::from(id))?.as_deref()
     }
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {

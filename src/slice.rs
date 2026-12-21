@@ -375,7 +375,8 @@ pub(crate) mod tests {
         let pps = pps_rbsp((0, 3), cabac, 0, weighted_pred, |_| {});
         let mut sets = ParamSets::default();
         let limits = crate::Limits::default();
-        sets.set_sps(parse_sps(&sps, &limits).unwrap(), &ledger).unwrap();
+        sets.set_sps(parse_sps(&sps, &limits).unwrap(), &ledger)
+            .unwrap();
         sets.set_pps(parse_pps(&pps).unwrap(), &ledger).unwrap();
         sets
     }
