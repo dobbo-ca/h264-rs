@@ -203,8 +203,8 @@ pub(crate) fn parse(
     } else {
         Vec::new()
     };
-    let explicit = (pps.weighted_pred && slice_type == SliceType::P)
-        || (pps.weighted_bipred_idc == 1 && is_b);
+    let explicit =
+        (pps.weighted_pred && slice_type == SliceType::P) || (pps.weighted_bipred_idc == 1 && is_b);
     let pred_weights = if explicit {
         Some(pred_weight_table(&mut r, [n0, n1])?)
     } else {

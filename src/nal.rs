@@ -90,14 +90,20 @@ impl<'a> Iterator for AnnexB<'a> {
 
 /// Splits data made of NAL units, each preceded by a big-endian length of `len_size` bytes
 /// (1, 2 or 4), as in the AVC sample format of ISO/IEC 14496-15.
-#[allow(dead_code, reason = "input of the container entry points, not wired up yet")]
+#[allow(
+    dead_code,
+    reason = "input of the container entry points, not wired up yet"
+)]
 pub(crate) struct LengthPrefixed<'a> {
     data: &'a [u8],
     len_size: usize,
     done: bool,
 }
 
-#[allow(dead_code, reason = "input of the container entry points, not wired up yet")]
+#[allow(
+    dead_code,
+    reason = "input of the container entry points, not wired up yet"
+)]
 pub(crate) fn length_prefixed(data: &[u8], len_size: usize) -> LengthPrefixed<'_> {
     LengthPrefixed {
         data,
