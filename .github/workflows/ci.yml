@@ -19,5 +19,8 @@ jobs:
           path: target
           key: target-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # fmt, clippy and test all run, so one CI run shows every failure.
+      - if: success() || failure()
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: success() || failure()
+        run: cargo test --locked

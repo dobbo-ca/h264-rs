@@ -88,6 +88,37 @@ impl<'a> BitReader<'a> {
         Ok(v)
     }
 
+    /// The next `n` bits (`n <= 32`, more is read as 32) as an unsigned number, without
+    /// consuming them. Bits past the end of the data read as 0, so a VLC table lookup can peek
+    /// its longest code length near the end of a slice and then [`BitReader::skip`] only the
+    /// matched length (which fails when that length is past the end).
+    pub fn peek(&self, n: u32) -> u32 {
+        let mut v = 0u64;
+        for i in 0..n.min(32) as usize {
+            let p = self.pos.saturating_add(i);
+            let b = self
+                .data
+                .get(p >> 3)
+                .map_or(0, |b| (b >> (7 - (p & 7))) & 1);
+            v = (v << 1) | u64::from(b);
+        }
+        v as u32
+    }
+
+    /// Consumes `n` bits.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        if n > self.bits_left() {
+            return Err(TRUNCATED);
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    /// The bit position from the start of the data. `pos() % 8 == 0` is byte_aligned() of 7.2.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
     pub fn bits_left(&self) -> usize {
         self.data.len().saturating_mul(8).saturating_sub(self.pos)
     }
@@ -95,14 +126,14 @@ impl<'a> BitReader<'a> {
     /// more_rbsp_data() of 7.2: true when a bit before the rbsp_stop_one_bit (the last 1 bit of
     /// the RBSP) is still to be read.
     pub fn more_rbsp_data(&self) -> bool {
-        let Some(i) = self.data.iter().rposition(|&b| b != 0) else {
-            return false;
-        };
-        let Some(&b) = self.data.get(i) else {
-            return false;
-        };
-        let stop = i * 8 + 7 - b.trailing_zeros() as usize;
-        self.pos < stop
+        self.stop_bit().is_some_and(|s| self.pos < s)
+    }
+
+    /// Bit position of the rbsp_stop_one_bit, or None when the RBSP is all zero.
+    pub fn stop_bit(&self) -> Option<usize> {
+        let i = self.data.iter().rposition(|&b| b != 0)?;
+        let b = *self.data.get(i)?;
+        Some(i * 8 + 7 - b.trailing_zeros() as usize)
     }
 }
 
@@ -277,5 +308,20 @@ mod tests {
         // No 1 bit at all.
         assert!(!BitReader::new(&[0, 0]).more_rbsp_data());
         assert!(!BitReader::new(&[]).more_rbsp_data());
+    }
+
+    #[test]
+    fn peek_skip_pos() {
+        let mut r = BitReader::new(&[0b1011_0000]);
+        assert_eq!(r.peek(3), 0b101);
+        // Bits past the end read as 0.
+        assert_eq!(r.peek(12), 0b1011_0000_0000);
+        r.skip(2).unwrap();
+        assert_eq!(r.pos(), 2);
+        assert_eq!(r.peek(2), 0b11);
+        assert_eq!(r.skip(7).unwrap_err(), Error::InvalidData("truncated"));
+        r.skip(6).unwrap();
+        assert_eq!(r.bits_left(), 0);
+        assert_eq!(r.peek(32), 0);
     }
 }

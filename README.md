@@ -3,10 +3,9 @@
 A pure-Rust H.264 (AVC) decoder with strict resource limits. It is written from the ITU-T H.264
 Recommendation, has no dependencies and forbids `unsafe` code.
 
-Status: M1a in progress. The crate parses NAL units, sequence and picture parameter sets (with
-scaling lists) and slice headers. Slice decoding is not implemented yet: `decode` returns
-`Error::Unsupported("slice decoding")` once it has parsed the first slice header. The plan and
-the milestones are in `docs/design.md`.
+Status: M1a: CAVLC intra decoding. I slices (Intra_4x4, Intra_16x16, I_PCM, the 4x4 transform,
+4x4 scaling lists), deblocking and cropping are decoded. P and B slices, CABAC and the 8x8
+transform return `Error::Unsupported`. The plan and the milestones are in `docs/design.md`.
 
 Scope of milestone 1: progressive frames, 8-bit 4:2:0, profiles 66, 77, 88 and 100, CAVLC and
 CABAC. Interlace, FMO/ASO, other chroma formats, other bit depths, SP/SI slices and data
