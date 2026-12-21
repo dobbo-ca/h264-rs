@@ -147,7 +147,7 @@ pub(crate) fn unescape<'l>(payload: &[u8], ledger: &'l Ledger) -> Result<(Held<'
             zeros = 0;
             continue;
         }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
         out.push(b);
     }
     Ok((held, out))
@@ -164,7 +164,7 @@ pub(crate) fn escape(rbsp: &[u8]) -> Vec<u8> {
             zeros = 0;
         }
         out.push(b);
-        zeros = if b == 0 { zeros + 1 } else { 0 };
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
     }
     out
 }
@@ -230,8 +230,7 @@ mod tests {
         let s = [
             7, 7, // junk before the first start code
             0, 0, 1, 0x67, 0x11, // 3-byte start code, SPS
-            0, 0, 0, 1, 0x68, 0x22, 0x33, 0,
-            0, // 4-byte start code, PPS, trailing zeros
+            0, 0, 0, 1, 0x68, 0x22, 0x33, 0, 0, // 4-byte start code, PPS, trailing zeros
             0, 0, 1, // empty NAL
             0, 0, 1, 0x65, 0x55, // IDR slice, ends the stream
         ];
