@@ -96,7 +96,10 @@ impl<'a> BitReader<'a> {
         let mut v = 0u64;
         for i in 0..n.min(32) as usize {
             let p = self.pos.saturating_add(i);
-            let b = self.data.get(p >> 3).map_or(0, |b| (b >> (7 - (p & 7))) & 1);
+            let b = self
+                .data
+                .get(p >> 3)
+                .map_or(0, |b| (b >> (7 - (p & 7))) & 1);
             v = (v << 1) | u64::from(b);
         }
         v as u32
