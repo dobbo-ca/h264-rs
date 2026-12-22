@@ -372,13 +372,7 @@ fn clip(v: i32) -> u8 {
 
 /// Writes the rows of an `N` x `N` block at `(x0, y0)`; samples past the end of `plane` are
 /// left alone.
-fn put<const N: usize>(
-    plane: &mut [u8],
-    stride: usize,
-    x0: usize,
-    y0: usize,
-    rows: &[[u8; N]; N],
-) {
+fn put<const N: usize>(plane: &mut [u8], stride: usize, x0: usize, y0: usize, rows: &[[u8; N]; N]) {
     for (y, row) in rows.iter().enumerate() {
         let at = (y0 + y).saturating_mul(stride).saturating_add(x0);
         let Some(rest) = plane.get_mut(at..) else {
