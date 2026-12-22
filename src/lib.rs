@@ -93,7 +93,10 @@ mod poc;
 mod ps;
 mod reflist;
 #[allow(unsafe_code)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no kernel dispatches on the tier yet"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no kernel dispatches on the tier yet")
+)]
 mod simd;
 mod slice;
 mod transform;
