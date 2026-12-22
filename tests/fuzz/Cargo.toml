@@ -27,3 +27,10 @@ path = "fuzz_targets/nal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tiers"
+path = "fuzz_targets/tiers.rs"
+test = false
+doc = false
+bench = false

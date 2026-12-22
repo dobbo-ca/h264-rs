@@ -10,6 +10,10 @@ exclude = ["tests/fuzz", "tests/parity"]
 
 [dependencies]
 
+# cargo-fuzz builds with `--cfg fuzzing`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 # The tests decode whole streams; keep them fast enough under `cargo test`.
 [profile.dev]
 opt-level = 1
