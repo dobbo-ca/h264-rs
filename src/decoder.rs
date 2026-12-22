@@ -19,6 +19,7 @@ use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
 use crate::{Info, Limits, Options, Picture, deblock, mb, reflist};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// The slice header fields that 7.4.1.2.4 compares to find the first slice of a new picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +114,8 @@ impl Decoder {
     /// Decodes one NAL unit. After an error in this NAL's own work the picture under
     /// construction is dropped (the pictures finished before it are kept) and the decoder stays
     /// usable. An error finishing the previous picture does not discard this NAL.
-    pub(crate) fn push_nal(&mut self, nal: &Nal<'_>) -> Result<()> {
-        self.push(nal)
+    pub(crate) fn push_nal(&mut self, nal: &Nal<'_>, cancel: &AtomicBool) -> Result<()> {
+        self.push(nal, cancel)
     }
 
     /// Drops the picture under construction, if any.
@@ -140,7 +141,7 @@ impl Decoder {
         r.and(flushed)
     }
 
-    fn push(&mut self, nal: &Nal<'_>) -> Result<()> {
+    fn push(&mut self, nal: &Nal<'_>, cancel: &AtomicBool) -> Result<()> {
         // 7.4.1.2.3: SEI, SPS, PPS, access unit delimiter, end of sequence and end of stream
         // follow the last slice of a picture.
         let finished = if (6..=11).contains(&nal.kind) {
@@ -149,7 +150,7 @@ impl Decoder {
             Ok(())
         };
         let r = match nal.kind {
-            1 | 5 => return self.slice(nal),
+            1 | 5 => return self.slice(nal, cancel),
             2..=4 => Err(Error::Unsupported("data partitioning")),
             7 => {
                 let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
@@ -168,16 +169,21 @@ impl Decoder {
 
     /// Decodes a slice. A failure of its own work drops the picture under construction; a
     /// failure finishing the previous picture is reported after the slice was decoded.
-    fn slice(&mut self, nal: &Nal<'_>) -> Result<()> {
+    fn slice(&mut self, nal: &Nal<'_>, cancel: &AtomicBool) -> Result<()> {
         let mut finished = Ok(());
-        let r = self.slice_work(nal, &mut finished);
+        let r = self.slice_work(nal, cancel, &mut finished);
         if r.is_err() {
             self.drop_picture();
         }
         r.and(finished)
     }
 
-    fn slice_work(&mut self, nal: &Nal<'_>, finished: &mut Result<()>) -> Result<()> {
+    fn slice_work(
+        &mut self,
+        nal: &Nal<'_>,
+        cancel: &AtomicBool,
+        finished: &mut Result<()>,
+    ) -> Result<()> {
         let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
         let h = slice::parse(&rbsp, nal.ref_idc, nal.kind, &self.sets)?;
         if h.redundant_pic_cnt > 0 {
@@ -219,7 +225,7 @@ impl Decoder {
             poc: cur.poc,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
-        mb::decode_slice(&mut r, &ctx, &mut cur.frame)?;
+        mb::decode_slice(&mut r, &ctx, &mut cur.frame, cancel)?;
         cur.slices = cur.slices.saturating_add(1);
         Ok(())
     }

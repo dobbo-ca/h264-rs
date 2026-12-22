@@ -174,6 +174,10 @@ impl Dpb {
             bit_depth: 8,
         };
         let mut unused = (prev + 1) % max;
+        // The window holds at most 16 frames, so only the end of a long gap can stay in the DPB.
+        if (cur - unused).rem_euclid(max) > 32 {
+            unused = (cur - 32).rem_euclid(max);
+        }
         while unused != cur {
             let n = u32::try_from(unused).map_err(|_| Error::InvalidData("frame_num"))?;
             self.sliding_window(n, max, max_num_ref_frames)?;
@@ -817,6 +821,17 @@ pub(crate) mod tests {
         d.frame_num_gap(5, 4, 2, &mut out).unwrap();
         let frame_nums: Vec<u32> = d.entries.iter().map(|e| e.frame_num).collect();
         assert_eq!(frame_nums, [3, 4]);
+    }
+
+    #[test]
+    fn a_long_gap_is_cut_to_its_end() {
+        let mut d = built(vec![ent(1, Marking::Short)]);
+        d.prev_ref_frame_num = 1;
+        let mut out = OutQueue::new();
+        d.frame_num_gap(60000, 16, 2, &mut out).unwrap();
+        let frame_nums: Vec<u32> = d.entries.iter().map(|e| e.frame_num).collect();
+        assert_eq!(frame_nums, [59998, 59999]);
+        assert_eq!(d.prev_ref_frame_num, 59999);
     }
 
     #[test]

@@ -17,8 +17,8 @@ lower it, one with longer videos can raise it.
 
 ## Other counters on a long stream
 
-- `frame_num` wraps modulo `MaxFrameNum` (8.2.4.1, 8.2.5.2); the gap process is bounded by
-  `MaxFrameNum` (at most 65536) frames per picture.
+- `frame_num` wraps modulo `MaxFrameNum` (8.2.4.1, 8.2.5.2); the gap process does at most
+  32 steps per picture.
 - The picture order count state is 64-bit; `PicOrderCnt` itself is 32-bit as the Recommendation
   requires, and a value outside it is `Error::InvalidData`. An IDR picture or mmco5 restarts it.
 - The picture count and the slice number saturate.

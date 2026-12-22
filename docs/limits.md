@@ -10,7 +10,8 @@ There is no unlimited entry point: every call takes a `Limits`.
 | `max_pixels` | `1 << 28` | coded width x height, when the SPS is parsed | `PixelLimit` |
 | `max_pictures` | `1 << 20` | at the first slice of each picture, over the decoder's life | `PictureLimit` |
 
-The cancel flag is not a `Limits` field. It is read before every NAL unit (`Cancelled`).
+The cancel flag is not a `Limits` field. It is read before every NAL unit and every
+macroblock (`Cancelled`).
 
 ## What is charged against `max_alloc`
 

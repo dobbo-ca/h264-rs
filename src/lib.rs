@@ -26,7 +26,7 @@
 //! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
 //! [`Decoder`] with [`Decoder::next_picture`] is released then; pictures of [`decode_into`]
 //! count until it returns). The decode entry points read the cancel flag before every NAL
-//! unit; when it is set the call returns [`Error::Cancelled`].
+//! unit and every macroblock; when it is set the call returns [`Error::Cancelled`].
 //!
 //! ```
 //! use h264::{Error, Limits, Options};
@@ -216,7 +216,7 @@ impl Decoder {
 
     /// Decodes one NAL unit: the bytes from the NAL header on, without a start code or length
     /// prefix, still escaped (emulation prevention bytes in place). The cancel flag is read
-    /// first.
+    /// first and before every macroblock.
     ///
     /// # Errors
     ///
@@ -228,7 +228,7 @@ impl Decoder {
             return Err(Error::Cancelled);
         }
         let nal = nal::header(nal)?;
-        self.inner.push_nal(&nal)
+        self.inner.push_nal(&nal, cancel)
     }
 
     /// Drops the picture being decoded, if any, for a caller that gives up on it after an
@@ -264,7 +264,7 @@ impl Decoder {
 /// picture being decoded is dropped.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels` and `max_pictures`.
-/// The cancel flag is read before every NAL unit.
+/// The cancel flag is read before every NAL unit and every macroblock.
 ///
 /// # Errors
 ///
@@ -304,7 +304,7 @@ fn feed(dec: &mut decoder::Decoder, stream: &[u8], cancel: &AtomicBool) -> Resul
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        dec.push_nal(&nal?)?;
+        dec.push_nal(&nal?, cancel)?;
     }
     Ok(())
 }
