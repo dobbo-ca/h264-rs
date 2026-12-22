@@ -1,7 +1,8 @@
 //! slice_data() (7.3.4) and macroblock_layer() (7.3.5) of CAVLC and CABAC I, P and B slices
 //! (the two entropy decoders sit behind [`Ent`]; the macroblock flow exists once): mb_skip_run
 //! or mb_skip_flag with P_Skip and B_Skip (8.4.1.1, 8.4.1.2), mb_type (Tables 7-11, 7-13, 7-14),
-//! I_PCM samples, mb_pred() intra modes (7.3.5.1) with the Intra4x4PredMode prediction of 8.3.1.1,
+//! I_PCM samples, mb_pred() intra modes (7.3.5.1) with the Intra4x4PredMode prediction of 8.3.1.1
+//! and Intra8x8PredMode of 8.3.2.1, transform_size_8x8_flag (7.3.5),
 //! mb_pred() / sub_mb_pred() motion of P and B macroblocks (ref_idx_lX te(v), mvd_lX, mv = mvp +
 //! mvd with [`mvpred`], direct prediction, then [`mc::predict_bi`]), intra_chroma_pred_mode,
 //! coded_block_pattern me(v) (9.1.2, Table 9-4),
@@ -10,12 +11,14 @@
 //!
 //! Reconstruction order inside a macroblock: luma, then Cb, then Cr. Intra_4x4 goes block by
 //! block in luma4x4BlkIdx order: predict ([`intra::pred_4x4`]) then add the residual of that
-//! block, because the next block predicts from it. Intra_16x16 predicts the whole 16x16 first,
+//! block, because the next block predicts from it; Intra_8x8 does the same per 8x8 block
+//! ([`intra::pred_8x8`]). Intra_16x16 predicts the whole 16x16 first,
 //! then adds the 16 residual blocks; chroma likewise per component (8x8 prediction, then 4
 //! blocks). The deblocking filter runs later on the whole picture, so prediction always reads
 //! unfiltered samples.
 //!
 //! [`intra::pred_4x4`]: crate::intra::pred_4x4
+//! [`intra::pred_8x8`]: crate::intra::pred_8x8
 
 use crate::bits::BitReader;
 use crate::cabac::Cabac;
@@ -28,7 +31,7 @@ use crate::mc;
 use crate::mvpred;
 use crate::ps::Pps;
 use crate::slice::{SliceHeader, SliceType};
-use crate::transform::{self, LevelScale, ListScale};
+use crate::transform::{self, LevelScale, LevelScale8, ListScale, ListScale8};
 use crate::weight;
 
 /// What the macroblock layer needs from its slice and picture.
@@ -46,6 +49,9 @@ pub(crate) struct SliceCtx<'a> {
     /// LevelScale4x4 of the picture's scaling matrix: lists 0, 1, 2 (Y, Cb, Cr) for intra
     /// macroblocks, 3, 4, 5 for inter macroblocks.
     pub scale: &'a LevelScale,
+    /// LevelScale8x8 of the picture's scaling matrix (8.5.9): `[0]` for Intra_8x8, `[1]` for
+    /// inter macroblocks with transform_size_8x8_flag.
+    pub scale8: &'a LevelScale8,
     /// RefPicList0 of a P or B slice after modification (8.2.4), exactly
     /// `num_ref_idx_active[0]` entries; empty for an I slice. None is "no reference picture" or
     /// a "non-existing" frame (8.2.5.2): a macroblock that uses it is [`Error::InvalidData`].
@@ -300,8 +306,16 @@ impl Ent<'_, '_> {
         }
     }
 
+    /// transform_size_8x8_flag (7.4.5).
+    fn transform_8x8(&mut self, nb: Nb<'_>) -> Result<bool> {
+        match self {
+            Self::Vlc(r) => r.flag(),
+            Self::Cabac(c, _) => cabac_mb::transform_size_8x8_flag(c, nb),
+        }
+    }
+
     /// residual() of a macroblock of `kind`; `a` and `b` are the left and upper macroblocks
-    /// when available.
+    /// when available, `t8` is transform_size_8x8_flag.
     fn residual(
         &mut self,
         i16: bool,
@@ -309,10 +323,11 @@ impl Ent<'_, '_> {
         cbp: (u8, u8),
         a: Option<&MbInfo>,
         b: Option<&MbInfo>,
+        t8: bool,
     ) -> Result<Residual> {
         match self {
-            Self::Vlc(r) => read_residual(r, i16, cbp, a, b),
-            Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, Nb { a, b }),
+            Self::Vlc(r) => read_residual(r, i16, cbp, a, b, t8),
+            Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, Nb { a, b }, t8),
         }
     }
 }
@@ -333,7 +348,8 @@ const CBP_INTER: [u8; 48] = [
 enum Luma {
     /// Inter: the prediction is already in the frame; the residual uses the inter lists.
     Inter,
-    /// Intra_4x4 with Intra4x4PredMode by luma4x4BlkIdx.
+    /// I_NxN with Intra4x4PredMode by luma4x4BlkIdx; with transform_size_8x8_flag (Intra_8x8)
+    /// every entry holds Intra8x8PredMode[luma4x4BlkIdx / 4].
     Nxn([u8; 16]),
     /// Intra_16x16 with its prediction mode.
     I16(u8),
@@ -347,16 +363,19 @@ struct Mb {
     qp_c: [u8; 2],
     nb: Neighbours,
     luma: Luma,
+    /// transform_size_8x8_flag.
+    t8: bool,
     chroma_mode: u8,
     cbp_c: u8,
 }
 
 /// The levels of one macroblock, in scan order, and the TotalCoeff of each block.
-#[derive(Default)]
 struct Residual {
     luma_dc: [i32; 16],
     /// By luma4x4BlkIdx; for Intra_16x16 the AC levels sit at 1..16.
     luma: [[i32; 16]; 16],
+    /// By luma8x8BlkIdx, in 8x8 zig-zag scan order; used with transform_size_8x8_flag.
+    luma8: [[i32; 64]; 4],
     chroma_dc: [[i32; 4]; 2],
     /// By component then chroma4x4BlkIdx, AC levels at 1..16.
     chroma_ac: [[[i32; 16]; 4]; 2],
@@ -364,6 +383,21 @@ struct Residual {
     tc: [u8; 24],
     /// `MbInfo::cbf` (CABAC only).
     cbf: u32,
+}
+
+// Not derived: arrays of 64 have no Default.
+impl Default for Residual {
+    fn default() -> Self {
+        Self {
+            luma_dc: [0; 16],
+            luma: [[0; 16]; 16],
+            luma8: [[0; 64]; 4],
+            chroma_dc: [[0; 4]; 2],
+            chroma_ac: [[[0; 16]; 4]; 2],
+            tc: [0; 24],
+            cbf: 0,
+        }
+    }
 }
 
 /// One macroblock_layer() (7.3.5) at `addr`: parse, reconstruct, record.
@@ -412,9 +446,15 @@ fn macroblock(
             .is_some_and(|m| usable(cip, m)),
     };
     let i16 = mb_type != 0;
+    // 7.3.5: for I_NxN the flag comes before mb_pred().
+    let t8 = !i16 && s.pps.transform_8x8_mode && e.transform_8x8(cnb)?;
     let mut modes = [0u8; 16];
     if !i16 {
-        for (blk, &(bx, by)) in BLK_XY.iter().enumerate() {
+        // One mode per 4x4 block, or per 8x8 block (8.3.2.1), stored in all four of its
+        // entries. The neighbour reads below then serve both: at x = -1 and y = -1 they land on
+        // 4x4 blocks 4 * luma8x8BlkIdxN + 1 and + 2 (8-72).
+        let n = if t8 { 4 } else { 1 };
+        for (blk, &(bx, by)) in BLK_XY.iter().enumerate().step_by(n) {
             let left = match bx.checked_sub(1) {
                 Some(x) => modes.get(blk_at(x, by)).copied(),
                 None => neighbour_mode(ia.as_ref(), 15, by),
@@ -426,8 +466,8 @@ fn macroblock(
             // 8.3.1.1: dcPredModePredictedFlag when a neighbour is unavailable.
             let pred = left.zip(above).map_or(2, |(l, u)| l.min(u));
             let mode = e.intra_mode(pred)?;
-            if let Some(m) = modes.get_mut(blk) {
-                *m = mode;
+            if let Some(m) = modes.get_mut(blk..blk + n) {
+                m.fill(mode);
             }
         }
     }
@@ -441,7 +481,7 @@ fn macroblock(
     };
     qp_delta(e, qp, i16 || cbp_l != 0 || cbp_c != 0)?;
     let kind = if i16 { MbKind::I16x16 } else { MbKind::I4x4 };
-    let res = e.residual(i16, kind, (cbp_l, cbp_c), a.as_ref(), b.as_ref())?;
+    let res = e.residual(i16, kind, (cbp_l, cbp_c), a.as_ref(), b.as_ref(), t8)?;
     let qp_c = chroma_qps(s, *qp);
     let m = Mb {
         x: mb_x,
@@ -454,11 +494,13 @@ fn macroblock(
         } else {
             Luma::Nxn(modes)
         },
+        t8,
         chroma_mode,
         cbp_c,
     };
-    reconstruct(f, s.scale, &m, &res)?;
+    reconstruct(f, s.scale, s.scale8, &m, &res)?;
     let info = MbInfo {
+        transform_8x8: t8,
         intra4x4_modes: modes,
         total_coeff: res.tc,
         cbp: cbp_l | (cbp_c << 4),
@@ -892,6 +934,8 @@ fn inter_mb(
         _ => (3, 0, 0),
     };
     let mut parts = Parts::default();
+    // noSubMbPartSizeLessThan8x8Flag (7.3.5).
+    let mut no_sub_8x8 = true;
     if shape == 3 {
         // P_8x8, P_8x8ref0, B_8x8; B_Direct_16x16 (mb_type 0) is four B_Direct_8x8 sub-blocks
         // without a sub_mb_type.
@@ -901,6 +945,13 @@ fn inter_mb(
                 *t = e.sub_mb_type(is_b)?;
             }
         }
+        // B_Direct_8x8 (B sub_mb_type 0) splits below 8x8 without direct_8x8_inference; B
+        // 1..=3 and P 0 are whole 8x8 blocks. B_Direct_16x16 has `sub` 0, which gives its rule.
+        no_sub_8x8 = sub.iter().all(|&t| match (is_b, t) {
+            (true, 0) => s.direct_8x8_inference,
+            (true, t) => t <= 3,
+            (false, t) => t == 0,
+        });
         sub_parts(&mut parts, is_b, sub);
     } else {
         let rects: &[Rect] = match shape {
@@ -968,9 +1019,18 @@ fn inter_mb(
     }
     derive(s, f, &mut cur, pos, parts.as_slice())?;
     let cbp = e.cbp(false, nb)?;
+    let t8 = cbp & 15 != 0 && s.pps.transform_8x8_mode && no_sub_8x8 && e.transform_8x8(nb)?;
+    cur.transform_8x8 = t8;
     qp_delta(e, qp, cbp != 0)?;
     let kind = MbKind::Inter;
-    let res = e.residual(false, kind, (cbp & 15, cbp >> 4), a.as_ref(), b.as_ref())?;
+    let res = e.residual(
+        false,
+        kind,
+        (cbp & 15, cbp >> 4),
+        a.as_ref(),
+        b.as_ref(),
+        t8,
+    )?;
     let qp_c = chroma_qps(s, *qp);
     let mb = Mb {
         x: pos.0,
@@ -979,10 +1039,11 @@ fn inter_mb(
         qp_c,
         nb: Neighbours::default(),
         luma: Luma::Inter,
+        t8,
         chroma_mode: 0,
         cbp_c: cbp >> 4,
     };
-    reconstruct(f, s.scale, &mb, &res)?;
+    reconstruct(f, s.scale, s.scale8, &mb, &res)?;
     let info = MbInfo {
         total_coeff: res.tc,
         cbp,
@@ -1055,13 +1116,16 @@ fn pcm(
 }
 
 /// residual() (7.3.5.3) of an Intra macroblock with the coded_block_pattern `(luma, chroma)`;
-/// `a` and `b` are the left and upper macroblocks when available (for nC).
+/// `a` and `b` are the left and upper macroblocks when available (for nC). With `t8`
+/// (transform_size_8x8_flag) the four 4x4 blocks of each 8x8 block are also interleaved into
+/// `luma8` (7.3.5.3.1); nC and `tc` stay per 4x4 block.
 fn read_residual(
     r: &mut BitReader<'_>,
     i16: bool,
     (cbp_l, cbp_c): (u8, u8),
     a: Option<&MbInfo>,
     b: Option<&MbInfo>,
+    t8: bool,
 ) -> Result<Residual> {
     let mut res = Residual::default();
     if i16 {
@@ -1080,6 +1144,15 @@ fn read_residual(
         };
         if let Some(c) = res.tc.get_mut(blk) {
             *c = t;
+        }
+    }
+    if t8 {
+        // level8x8[i8x8][4 * i + i4x4] = level4x4[4 * i8x8 + i4x4][i].
+        for (lv8, four) in res.luma8.iter_mut().zip(res.luma.chunks(4)) {
+            for (i, v) in lv8.iter_mut().enumerate() {
+                let lv4 = four.get(i % 4).and_then(|l| l.get(i / 4));
+                *v = lv4.copied().unwrap_or(0);
+            }
         }
     }
     if cbp_c != 0 {
@@ -1103,13 +1176,15 @@ fn read_residual(
 
 /// residual() of a CABAC macroblock of `kind` (I4x4, I16x16 or Inter) with the
 /// coded_block_pattern `(luma, chroma)`. `cur` is the record cabac_mb reads for the blocks of
-/// this macroblock decoded so far (kind, cbp, cbf).
+/// this macroblock decoded so far (kind, cbp, cbf). With `t8` (transform_size_8x8_flag) luma is
+/// one Luma8x8 block per set cbp bit, and its count goes to all four of its `tc` entries.
 fn read_residual_cabac(
     c: &mut Cabac<'_>,
     i16: bool,
     kind: MbKind,
     (cbp_l, cbp_c): (u8, u8),
     nb: Nb<'_>,
+    t8: bool,
 ) -> Result<Residual> {
     let mut res = Residual::default();
     let mut cur = MbInfo {
@@ -1120,8 +1195,18 @@ fn read_residual_cabac(
     if i16 {
         cabac_block(c, nb, &mut cur, Block::LumaDc, &mut res.luma_dc)?;
     }
+    // Only one of the two loops runs.
+    for (b8, lv) in res.luma8.iter_mut().enumerate() {
+        if !t8 || (cbp_l >> b8) & 1 == 0 {
+            continue;
+        }
+        let t = cabac_block(c, nb, &mut cur, Block::Luma8x8(b8), lv)?;
+        if let Some(n) = res.tc.get_mut(4 * b8..4 * b8 + 4) {
+            n.fill(t);
+        }
+    }
     for (blk, lv) in res.luma.iter_mut().enumerate() {
-        if (cbp_l >> (blk / 4)) & 1 == 0 {
+        if t8 || (cbp_l >> (blk / 4)) & 1 == 0 {
             continue;
         }
         let t = if i16 {
@@ -1240,14 +1325,54 @@ fn add_block(
     transform::idct_add(plane, stride, x, y, &d);
 }
 
+/// Dequantises the 8x8 block `lv` and adds it to the prediction at `(x, y)`.
+fn add_block8(
+    plane: &mut [u8],
+    stride: usize,
+    (x, y): (usize, usize),
+    lv: &[i32; 64],
+    qp: u8,
+    ls: &ListScale8,
+) {
+    let d = transform::dequant_8x8(lv, qp, ls);
+    transform::idct8_add(plane, stride, x, y, &d);
+}
+
 /// Predicts and reconstructs the macroblock into the frame (8.3, 8.5).
-fn reconstruct(f: &mut Frame, scale: &LevelScale, m: &Mb, res: &Residual) -> Result<()> {
+fn reconstruct(
+    f: &mut Frame,
+    scale: &LevelScale,
+    scale8: &LevelScale8,
+    m: &Mb,
+    res: &Residual,
+) -> Result<()> {
     let [sy, sc, _] = f.stride;
     let [py, pcb, pcr] = &mut f.planes;
     let tc = |i: usize| res.tc.get(i).copied().unwrap_or(0);
+    // Whether the 8x8 block `b8` has a non-zero level.
+    let coded8 = |b8: usize| (4 * b8..4 * b8 + 4).any(|i| tc(i) != 0);
     let (lx, ly) = (16 * m.x, 16 * m.y);
+    // The upper-left sample of the 8x8 block `b8` (luma8x8BlkIdx) in the frame.
+    let at8 = |b8: usize| (lx + 8 * (b8 % 2), ly + 8 * (b8 / 2));
     let inter = matches!(m.luma, Luma::Inter);
     match &m.luma {
+        Luma::Inter if m.t8 => {
+            for (b8, lv) in res.luma8.iter().enumerate() {
+                if coded8(b8) {
+                    add_block8(py, sy, at8(b8), lv, m.qp, &scale8[1]);
+                }
+            }
+        }
+        Luma::Nxn(modes) if m.t8 => {
+            // Block by block: the next one predicts from this one's reconstruction.
+            for (b8, lv) in res.luma8.iter().enumerate() {
+                let mode = modes.get(4 * b8).copied().unwrap_or(2);
+                intra::pred_8x8(py, sy, m.x, m.y, b8, mode, m.nb)?;
+                if coded8(b8) {
+                    add_block8(py, sy, at8(b8), lv, m.qp, &scale8[0]);
+                }
+            }
+        }
         Luma::Inter => {
             // The prediction is in the frame already (8.4.2); only the residual is added.
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
@@ -1609,6 +1734,7 @@ mod tests {
             pps: &pps,
             slice_num: 0,
             scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
             refs,
             refs_l1: &[],
             poc: 0,
@@ -1795,6 +1921,7 @@ mod tests {
             pps: &pps,
             slice_num: 0,
             scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
             refs,
             refs_l1: &[],
             poc: 0,
@@ -1962,6 +2089,18 @@ mod tests {
         tweak: impl FnOnce(&mut Pps, &mut SliceHeader),
         data: impl FnOnce(&mut BitWriter),
     ) -> Result<()> {
+        run_inter_inference(f, ty, true, lists, tweak, data)
+    }
+
+    /// [`run_inter`] with the given direct_8x8_inference_flag.
+    fn run_inter_inference(
+        f: &mut Frame,
+        ty: SliceType,
+        direct_8x8_inference: bool,
+        lists: [&[Option<RefPic<'_>>]; 2],
+        tweak: impl FnOnce(&mut Pps, &mut SliceHeader),
+        data: impl FnOnce(&mut BitWriter),
+    ) -> Result<()> {
         let mut pps = crate::ps::parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
         let mut header = p_header(lists[0].len() as u32);
         header.slice_type = ty;
@@ -1980,10 +2119,11 @@ mod tests {
             pps: &pps,
             slice_num: 0,
             scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
             refs: lists[0],
             refs_l1: lists[1],
             poc: 0,
-            direct_8x8_inference: true,
+            direct_8x8_inference,
         };
         decode_slice(&mut BitReader::new(&bytes), &s, f)
     }
@@ -2281,6 +2421,7 @@ mod tests {
             pps: &pps,
             slice_num: 0,
             scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
             refs: lists[0],
             refs_l1: lists[1],
             poc: 0,
@@ -2321,5 +2462,223 @@ mod tests {
         assert_eq!(cur.mbs[1].ref_idx_l1, [0; 4]);
         let st = cur.stride[0];
         assert_eq!((cur.planes[0][3], cur.planes[0][st - 1]), (60, 80));
+    }
+
+    fn with_8x8(pps: &mut Pps, _: &mut SliceHeader) {
+        pps.transform_8x8_mode = true;
+    }
+
+    /// Decodes the CAVLC I slice data written by `data` into `f` with transform_8x8_mode_flag
+    /// 1, starting at macroblock `first_mb`.
+    fn run_i8(f: &mut Frame, first_mb: u32, data: impl FnOnce(&mut BitWriter)) -> Result<()> {
+        let tweak = |pps: &mut Pps, h: &mut SliceHeader| {
+            pps.transform_8x8_mode = true;
+            h.first_mb_in_slice = first_mb;
+        };
+        run_inter(f, SliceType::I, [&[], &[]], tweak, data)
+    }
+
+    /// A decoded macroblock of slice 0 with the given intra modes.
+    fn intra_mb(kind: MbKind, transform_8x8: bool, intra4x4_modes: [u8; 16]) -> MbInfo {
+        MbInfo {
+            kind,
+            transform_8x8,
+            intra4x4_modes,
+            ..MbInfo::default()
+        }
+    }
+
+    #[test]
+    fn i8x8_dc_without_residual_is_flat() {
+        let mut cur = frame(1, 1);
+        run_i8(&mut cur, 0, |w| {
+            w.ue(0); // I_NxN
+            w.flag(true); // transform_size_8x8_flag
+            for _ in 0..4 {
+                w.flag(true); // prev_intra8x8_pred_mode_flag
+            }
+            w.ue(0); // intra_chroma_pred_mode
+            w.ue(3); // coded_block_pattern 0
+        })
+        .unwrap();
+        assert!(cur.planes.iter().all(|p| p.iter().all(|&v| v == 128)));
+        let m = &cur.mbs[0];
+        assert_eq!((m.kind, m.transform_8x8), (MbKind::I4x4, true));
+        assert_eq!(m.intra4x4_modes, [2; 16]);
+        assert_eq!(m.total_coeff, [0; 24]);
+    }
+
+    #[test]
+    fn i8x8_mode_prediction_from_4x4_and_8x8_neighbours() {
+        // The left macroblock is Intra_4x4: A of 8x8 blocks 0 and 2 is its 4x4 blocks 5, 13.
+        let mut left = [7; 16];
+        left[5] = 1;
+        left[13] = 1;
+        // The upper one is Intra_8x8 with modes 5 and 3 in its 8x8 blocks 2 and 3.
+        let mut up = [7; 16];
+        up[8..12].fill(5);
+        up[12..].fill(3);
+        let mut cur = frame(2, 2);
+        cur.mbs[2] = intra_mb(MbKind::I4x4, false, left);
+        cur.mbs[1] = intra_mb(MbKind::I4x4, true, up);
+        run_i8(&mut cur, 3, |w| {
+            w.ue(0);
+            w.flag(true);
+            w.flag(false); // block 0: predicted min(1, 5) = 1, rem 2 -> 3
+            w.u(3, 2);
+            w.flag(true); // block 1: min(3, 3)
+            w.flag(true); // block 2: min(1, 3)
+            w.flag(false); // block 3: min(1, 3) = 1, rem 1 -> 2
+            w.u(3, 1);
+            w.ue(0);
+            w.ue(3);
+        })
+        .unwrap();
+        let want = [3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 2, 2, 2, 2];
+        assert_eq!(cur.mbs[3].intra4x4_modes, want);
+    }
+
+    #[test]
+    fn i4x4_below_i8x8_reads_the_8x8_modes() {
+        let mut up = [7; 16];
+        up[8..12].fill(1);
+        up[12..].fill(0);
+        let mut cur = frame(2, 2);
+        cur.mbs[2] = intra_mb(MbKind::I16x16, false, [0; 16]);
+        cur.mbs[1] = intra_mb(MbKind::I4x4, true, up);
+        run_i8(&mut cur, 3, |w| {
+            w.ue(0);
+            w.flag(false); // transform_size_8x8_flag
+            for _ in 0..16 {
+                w.flag(true);
+            }
+            w.ue(0);
+            w.ue(3);
+        })
+        .unwrap();
+        let m = &cur.mbs[3];
+        assert!(!m.transform_8x8);
+        assert_eq!(m.intra4x4_modes[..6], [1, 1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn cavlc_8x8_blocks_are_interleaved() {
+        // 8x8 block 1: only level4x4[4 * 1 + 1][0] = 1, the other three 4x4 blocks empty.
+        let mut w = BitWriter::default();
+        w.flag(true);
+        w.u(2, 0b01);
+        w.flag(false);
+        w.flag(true);
+        w.flag(true);
+        w.flag(true);
+        let bytes = w.finish();
+        let mut r = BitReader::new(&bytes);
+        let res = read_residual(&mut r, false, (0b0010, 0), None, None, true).unwrap();
+        let mut want = [0i32; 64];
+        want[1] = 1;
+        assert_eq!(res.luma8[1], want);
+        assert_eq!(res.luma8[0], [0; 64]);
+        assert_eq!(res.tc[4..8], [0, 1, 0, 0]);
+        // nC of the right neighbour reads the 4x4 count of block 5.
+        let a = MbInfo {
+            total_coeff: res.tc,
+            ..MbInfo::default()
+        };
+        assert_eq!(nc(&[0; 24], Some(&a), None, 0, (0, 0)), 1);
+    }
+
+    #[test]
+    fn cabac_8x8_block_count_fills_four_entries() {
+        let mut e = Encoder::new(26, None);
+        // levelListIdx 0 is the only and last coefficient, level 1.
+        bins(&mut e, &[(402, true), (417, true), (427, false)]);
+        e.bypass(false);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut c = Cabac::new(BitReader::new(&bytes), 26, None).unwrap();
+        let kind = MbKind::I4x4;
+        let res = read_residual_cabac(&mut c, false, kind, (1, 0), Nb::default(), true).unwrap();
+        assert_eq!(res.luma8[0][..2], [1, 0]);
+        assert_eq!(res.tc[..5], [1, 1, 1, 1, 0]);
+        assert_eq!(res.cbf, 0xF);
+    }
+
+    #[test]
+    fn inter_transform_flag_presence() {
+        let (r0, r1) = (flat(1, 1, 40, 20), flat(1, 1, 80, 40));
+        let lists: [&[Option<RefPic<'_>>]; 2] = [&[rp(0, &r0)], &[rp(1, &r1)]];
+        let (p, b) = (SliceType::P, SliceType::B);
+        // Slice type, direct_8x8_inference_flag, the ue(v) of mb_type and sub_mb_type, the
+        // number of mvd components, and whether transform_size_8x8_flag is present.
+        let cases: [(SliceType, bool, &[u32], usize, bool); 8] = [
+            (p, true, &[0], 2, true),
+            (p, true, &[3, 0, 0, 0, 0], 8, true),
+            (p, true, &[3, 1, 0, 0, 0], 10, false),
+            (b, true, &[22, 0, 0, 0, 0], 0, true),
+            (b, false, &[22, 0, 0, 0, 0], 0, false),
+            (b, false, &[22, 1, 1, 1, 1], 8, true),
+            (b, true, &[0], 0, true),
+            (b, false, &[0], 0, false),
+        ];
+        for (ty, inference, types, mvds, present) in cases {
+            let mut cur = frame(1, 1);
+            let l1: &[Option<RefPic<'_>>] = if ty == b { lists[1] } else { &[] };
+            let data = |w: &mut BitWriter| {
+                w.ue(0); // mb_skip_run
+                for &t in types {
+                    w.ue(t);
+                }
+                for _ in 0..mvds {
+                    w.se(0);
+                }
+                w.ue(2); // coded_block_pattern 1
+                if present {
+                    w.flag(true);
+                }
+                w.se(0); // mb_qp_delta
+                for _ in 0..4 {
+                    w.flag(true); // TotalCoeff 0
+                }
+            };
+            run_inter_inference(&mut cur, ty, inference, [lists[0], l1], with_8x8, data).unwrap();
+            assert_eq!(cur.mbs[0].transform_8x8, present, "{types:?} {inference}");
+        }
+    }
+
+    #[test]
+    fn transform_flag_absent() {
+        let r0 = flat(1, 1, 40, 20);
+        let lists: [&[Option<RefPic<'_>>]; 2] = [&[rp(0, &r0)], &[]];
+        // CodedBlockPatternLuma 0.
+        let mut cur = frame(1, 1);
+        run_inter(&mut cur, SliceType::P, lists, with_8x8, |w| {
+            for v in [0, 0, 0, 0, 0] {
+                w.ue(v); // mb_skip_run, mb_type, mvd (0, 0) as se(0), coded_block_pattern 0
+            }
+        })
+        .unwrap();
+        assert!(!cur.mbs[0].transform_8x8);
+        // transform_8x8_mode_flag 0.
+        let mut cur = frame(1, 1);
+        run_inter(&mut cur, SliceType::P, lists, untouched, |w| {
+            for v in [0, 0, 0, 0, 2, 0] {
+                w.ue(v); // ..., coded_block_pattern 1, mb_qp_delta 0
+            }
+            for _ in 0..4 {
+                w.flag(true);
+            }
+        })
+        .unwrap();
+        assert!(!cur.mbs[0].transform_8x8);
+        // Intra_16x16.
+        let mut cur = frame(1, 1);
+        run_i8(&mut cur, 0, |w| {
+            w.ue(3); // I_16x16_2_0_0
+            w.ue(0);
+            w.se(0);
+            w.flag(true);
+        })
+        .unwrap();
+        assert!(!cur.mbs[0].transform_8x8);
     }
 }

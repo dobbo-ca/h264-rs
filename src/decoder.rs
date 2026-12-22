@@ -16,7 +16,7 @@ use crate::nal::{self, Nal};
 use crate::poc::PocState;
 use crate::ps::{self, ParamSets};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
-use crate::transform::{self, LevelScale};
+use crate::transform::{self, LevelScale, LevelScale8};
 use crate::{Info, Limits, Options, Picture, deblock, mb, reflist};
 use std::sync::Arc;
 
@@ -59,6 +59,8 @@ struct Current {
     /// Sps::crop.
     crop: [u32; 4],
     scale: LevelScale,
+    /// LevelScale8x8 of the same matrix (Intra_8x8 and inter 8x8 luma lists).
+    scale8: LevelScale8,
     /// PicOrderCnt as decoded (before an mmco5 reset, which the DPB applies when storing).
     poc: i32,
     /// Slices decoded so far; the number of the next one.
@@ -183,12 +185,6 @@ impl Decoder {
         let new_pic = h.first_mb_in_slice == 0 || !same;
         if new_pic {
             *finished = self.finish_picture();
-        }
-        let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
-        if pps.transform_8x8_mode {
-            return Err(Error::Unsupported("transform_8x8_mode_flag"));
-        }
-        if new_pic {
             self.start_picture(&h, id, nal.ref_idc)?;
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
@@ -212,6 +208,7 @@ impl Decoder {
             pps,
             slice_num: cur.slices,
             scale: &cur.scale,
+            scale8: &cur.scale8,
             refs: &refs,
             refs_l1: &refs_l1,
             poc: cur.poc,
@@ -240,13 +237,15 @@ impl Decoder {
         }
         let poc = self.poc.next(h, sps, nal_ref_idc, mmco5)?;
         let (slot, frame) = self.dpb.take_frame(sps.width_mbs, sps.height_mbs)?;
+        let matrix = pps.scaling_matrix(sps);
         self.cur = Some(Current {
             slot,
             frame,
             id,
             info: sps.info(),
             crop: sps.crop,
-            scale: transform::level_scale(&pps.scaling_matrix(sps)),
+            scale: transform::level_scale(&matrix),
+            scale8: transform::level_scale_8x8(&matrix),
             poc,
             slices: 0,
             marking: h.marking.clone(),
@@ -324,6 +323,13 @@ mod tests {
 
     /// An IDR slice of `n` such macroblocks.
     fn idr_mbs(idr_pic_id: u32, n: u32) -> Vec<u8> {
+        idr_slice(idr_pic_id, |w| {
+            (0..n).for_each(|_| i16_mb(w));
+        })
+    }
+
+    /// An IDR I slice without deblocking whose slice_data() is written by `data`.
+    fn idr_slice(idr_pic_id: u32, data: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.ue(0); // first_mb_in_slice
         w.ue(7); // slice_type: I
@@ -335,9 +341,7 @@ mod tests {
         w.flag(false); // long_term_reference_flag
         w.se(0); // slice_qp_delta
         w.ue(1); // disable_deblocking_filter_idc
-        for _ in 0..n {
-            i16_mb(&mut w);
-        }
+        data(&mut w);
         nal_unit(0x65, &w.finish())
     }
 
@@ -616,6 +620,41 @@ mod tests {
             taken += 1;
         }
         assert_eq!(taken, 3000);
+    }
+
+    #[test]
+    fn a_high_profile_stream_with_the_8x8_transform_decodes() {
+        let sps = nal_unit(
+            0x67,
+            &sps_rbsp(100, 0, (1, 1), true, None, |w| {
+                w.flag(false); // seq_scaling_matrix_present_flag
+            }),
+        );
+        let pps = nal_unit(
+            0x68,
+            &pps_rbsp((0, 3), false, 0, false, |w| {
+                w.flag(true); // transform_8x8_mode_flag
+                w.flag(false); // pic_scaling_matrix_present_flag
+                w.se(2); // second_chroma_qp_index_offset
+            }),
+        );
+        // I_NxN with four Intra_8x8 DC blocks and no coefficients.
+        let i8x8 = idr_slice(2, |w| {
+            w.ue(0); // mb_type I_NxN
+            w.flag(true); // transform_size_8x8_flag
+            (0..4).for_each(|_| w.flag(true)); // prev_intra8x8_pred_mode_flag
+            w.ue(0); // intra_chroma_pred_mode
+            w.ue(3); // coded_block_pattern 0 (Intra)
+        });
+        let mut dec = api();
+        let r = push_all(&mut dec, &[sps, pps, idr(1), i8x8]);
+        assert_eq!(r, [Ok(()), Ok(()), Ok(()), Ok(())]);
+        dec.flush().unwrap();
+        let pictures: Vec<_> = std::iter::from_fn(|| dec.next_picture()).collect();
+        assert_eq!(pictures.len(), 2);
+        for p in pictures.iter().flat_map(|p| &p.planes) {
+            assert!(p.data.iter().all(|&s| s == 128));
+        }
     }
 
     #[test]

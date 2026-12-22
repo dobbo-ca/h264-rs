@@ -49,7 +49,8 @@ pub(crate) enum MbKind {
     /// deblocking filter.
     #[default]
     NotDecoded,
-    /// I_NxN with transform_size_8x8_flag 0 (Intra_4x4).
+    /// I_NxN (Table 7-11): Intra_4x4, or Intra_8x8 when [`MbInfo::transform_8x8`] is set. Every
+    /// rule that says "I_NxN" (CABAC mb_type and intra_chroma_pred_mode contexts) reads this.
     I4x4,
     /// I_16x16_* (Intra_16x16).
     I16x16,
@@ -87,13 +88,21 @@ pub(crate) struct MbInfo {
     /// second_chroma_qp_index_offset.
     pub qp_c: [u8; 2],
     /// Intra4x4PredMode (0..=8) by luma4x4BlkIdx. Meaningful only when `kind` is I4x4; 8.3.1.1
-    /// uses 2 (DC) for a neighbour of any other kind.
+    /// uses 2 (DC) for a neighbour of any other kind. For Intra_8x8 (I4x4 with `transform_8x8`)
+    /// every entry holds Intra8x8PredMode[luma4x4BlkIdx / 4], so 8.3.1.1
+    /// (Intra8x8PredMode[luma4x4BlkIdxN >> 2]) and 8.3.2.1 (8-72: Intra4x4PredMode[
+    /// luma8x8BlkIdxN * 4 + n] of an Intra_4x4 neighbour, the same entry of an Intra_8x8 one)
+    /// are plain reads.
     pub intra4x4_modes: [u8; 16],
     /// TotalCoeff(coeff_token) of each 4x4 block, for nC (9.2.1) and the bS of inter edges
     /// (8.7.2.1: non-zero coefficients <=> TotalCoeff > 0): luma by luma4x4BlkIdx at 0..16 (the
     /// Intra16x16ACLevel block for I16x16; the DC block is not counted), Cb by chroma4x4BlkIdx
     /// at 16..20, Cr at 20..24 (the AC blocks). 0 for a block that was not coded (all of
-    /// P_Skip); 16 in every entry for I_PCM.
+    /// P_Skip); 16 in every entry for I_PCM. With `transform_8x8`: CAVLC stores the TotalCoeff of
+    /// each of the four interleaved 4x4 blocks (level4x4[4 * i8x8 + i4x4], 7.3.5.3.1) at its
+    /// luma4x4BlkIdx; CABAC stores the number of non-zero levels of the 8x8 block (0..=64) in
+    /// all four entries of that block. Either way the 8x8 block has non-zero coefficients
+    /// (bS 2) when any of its four entries is > 0.
     pub total_coeff: [u8; 24],
     /// disable_deblocking_filter_idc of the slice (0, 1 or 2).
     pub filter_idc: u8,
@@ -135,6 +144,10 @@ pub(crate) struct MbInfo {
     /// 16 + chroma4x4BlkIdx for the Cb AC blocks, 20 + chroma4x4BlkIdx for Cr AC, 24 luma DC
     /// (Intra16x16DCLevel), 25 Cb DC, 26 Cr DC (`cabac_mb::Block::cbf_bit`). A block that was
     /// not parsed (cbp bit clear, not I_16x16, ...) has 0. I_PCM: all 27 bits set. P_Skip: 0.
+    /// With `transform_8x8` an 8x8 luma block whose CodedBlockPatternLuma bit is set has an
+    /// inferred coded_block_flag 1 (4:2:0: 7.3.5.3.3, 7.4.5.3.3) and sets the bits of its four 4x4
+    /// blocks: a 4x4 block of a later neighbour then reads the 8x8 block it lies in
+    /// (9.3.3.1.1.9, ctxBlockCat 1 and 2).
     pub cbf: u32,
     /// Abs(mvd_l0) by luma4x4BlkIdx, `[horizontal, vertical]`, saturated to 255 (9.3.3.1.1.7
     /// compares only with 2 and 32). Every 4x4 block of a partition holds that partition's mvd;
@@ -161,6 +174,12 @@ pub(crate) struct MbInfo {
     /// mb_type is B_Skip or B_Direct_16x16 (condTermFlagN 0 of the B slice mb_type context,
     /// 9.3.3.1.1.3, ctxIdxOffset 27). B_Skip also sets `skip`.
     pub direct_mb: bool,
+    /// transform_size_8x8_flag (7.4.5): luma residual in four 8x8 blocks (8.5.3). Set only for
+    /// I_NxN (Intra_8x8) and inter macroblocks that carry the flag as 1; false for every other
+    /// macroblock (Intra_16x16, I_PCM, P_Skip, B_Skip, the flag absent or 0). Read by the
+    /// deblocking filter (no internal 4x4 edges, bS 2 per 8x8 block, 8.7, 8.7.2.1) and by the
+    /// CABAC ctxIdxInc of transform_size_8x8_flag (9.3.3.1.1.10).
+    pub transform_8x8: bool,
 }
 
 impl Default for MbInfo {
@@ -189,6 +208,7 @@ impl Default for MbInfo {
             mvd_l1: [[0; 2]; 16],
             direct: 0,
             direct_mb: false,
+            transform_8x8: false,
         }
     }
 }

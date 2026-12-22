@@ -1,4 +1,4 @@
-//! The CABAC syntax elements of I, P and B slices (frame macroblocks, 4:2:0, 4x4 transform): their
+//! The CABAC syntax elements of I, P and B slices (frame macroblocks, 4:2:0): their
 //! binarization (9.3.2), ctxIdx derivation (9.3.3.1) including the ctxIdxInc rules that read the
 //! neighbouring macroblocks (9.3.3.1.1), and residual_block_cabac (7.3.5.3.3, 9.3.3.1.3). mb.rs
 //! owns the syntax order of 7.3.4 / 7.3.5 and the state it stores in [`MbInfo`]; this file
@@ -37,6 +37,9 @@ pub(crate) enum Block {
     ChromaDc(usize),
     /// ChromaACLevel[iCbCr][chroma4x4BlkIdx]: ctxBlockCat 4, 15 coefficients.
     ChromaAc(usize, usize),
+    /// LumaLevel8x8[luma8x8BlkIdx] (transform_size_8x8_flag 1, frame macroblock): ctxBlockCat
+    /// 5, 64 coefficients in 8x8 zig-zag scan order, no coded_block_flag in 4:2:0 (7.3.5.3.3).
+    Luma8x8(usize),
 }
 
 impl Block {
@@ -44,16 +47,21 @@ impl Block {
     pub(crate) fn max_num_coeff(self) -> usize {
         match self {
             Self::LumaDc | Self::Luma4x4(_) => 16,
+            Self::Luma8x8(_) => 64,
             Self::LumaAc(_) | Self::ChromaAc(..) => 15,
             Self::ChromaDc(_) => 4,
         }
     }
 
-    /// The bit of this block in [`MbInfo::cbf`]; 0 for an index out of range.
+    /// The bit of this block in [`MbInfo::cbf`] (Luma8x8: the bits of its four 4x4 blocks); 0
+    /// for an index out of range.
     pub(crate) fn cbf_bit(self) -> u32 {
         let n = match self {
             Self::LumaAc(i) | Self::Luma4x4(i) if i < 16 => i,
             Self::ChromaAc(c, i) if c < 2 && i < 4 => 16 + 4 * c + i,
+            // The four 4x4 blocks of the 8x8 block: its coded_block_flag is inferred 1 when it
+            // is parsed (4:2:0), and a 4x4 neighbour reads the 8x8 block (9.3.3.1.1.9).
+            Self::Luma8x8(i) if i < 4 => return 0xF << (4 * i),
             Self::LumaDc => 24,
             Self::ChromaDc(c) if c < 2 => 25 + c,
             _ => return 0,
@@ -526,6 +534,13 @@ pub(crate) fn coded_block_pattern(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<u8> {
     Ok(luma | (chroma << 4))
 }
 
+/// transform_size_8x8_flag: one bin, ctxIdx 399 + ctxIdxInc (Table 9-34; 9.3.3.1.1.10, 9-20):
+/// condTermFlagN = mbAddrN available and its transform_size_8x8_flag 1.
+pub(crate) fn transform_size_8x8_flag(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<bool> {
+    let inc = cond(nb.a, |m| m.transform_8x8) + cond(nb.b, |m| m.transform_8x8);
+    c.decision(399 + inc)
+}
+
 /// end_of_slice_flag: DecodeTerminate (ctxIdx 276).
 pub(crate) fn end_of_slice_flag(c: &mut Cabac<'_>) -> Result<bool> {
     c.terminate()
@@ -536,7 +551,8 @@ pub(crate) fn end_of_slice_flag(c: &mut Cabac<'_>) -> Result<bool> {
 /// not in the current macroblock.
 fn cbf_neighbours(blk: Block) -> [(bool, Block); 2] {
     match blk {
-        Block::LumaDc | Block::ChromaDc(_) => [(true, blk); 2],
+        // Luma8x8 has no coded_block_flag in 4:2:0 (7.3.5.3.3): never asked.
+        Block::LumaDc | Block::ChromaDc(_) | Block::Luma8x8(_) => [(true, blk); 2],
         Block::LumaAc(i) | Block::Luma4x4(i) => {
             let (bx, by) = BLK_XY.get(i).copied().unwrap_or_default();
             [
@@ -612,13 +628,28 @@ fn abs_level_minus1(
     Ok(v)
 }
 
+/// Table 9-43, ctxIdxInc of significant_coeff_flag by levelListIdx 0..=62, frame coded
+/// macroblocks (ctxBlockCat 5).
+const SIG8: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
+];
+
+/// Table 9-43, ctxIdxInc of last_significant_coeff_flag by levelListIdx 0..=62 (ctxBlockCat 5).
+const LAST8: [u8; 63] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,
+];
+
 /// residual_block_cabac (7.3.5.3.3) of `blk` with startIdx 0 and endIdx maxNumCoeff - 1: writes
 /// the levels in scan order to `coeff[..blk.max_num_coeff()]` (all 0 when coded_block_flag is
 /// 0) and returns the number of non-zero levels. coded_block_flag ctxIdxInc (9.3.3.1.1.9) from
 /// `nb`, `cur.cbf` (the blocks of this macroblock decoded so far) and `cur.kind` (an
 /// unavailable neighbour counts 1 for an intra and 0 for an inter macroblock);
 /// significant_coeff_flag, last_significant_coeff_flag and coeff_abs_level_minus1 by 9.3.3.1.3,
-/// coeff_sign_flag bypass. `coeff` shorter than maxNumCoeff, or a level magnitude above 2^16
+/// coeff_sign_flag bypass. `Luma8x8` has no coded_block_flag and takes the ctxIdxInc of the
+/// first two from Table 9-43. `coeff` shorter than maxNumCoeff, or a level magnitude above 2^16
 /// (bounded Exp-Golomb suffix), is InvalidData.
 pub(crate) fn residual_block(
     c: &mut Cabac<'_>,
@@ -642,18 +673,33 @@ pub(crate) fn residual_block(
         Block::Luma4x4(_) => (8, 29, 20),
         Block::ChromaDc(_) => (12, 44, 30),
         Block::ChromaAc(..) => (16, 47, 39),
+        // ctxBlockCat 5 has its own ctxIdxOffsets (below) and no offset per category.
+        Block::Luma8x8(_) => (0, 0, 0),
     };
-    if !c.decision(85 + cbf_off + cbf_inc(nb, cur, blk))? {
+    // ctxBlockCat 5: no coded_block_flag in 4:2:0; significant_coeff_flag 402,
+    // last_significant_coeff_flag 417, coeff_abs_level_minus1 426 (Table 9-34).
+    let cat5 = matches!(blk, Block::Luma8x8(_));
+    if !cat5 && !c.decision(85 + cbf_off + cbf_inc(nb, cur, blk))? {
         return Ok(0);
     }
+    let (sig_base, last_base, abs_base) = if cat5 {
+        (402, 417, 426)
+    } else {
+        (105 + sig_off, 166 + sig_off, 227 + abs_off)
+    };
     let chroma_dc = matches!(blk, Block::ChromaDc(_));
-    let mut sig = [false; 16];
+    let mut sig = [false; 64];
     let mut end = n - 1;
     for (i, s) in sig.iter_mut().enumerate().take(n - 1) {
-        let inc = if chroma_dc { i.min(2) } else { i };
-        if c.decision(105 + sig_off + inc)? {
+        let table = |t: &[u8; 63]| usize::from(t.get(i).copied().unwrap_or(0));
+        let (inc, last_inc) = match blk {
+            Block::Luma8x8(_) => (table(&SIG8), table(&LAST8)),
+            Block::ChromaDc(_) => (i.min(2), i.min(2)),
+            _ => (i, i),
+        };
+        if c.decision(sig_base + inc)? {
             *s = true;
-            if c.decision(166 + sig_off + inc)? {
+            if c.decision(last_base + last_inc)? {
                 end = i;
                 break;
             }
@@ -667,7 +713,7 @@ pub(crate) fn residual_block(
         if !s {
             continue;
         }
-        let m1 = abs_level_minus1(c, 227 + abs_off, eq1, gt1, chroma_dc)?;
+        let m1 = abs_level_minus1(c, abs_base, eq1, gt1, chroma_dc)?;
         if m1 == 0 {
             eq1 += 1;
         } else {
@@ -1183,28 +1229,39 @@ mod tests {
             Block::Luma4x4(_) => (8, 29, 20),
             Block::ChromaDc(_) => (12, 44, 30),
             Block::ChromaAc(..) => (16, 47, 39),
+            // ctxBlockCat 5 has its own ctxIdxOffsets (put_residual).
+            Block::Luma8x8(_) => (0, 0, 0),
         }
     }
 
-    /// 7.3.5.3.3 with the context indices of Tables 9-34 and 9-40, for a block without
+    /// 7.3.5.3.3 with the context indices of Tables 9-34, 9-40 and 9-43, for a block without
     /// neighbours in an inter macroblock (coded_block_flag ctxIdxInc 0).
     fn put_residual(e: &mut Encoder, blk: Block, lv: &[i32]) {
         let (cbf_off, sig_off, abs_off) = offs(blk);
         let cdc = matches!(blk, Block::ChromaDc(_));
+        let cat5 = matches!(blk, Block::Luma8x8(_));
         let n = blk.max_num_coeff();
         let nz: Vec<usize> = (0..n).filter(|&i| lv[i] != 0).collect();
-        e.decision(85 + cbf_off, !nz.is_empty());
+        if !cat5 {
+            e.decision(85 + cbf_off, !nz.is_empty());
+        }
         let Some(&last) = nz.last() else { return };
         for (i, &l) in lv.iter().enumerate().take(n - 1) {
             let inc = if cdc { i.min(2) } else { i };
-            e.decision(105 + sig_off + inc, l != 0);
+            let (sig_ctx, last_ctx) = if cat5 {
+                (402 + usize::from(SIG8[i]), 417 + usize::from(LAST8[i]))
+            } else {
+                (105 + sig_off + inc, 166 + sig_off + inc)
+            };
+            e.decision(sig_ctx, l != 0);
             if l != 0 {
-                e.decision(166 + sig_off + inc, i == last);
+                e.decision(last_ctx, i == last);
                 if i == last {
                     break;
                 }
             }
         }
+        let abs_base = if cat5 { 426 } else { 227 + abs_off };
         let (mut eq1, mut gt1) = (0usize, 0usize);
         for &i in nz.iter().rev() {
             let m1 = lv[i].unsigned_abs() as usize - 1;
@@ -1212,7 +1269,7 @@ mod tests {
             let hi = 5 + gt1.min(if cdc { 3 } else { 4 });
             for j in 0..14 {
                 let bin = j < m1;
-                e.decision(227 + abs_off + if j == 0 { inc0 } else { hi }, bin);
+                e.decision(abs_base + if j == 0 { inc0 } else { hi }, bin);
                 if !bin {
                     break;
                 }
@@ -1230,6 +1287,66 @@ mod tests {
     }
 
     #[test]
+    fn table_9_43_frame_and_last_columns() {
+        let sum = |t: &[u8; 63]| t.iter().map(|&v| u32::from(v)).sum::<u32>();
+        assert_eq!((sum(&SIG8), sum(&LAST8)), (471, 199));
+        for (i, sig, last) in [
+            (0, 0, 0),
+            (1, 1, 1),
+            (5, 5, 1),
+            (16, 4, 2),
+            (31, 7, 2),
+            (32, 7, 3),
+            (42, 14, 4),
+            (48, 12, 5),
+            (53, 14, 6),
+            (59, 11, 7),
+            (62, 12, 8),
+        ] {
+            assert_eq!((SIG8[i], LAST8[i]), (sig, last), "levelListIdx {i}");
+        }
+    }
+
+    #[test]
+    fn transform_size_8x8_flag_counts_8x8_neighbours() {
+        let plain = mb(MbKind::Inter);
+        let mut big = mb(MbKind::I4x4);
+        big.transform_8x8 = true;
+        for (nb, ctx) in [
+            (Nb::default(), 399),
+            (nbs(Some(&plain), Some(&plain)), 399),
+            (nbs(Some(&big), Some(&plain)), 400),
+            (nbs(Some(&plain), Some(&big)), 400),
+            (nbs(Some(&big), Some(&big)), 401),
+        ] {
+            for v in [false, true] {
+                let got = run(
+                    Some(0),
+                    true,
+                    |e| e.decision(ctx, v),
+                    |c| transform_size_8x8_flag(c, nb),
+                );
+                assert_eq!(got.unwrap(), v, "ctx {ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn coded_8x8_block_is_seen_by_4x4_neighbours() {
+        assert_eq!(Block::Luma8x8(0).cbf_bit(), 0xF);
+        assert_eq!(Block::Luma8x8(3).cbf_bit(), 0xF000);
+        assert_eq!(Block::Luma8x8(4).cbf_bit(), 0);
+        // Block 0 has block 5 of mbAddrA (in its 8x8 block 1) on the left.
+        let mut left = mb(MbKind::Inter);
+        left.transform_8x8 = true;
+        left.cbf = Block::Luma8x8(1).cbf_bit();
+        let cur = mb(MbKind::Inter);
+        let nb = nbs(Some(&left), None);
+        assert_eq!(cbf_inc(nb, &cur, Block::Luma4x4(0)), 1);
+        assert_eq!(cbf_inc(nb, &cur, Block::Luma4x4(8)), 0);
+    }
+
+    #[test]
     fn residual_round_trip_every_category() {
         let blocks = [
             Block::LumaDc,
@@ -1239,11 +1356,19 @@ mod tests {
             Block::ChromaDc(1),
             Block::ChromaAc(0, 2),
             Block::ChromaAc(1, 3),
+            Block::Luma8x8(2),
         ];
         let cur = mb(MbKind::Inter);
         for blk in blocks {
             let n = blk.max_num_coeff();
             let mut cases: Vec<Vec<i32>> = vec![vec![0; n]];
+            // Without a coded_block_flag an 8x8 block cannot be all zero.
+            if n == 64 {
+                cases.clear();
+                let mut lv = vec![0; n];
+                (lv[0], lv[5], lv[63]) = (7, -1, 2);
+                cases.push(lv);
+            }
             for pos in [0, n / 2, n - 1] {
                 for v in [1, -1, 2, 15, -16, 1000] {
                     let mut lv = vec![0; n];
@@ -1255,7 +1380,7 @@ mod tests {
             cases.push(ladder.iter().copied().cycle().take(n).collect());
             cases.push((0..n).map(|i| i32::from((i & 1) == 0)).collect());
             for lv in cases {
-                let mut out = [99i32; 16];
+                let mut out = [99i32; 64];
                 let want = lv.iter().filter(|&&v| v != 0).count();
                 let got = run(
                     Some(1),
@@ -1331,7 +1456,7 @@ mod tests {
                 let Ok(mut c) = Cabac::new(BitReader::new(buf), 51, idc) else {
                     continue;
                 };
-                let mut coeff = [0i32; 16];
+                let mut coeff = [0i32; 64];
                 for _ in 0..8 {
                     let _ = mb_skip_flag(&mut c, nb);
                     let _ = mb_type_i(&mut c, nb);
@@ -1344,8 +1469,15 @@ mod tests {
                     let _ = rem_intra4x4_pred_mode(&mut c);
                     let _ = intra_chroma_pred_mode(&mut c, nb);
                     let _ = coded_block_pattern(&mut c, nb);
+                    let _ = transform_size_8x8_flag(&mut c, nb);
                     let _ = end_of_slice_flag(&mut c);
-                    for blk in [Block::LumaDc, Block::Luma4x4(15), Block::ChromaAc(1, 3)] {
+                    let blocks = [
+                        Block::LumaDc,
+                        Block::Luma4x4(15),
+                        Block::ChromaAc(1, 3),
+                        Block::Luma8x8(3),
+                    ];
+                    for blk in blocks {
                         let _ = residual_block(&mut c, nb, &cur, blk, &mut coeff);
                     }
                 }

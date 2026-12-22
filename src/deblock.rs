@@ -61,14 +61,18 @@ struct Thresh {
 
 /// 8.7.2.1 for frame macroblocks: `p` and `q` hold the two sides of the edge (the same record
 /// for an internal edge), `blk_p` and `blk_q` the luma4x4BlkIdx of the blocks holding p0 and
-/// q0. Intra: 4 on a macroblock edge, else 3; 2 when either block has `total_coeff` > 0;
+/// q0. Intra: 4 on a macroblock edge, else 3; 2 when either block has `total_coeff` > 0 (with
+/// `transform_8x8` the block is the 8x8 one holding the sample);
 /// 1 when the number of motion vectors or the set of reference pictures differs, or the
 /// vectors differ by 4 or more quarter samples as the four bS 1 rules of 8.7.2.1 say.
 fn boundary_strength(p: &MbInfo, q: &MbInfo, mb_edge: bool, blk_p: usize, blk_q: usize) -> u8 {
     if p.kind.is_intra() || q.kind.is_intra() {
         return if mb_edge { 4 } else { 3 };
     }
-    let coded = |m: &MbInfo, b: usize| m.total_coeff.get(b).is_some_and(|&t| t > 0);
+    let coded = |m: &MbInfo, b: usize| {
+        let (first, n) = if m.transform_8x8 { (b & !3, 4) } else { (b, 1) };
+        m.total_coeff.iter().skip(first).take(n).any(|&t| t > 0)
+    };
     if coded(p, blk_p) || coded(q, blk_q) {
         return 2;
     }
@@ -268,6 +272,7 @@ fn filter_edge(plane: &mut [u8], stride: usize, x: usize, y: usize, e: &Edge) {
 /// - filterLeftMbEdgeFlag / filterTopMbEdgeFlag (8.7): 0 at the picture edge, when the
 ///   current macroblock's `filter_idc` is 1, or when it is 2 and the neighbour's `slice`
 ///   differs; internal edges are filtered unless `filter_idc` is 1.
+/// - With `transform_8x8` the internal luma edges 1 and 3 (x or y = 4, 12) are not filtered.
 /// - bS (8.7.2.1, frames): 4 on a macroblock edge when either side is intra, 3 on an internal
 ///   edge of an intra macroblock; for inter macroblocks 2 when either 4x4 block has
 ///   `total_coeff` > 0, else 1 when the number of vectors or the set of reference pictures
@@ -294,12 +299,14 @@ pub(crate) fn deblock_frame(f: &mut Frame) {
         let mut edges = [[None; 4]; 2];
         for (vertical, row) in [true, false].into_iter().zip(edges.iter_mut()) {
             for (n, slot) in row.iter_mut().enumerate() {
-                let side = if n > 0 {
-                    Some(cur)
-                } else if vertical {
+                // transform_size_8x8_flag 1: no luma edges 1 and 3 (8.7). Chroma keeps its
+                // own edges, which read the slots of luma edges 0 and 2.
+                let side = if n == 0 && vertical {
                     left
-                } else {
+                } else if n == 0 {
                     top
+                } else {
+                    (!cur.transform_8x8 || n == 2).then_some(cur)
                 };
                 *slot = side.map(|p| (p, edge_bs(&p, &cur, vertical, n)));
             }
@@ -601,5 +608,39 @@ mod tests {
         let mut q = bi((3, [0, 0]), (4, [0, 0]));
         q.total_coeff[0] = 1;
         assert_eq!(bs0(&bi((3, [0, 0]), (4, [0, 0])), &q), [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn transform_8x8_has_no_internal_4x4_luma_edges() {
+        let l = Arc::new(Ledger::default());
+        for kind in [MbKind::Inter, MbKind::I4x4] {
+            let run = |x: usize, transform_8x8: bool| {
+                let mut f = frame(&l, 1, kind, 40, 0);
+                for m in &mut f.mbs {
+                    m.total_coeff = [1; 24];
+                    m.transform_8x8 = transform_8x8;
+                }
+                step(&mut f, x, 100, 110);
+                let before = f.planes[0].clone();
+                deblock_frame(&mut f);
+                f.planes[0] != before
+            };
+            assert!(!run(4, true));
+            assert!(!run(12, true));
+            assert!(run(4, false));
+            assert!(run(8, true));
+        }
+    }
+
+    #[test]
+    fn bs_2_reads_the_whole_8x8_block() {
+        let mut m = inter([0, 0], 0);
+        m.total_coeff[3] = 1;
+        assert_eq!(edge_bs(&m, &m, true, 2), [0, 2, 0, 0]);
+        m.transform_8x8 = true;
+        // Rows 0..4: p block 1 and q block 4; block 1 lies in the coded 8x8 block 0.
+        assert_eq!(edge_bs(&m, &m, true, 2), [2, 2, 0, 0]);
+        // Across a macroblock edge, only the coded side has the 8x8 transform.
+        assert_eq!(edge_bs(&inter([0, 0], 0), &m, true, 0), [2, 2, 0, 0]);
     }
 }
