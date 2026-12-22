@@ -543,7 +543,10 @@ mod tests {
         ];
         let mut dec = api();
         let r = push_all(&mut dec, &nals);
-        assert_eq!(r.get(5), Some(&Err(Error::Unsupported("data partitioning"))));
+        assert_eq!(
+            r.get(5),
+            Some(&Err(Error::Unsupported("data partitioning")))
+        );
         assert_eq!(r.get(7), Some(&Err(Error::Unsupported("SP/SI slice"))));
         assert_eq!(r.iter().filter(|r| r.is_err()).count(), 2);
         dec.flush().unwrap();

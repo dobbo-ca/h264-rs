@@ -62,8 +62,9 @@ fn explicit(s: &SliceCtx<'_>, r0: Option<usize>, r1: Option<usize>) -> Option<We
         })
     };
     let wo = [0, 1, 2].map(|c| (pick(c, e0), pick(c, e1)));
+    let c = pw.chroma_log2_denom;
     Some(Weights {
-        log_wd: [pw.luma_log2_denom, pw.chroma_log2_denom, pw.chroma_log2_denom],
+        log_wd: [pw.luma_log2_denom, c, c],
         w: wo.map(|(a, b)| [a.0, b.0]),
         o: wo.map(|(a, b)| [a.1, b.1]),
     })
@@ -200,7 +201,9 @@ mod tests {
     #[test]
     fn explicit_p_weights_come_from_the_table() {
         let none = ((0, false), (0, false));
-        let got = run((SliceType::P, true, 0), table(), 4, none, |s| weights(s, [1, -1]));
+        let got = run((SliceType::P, true, 0), table(), 4, none, |s| {
+            weights(s, [1, -1])
+        });
         let want = Weights {
             log_wd: [4, 3, 3],
             w: [[11, 0], [12, 0], [13, 0]],
@@ -208,41 +211,61 @@ mod tests {
         };
         assert_eq!(got, Some(want));
         // weighted_pred_flag 0, an index past the table, no list-0 use: default.
-        let off = run((SliceType::P, false, 0), table(), 4, none, |s| weights(s, [0, -1]));
+        let off = run((SliceType::P, false, 0), table(), 4, none, |s| {
+            weights(s, [0, -1])
+        });
         assert_eq!(off, None);
-        let far = run((SliceType::P, true, 0), table(), 4, none, |s| weights(s, [2, -1]));
+        let far = run((SliceType::P, true, 0), table(), 4, none, |s| {
+            weights(s, [2, -1])
+        });
         assert_eq!(far, None);
-        let no_table = run((SliceType::P, true, 0), None, 4, none, |s| weights(s, [0, -1]));
+        let no_table = run((SliceType::P, true, 0), None, 4, none, |s| {
+            weights(s, [0, -1])
+        });
         assert_eq!(no_table, None);
-        let i = run((SliceType::I, true, 1), table(), 4, none, |s| weights(s, [0, -1]));
+        let i = run((SliceType::I, true, 1), table(), 4, none, |s| {
+            weights(s, [0, -1])
+        });
         assert_eq!(i, None);
     }
 
     #[test]
     fn explicit_b_weights_use_both_lists_or_one() {
         let none = ((0, false), (0, false));
-        let both = run((SliceType::B, false, 1), table(), 4, none, |s| weights(s, [0, 1]));
+        let both = run((SliceType::B, false, 1), table(), 4, none, |s| {
+            weights(s, [0, 1])
+        });
         let want = Weights {
             log_wd: [4, 3, 3],
             w: [[10, 21], [11, 22], [12, 23]],
             o: [[-10, -21], [13, 24], [-14, -25]],
         };
         assert_eq!(both, Some(want));
-        let l1 = run((SliceType::B, false, 1), table(), 4, none, |s| weights(s, [-1, 0]));
+        let l1 = run((SliceType::B, false, 1), table(), 4, none, |s| {
+            weights(s, [-1, 0])
+        });
         assert_eq!(l1.map(|w| (w.w[0], w.o[0])), Some(([0, 20], [0, -20])));
-        let neither = run((SliceType::B, false, 1), table(), 4, none, |s| weights(s, [-1, -1]));
+        let neither = run((SliceType::B, false, 1), table(), 4, none, |s| {
+            weights(s, [-1, -1])
+        });
         assert_eq!(neither, None);
         // weighted_bipred_idc 0, and 2 with one list: default.
-        let idc0 = run((SliceType::B, true, 0), table(), 4, none, |s| weights(s, [0, 0]));
+        let idc0 = run((SliceType::B, true, 0), table(), 4, none, |s| {
+            weights(s, [0, 0])
+        });
         assert_eq!(idc0, None);
-        let idc2 = run((SliceType::B, true, 2), table(), 4, none, |s| weights(s, [0, -1]));
+        let idc2 = run((SliceType::B, true, 2), table(), 4, none, |s| {
+            weights(s, [0, -1])
+        });
         assert_eq!(idc2, None);
     }
 
     /// The implicit `w` of Y for the POCs, `(cur, pic0, pic1)`, and long-term flags.
     fn implicit_w(cur: i32, p0: i32, p1: i32, long: (bool, bool)) -> Option<Weights> {
         let l = ((p0, long.0), (p1, long.1));
-        run((SliceType::B, false, 2), None, cur, l, |s| weights(s, [0, 0]))
+        run((SliceType::B, false, 2), None, cur, l, |s| {
+            weights(s, [0, 0])
+        })
     }
 
     #[test]

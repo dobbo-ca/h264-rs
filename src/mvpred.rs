@@ -436,7 +436,10 @@ mod tests {
         cur.mv[10] = [2, 2];
         let done = 0b0000_0111_1111_1111;
         // A = block 10, B = block 9, C -> D = block 8: median of (2, 2), (1, 1), (7, 7).
-        assert_eq!(predict(&f, &cur, done, (0, 0), 0, (4, 12, 4, 4), (0, 0)), [2, 2]);
+        assert_eq!(
+            predict(&f, &cur, done, (0, 0), 0, (4, 12, 4, 4), (0, 0)),
+            [2, 2]
+        );
     }
 
     #[test]
@@ -651,7 +654,10 @@ mod tests {
         mv[0] = [0, 0];
         let col = colmb(mv, [0; 4], [1; 4]);
         assert_eq!(spatial(0, col, false, true).mv[0], [[0, 0]; 4]);
-        assert_eq!(spatial(0, col, false, false).mv[0], [[0, 0], [8, 8], [8, 8], [8, 8]]);
+        assert_eq!(
+            spatial(0, col, false, false).mv[0],
+            [[0, 0], [8, 8], [8, 8], [8, 8]]
+        );
     }
 
     /// Temporal direct at (0, 0) of 1 x 1 frames: current POC 2, RefPicList0 = `ids` (POC 0, in
@@ -690,7 +696,6 @@ mod tests {
         let p0 = frame(1, 1);
         let (l0, l1) = ([rp(1, &p0, 4, false)], [rp(9, &c, 4, false)]);
         let d = run(false, true, 2, &l0, &l1, &f, (0, 0), 0).unwrap();
-        let pps = crate::ps::parse_pps(&rbsp).unwrap();
         assert_eq!((d.mv[0], d.mv[1]), ([[8, -6]; 4], [[0, 0]; 4]));
     }
 
@@ -756,7 +761,8 @@ mod tests {
             assert_eq!(r, Err(Error::InvalidData("RefPicList1[0]")));
         }
         // Temporal with RefPicList0[0] absent.
-        let r = run(false, true, 2, &[None], &[rp(9, &c, 4, false)], &f, (0, 0), 0);
+        let l1 = [rp(9, &c, 4, false)];
+        let r = run(false, true, 2, &[None], &l1, &f, (0, 0), 0);
         assert_eq!(r, Err(Error::InvalidData("reference picture")));
     }
 

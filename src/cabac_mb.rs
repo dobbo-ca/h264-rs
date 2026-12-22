@@ -1067,7 +1067,8 @@ mod tests {
         let mut skip = left;
         skip.skip = true;
         let intra = mb(MbKind::I16x16);
-        assert_eq!(ref_idx_inc(nbs(Some(&skip), Some(&intra)), &cur, (0, 0), 0), 0);
+        let nb = nbs(Some(&skip), Some(&intra));
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 0), 0), 0);
         assert_eq!(ref_idx_inc(Nb::default(), &cur, (0, 0), 0), 0);
     }
 

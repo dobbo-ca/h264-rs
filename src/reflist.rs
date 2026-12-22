@@ -6,7 +6,7 @@
 use crate::dpb::{Dpb, Entry, Marking};
 use crate::error::{Error, Result};
 use crate::frame::RefPic;
-use crate::ps::Sps;
+use crate::ps::{PocType, Sps};
 use crate::slice::{RefMod, SliceHeader};
 use std::cmp::Reverse;
 
@@ -175,7 +175,9 @@ fn finish<'a>(
 ///
 /// - Init (8.2.4.2.3): short-term frames by POC, list 0 those below `poc` descending then the
 ///   rest ascending, list 1 those above `poc` ascending then the rest descending; then the
-///   long-term frames by ascending LongTermPicNum in both. "Non-existing" frames are left out.
+///   long-term frames by ascending LongTermPicNum in both. "Non-existing" frames are left out for
+///   pic_order_cnt_type 0; for types 1 and 2 (their POC is not inferred here) a B slice with one is
+///   `Error::Unsupported`.
 ///   When the full list 1 has more than one entry and equals list 0, its first two entries are
 ///   swapped. Then truncate / pad with None (8.2.4.2).
 /// - Modification (8.2.4.3): `h.ref_pic_list_modification[X]` on list X exactly as for P, with
@@ -188,6 +190,14 @@ pub(crate) fn b_lists<'a>(
     poc: i32,
 ) -> Result<[Vec<Option<RefPic<'a>>>; 2]> {
     let entries = dpb.entries();
+    let gap = entries
+        .iter()
+        .any(|e| e.marking == Marking::Short && e.slot.is_none());
+    if gap && !matches!(sps.poc, PocType::Lsb { .. }) {
+        return Err(Error::Unsupported(
+            "B slice after a frame_num gap with pic_order_cnt_type 1 or 2",
+        ));
+    }
     let mut shorts: Vec<&Entry> = entries
         .iter()
         .filter(|e| e.marking == Marking::Short && e.slot.is_some())
@@ -407,7 +417,8 @@ mod tests {
                 long_term_frame_idx: 0,
             },
         ];
-        put(&mut d, &mut out, 12, 3, Some(RefMarking::Adaptive(ops)), (8, 8)).unwrap();
+        let marking = Some(RefMarking::Adaptive(ops));
+        put(&mut d, &mut out, 12, 3, marking, (8, 8)).unwrap();
         let h = b_header(4, [4, 4], [vec![], vec![]]);
         let [l0, l1] = b_lists(&d, &h, &sps(), 10).unwrap();
         assert_eq!(pocs(&l0), [Some(8), Some(12), Some(16), Some(0)]);

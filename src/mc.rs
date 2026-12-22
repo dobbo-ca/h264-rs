@@ -399,9 +399,11 @@ mod tests {
     fn default_bi_prediction_averages_with_rounding() {
         let (a, b) = (flat(40), flat(45));
         // (40 + 45 + 1) >> 1 (8-273).
-        assert_eq!(run([Some((&a, [0, 0])), Some((&b, [0, 0]))], None), [43, 43]);
+        let r = [Some((&a, [0, 0])), Some((&b, [0, 0]))];
+        assert_eq!(run(r, None), [43, 43]);
         let c = flat(46);
-        assert_eq!(run([Some((&a, [0, 0])), Some((&c, [0, 0]))], None), [43, 43]);
+        let r = [Some((&a, [0, 0])), Some((&c, [0, 0]))];
+        assert_eq!(run(r, None), [43, 43]);
     }
 
     #[test]
@@ -412,7 +414,8 @@ mod tests {
         fill(&mut src, 2, |x, y| (x * 3 + y * 11) % 251);
         let mut d1 = flat(0);
         predict(&mut d0, &src, (16, 0), (16, 16), [-5, 6]);
-        predict_bi(&mut d1, (16, 0), (16, 16), [None, Some((&src, [-5, 6]))], None);
+        let refs = [None, Some((&src, [-5, 6]))];
+        predict_bi(&mut d1, (16, 0), (16, 16), refs, None);
         assert_eq!(d0.planes, d1.planes);
     }
 
@@ -422,10 +425,14 @@ mod tests {
         let mut dst = flat(9);
         predict_bi(&mut dst, (8, 8), (8, 8), [Some((&a, [0, 0])), None], None);
         assert_eq!([px(&dst, 0, 8, 8), px(&dst, 0, 15, 15)], [40, 40]);
-        assert_eq!([px(&dst, 0, 7, 8), px(&dst, 0, 8, 16), px(&dst, 1, 4, 3)], [9; 3]);
+        assert_eq!(
+            [px(&dst, 0, 7, 8), px(&dst, 0, 8, 16), px(&dst, 1, 4, 3)],
+            [9; 3]
+        );
         assert_eq!(px(&dst, 1, 4, 4), 40);
         let before = dst.planes.clone();
-        predict_bi(&mut dst, (0, 0), (16, 16), [None, None], Some(&wt(5, [32, 32], [0; 2])));
+        let w = wt(5, [32, 32], [0; 2]);
+        predict_bi(&mut dst, (0, 0), (16, 16), [None, None], Some(&w));
         assert_eq!(dst.planes, before);
     }
 

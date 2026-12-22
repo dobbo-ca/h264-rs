@@ -2010,7 +2010,10 @@ mod tests {
                 w.ue(0); // coded_block_pattern 0
             };
             run_inter(&mut cur, SliceType::B, [&l0, &l1], untouched, data).unwrap();
-            assert!(cur.planes[0].iter().all(|&v| v == luma), "mb_type {mb_type}");
+            assert!(
+                cur.planes[0].iter().all(|&v| v == luma),
+                "mb_type {mb_type}"
+            );
             assert!(cur.planes[1].iter().all(|&v| v == chroma));
             assert!(cur.planes[2].iter().all(|&v| v == chroma));
             let m = &cur.mbs[0];
@@ -2078,8 +2081,14 @@ mod tests {
         )
         .unwrap();
         let luma = |x: usize, y: usize| cur.planes[0][16 * y + x];
-        assert_eq!([luma(0, 0), luma(8, 0), luma(0, 8), luma(8, 8)], [60, 40, 80, 60]);
-        assert_eq!([luma(7, 7), luma(15, 7), luma(7, 15), luma(15, 15)], [60, 40, 80, 60]);
+        assert_eq!(
+            [luma(0, 0), luma(8, 0), luma(0, 8), luma(8, 8)],
+            [60, 40, 80, 60]
+        );
+        assert_eq!(
+            [luma(7, 7), luma(15, 7), luma(7, 15), luma(15, 15)],
+            [60, 40, 80, 60]
+        );
         let m = &cur.mbs[0];
         assert_eq!(m.direct, 0b0001);
         assert!(!m.direct_mb && !m.skip);
@@ -2244,7 +2253,8 @@ mod tests {
         };
         let mut cur = frame(1, 1);
         // P_Skip: 8-274 with logWD 1: ((100 * 3 + 1) >> 1) + 5; chroma logWD 0: 60 * 2.
-        run_inter(&mut cur, SliceType::P, [&[rp(0, &r0)], &[]], tweak, |w| w.ue(1)).unwrap();
+        let lists: [&[Option<RefPic<'_>>]; 2] = [&[rp(0, &r0)], &[]];
+        run_inter(&mut cur, SliceType::P, lists, tweak, |w| w.ue(1)).unwrap();
         assert!(cur.planes[0].iter().all(|&v| v == 155));
         assert!(cur.planes[1].iter().all(|&v| v == 120));
         assert!(cur.planes[2].iter().all(|&v| v == 120));
