@@ -15,6 +15,7 @@
 
 use crate::frame::blk_at;
 use crate::ps::ScalingMatrix;
+use crate::simd::idct;
 
 /// LevelScale4x4(m, i, j) of one scaling list (8-313): `[qP % 6][4 * i + j]`.
 pub(crate) type ListScale = [[i32; 16]; 6];
@@ -255,12 +256,19 @@ fn add_rows<const N: usize>(
 /// the prediction already in `plane` at `(x, y)` with Clip1 to 0..=255 (8-299): the block's
 /// samples become the reconstructed ones. `x` and `y` are sample coordinates in `plane`
 /// (`stride` samples per row); samples outside the plane are left alone.
+pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+    if !idct::add4(plane, stride, x, y, d) {
+        idct_add_scalar(plane, stride, x, y, d);
+    }
+}
+
+/// [`idct_add`] without a SIMD kernel.
 #[allow(
     clippy::indexing_slicing,
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
-pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+fn idct_add_scalar(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
     // With only d_00 non-zero both passes copy it to every h_ij, whatever its value.
     let mut h = [[d[0]; 4]; 4];
     if d.iter().skip(1).any(|&v| v != 0) {
@@ -404,12 +412,19 @@ fn idct8(d: [i32; 8]) -> [i32; 8] {
 /// The 8x8 inverse transform of `d` (8.5.13.2, 8-358..8-405, raster order), then
 /// r_ij = (m_ij + 32) >> 6 (8-406), added to the prediction already in `plane` at `(x, y)`
 /// with Clip1 to 0..=255 (8-303). Samples outside the plane are left alone, as in [`idct_add`].
+pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+    if !idct::add8(plane, stride, x, y, d) {
+        idct8_add_scalar(plane, stride, x, y, d);
+    }
+}
+
+/// [`idct8_add`] without a SIMD kernel.
 #[allow(
     clippy::indexing_slicing,
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 64 or 8"
 )]
-pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+fn idct8_add_scalar(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
     // With only d_00 non-zero both passes copy it to every m_ij, whatever its value.
     let mut m = [[d[0]; 8]; 8];
     if d.iter().skip(1).any(|&v| v != 0) {
@@ -781,14 +796,18 @@ mod tests {
         out
     }
 
+    /// The dispatched functions (the kernels of `crate::simd::tier()`) and the scalar ones.
     #[test]
     fn row_adders_match_per_sample_references() {
         const S: usize = 16;
         let src: Vec<u8> = (0..S * S).map(|i| (i * 37 % 256) as u8).collect();
-        // (stride, x, y, plane length): inside, over each edge, short last row, far outside.
+        // (stride, x, y, plane length): inside, at the end, over each edge, short last row, far
+        // outside.
         let places = [
             (S, 0, 0, S * S),
             (S, 3, 5, S * S),
+            (S, 8, 8, S * S),
+            (S, 12, 12, S * S),
             (S, 14, 2, S * S),
             (S, 16, 0, S * S),
             (S, 2, 14, S * S),
@@ -804,12 +823,18 @@ mod tests {
                 idct_add(&mut got, stride, x, y, &d);
                 idct_add_ref(&mut want, stride, x, y, &d);
                 assert_eq!(got, want, "4x4 at {stride} {x} {y} {len}: {d:?}");
+                let mut got = start.to_vec();
+                idct_add_scalar(&mut got, stride, x, y, &d);
+                assert_eq!(got, want, "scalar 4x4 at {stride} {x} {y} {len}: {d:?}");
             }
             for d in blocks::<64>() {
                 let (mut got, mut want) = (start.to_vec(), start.to_vec());
                 idct8_add(&mut got, stride, x, y, &d);
                 idct8_add_ref(&mut want, stride, x, y, &d);
                 assert_eq!(got, want, "8x8 at {stride} {x} {y} {len}: {d:?}");
+                let mut got = start.to_vec();
+                idct8_add_scalar(&mut got, stride, x, y, &d);
+                assert_eq!(got, want, "scalar 8x8 at {stride} {x} {y} {len}: {d:?}");
             }
         }
     }
