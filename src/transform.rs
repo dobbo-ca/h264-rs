@@ -216,6 +216,41 @@ fn idct4(d: [i32; 4]) -> [i32; 4] {
     ]
 }
 
+/// Clip1 of prediction plus residual, r = (h + 32) >> 6 (8-299, 8-303).
+fn add_sample(p: &mut u8, h: i32) {
+    let r = h.wrapping_add(32) >> 6;
+    *p = i32::from(*p).wrapping_add(r).clamp(0, 255) as u8;
+}
+
+/// Adds the transformed rows `r` to the `N` x `N` block at `(x, y)`; samples outside the plane
+/// are left alone.
+fn add_rows<const N: usize>(
+    plane: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    r: &[[i32; N]; N],
+) {
+    let room = stride.saturating_sub(x).min(N);
+    for (i, row) in r.iter().enumerate() {
+        let at = y.saturating_add(i).saturating_mul(stride).saturating_add(x);
+        let Some(rest) = plane.get_mut(at..) else {
+            continue;
+        };
+        if let Some(out) = rest.first_chunk_mut::<N>()
+            && room == N
+        {
+            for (p, &h) in out.iter_mut().zip(row) {
+                add_sample(p, h);
+            }
+        } else {
+            for (p, &h) in rest.iter_mut().zip(row).take(room) {
+                add_sample(p, h);
+            }
+        }
+    }
+}
+
 /// The 4x4 inverse transform of `d` (8.5.12.2, raster order), r_ij = (h_ij + 32) >> 6, added to
 /// the prediction already in `plane` at `(x, y)` with Clip1 to 0..=255 (8-299): the block's
 /// samples become the reconstructed ones. `x` and `y` are sample coordinates in `plane`
@@ -226,6 +261,31 @@ fn idct4(d: [i32; 4]) -> [i32; 4] {
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
 pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+    // With only d_00 non-zero both passes copy it to every h_ij, whatever its value.
+    let mut h = [[d[0]; 4]; 4];
+    if d.iter().skip(1).any(|&v| v != 0) {
+        let mut f = [[0i32; 4]; 4];
+        for (out, &row) in f.iter_mut().zip(d.as_chunks::<4>().0) {
+            *out = idct4(row);
+        }
+        for j in 0..4 {
+            let col = idct4([f[0][j], f[1][j], f[2][j], f[3][j]]);
+            for (row, v) in h.iter_mut().zip(col) {
+                row[j] = v;
+            }
+        }
+    }
+    add_rows(plane, stride, x, y, &h);
+}
+
+/// The per-sample form of [`idct_add`].
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    reason = "fixed-size arrays, every index below 16 or 4"
+)]
+fn idct_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
     let mut f = [0i32; 16];
     for i in 0..4 {
         let r = idct4([d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3]]);
@@ -350,6 +410,31 @@ fn idct8(d: [i32; 8]) -> [i32; 8] {
     reason = "fixed-size arrays, every index below 64 or 8"
 )]
 pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+    // With only d_00 non-zero both passes copy it to every m_ij, whatever its value.
+    let mut m = [[d[0]; 8]; 8];
+    if d.iter().skip(1).any(|&v| v != 0) {
+        let mut g = [[0i32; 8]; 8];
+        for (out, &row) in g.iter_mut().zip(d.as_chunks::<8>().0) {
+            *out = idct8(row);
+        }
+        for j in 0..8 {
+            let col = idct8(std::array::from_fn(|i| g[i][j]));
+            for (row, v) in m.iter_mut().zip(col) {
+                row[j] = v;
+            }
+        }
+    }
+    add_rows(plane, stride, x, y, &m);
+}
+
+/// The per-sample form of [`idct8_add`].
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    reason = "fixed-size arrays, every index below 64 or 8"
+)]
+fn idct8_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
     let mut g = [0i32; 64];
     for i in 0..8 {
         let r = idct8(std::array::from_fn(|j| d[8 * i + j]));
@@ -664,5 +749,68 @@ mod tests {
         }
         idct8_add(&mut plane, 8, 0, 0, &[i32::MIN; 64]);
         idct8_add(&mut plane, 8, 0, 0, &[i32::MAX; 64]);
+    }
+
+    /// Coefficient blocks: extremes, small values and random bits, dense, sparse and DC-only.
+    fn blocks<const N: usize>() -> Vec<[i32; N]> {
+        const EDGE: [i32; 9] = [i32::MIN, i32::MAX, -1, 0, 1, 31, -32, 64 * 255, -64 * 255];
+        let mut s = 1u32;
+        let mut next = move || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            s ^ (s >> 16)
+        };
+        let mut out = Vec::new();
+        for v in EDGE.into_iter().chain([i32::MAX - 31, i32::MAX - 32]) {
+            let mut d = [0; N];
+            d[0] = v;
+            out.push(d);
+            out.push([v; N]);
+            for k in 1..N {
+                let mut d = [0; N];
+                d[k] = v;
+                out.push(d);
+            }
+        }
+        for n in 0..600 {
+            out.push(std::array::from_fn(|_| match n % 3 {
+                0 => next() as i32,
+                1 => (next() % 2001) as i32 - 1000,
+                _ => EDGE[next() as usize % EDGE.len()],
+            }));
+        }
+        out
+    }
+
+    #[test]
+    fn row_adders_match_per_sample_references() {
+        const S: usize = 16;
+        let src: Vec<u8> = (0..S * S).map(|i| (i * 37 % 256) as u8).collect();
+        // (stride, x, y, plane length): inside, over each edge, short last row, far outside.
+        let places = [
+            (S, 0, 0, S * S),
+            (S, 3, 5, S * S),
+            (S, 14, 2, S * S),
+            (S, 16, 0, S * S),
+            (S, 2, 14, S * S),
+            (S, 4, 4, 6 * S + 6),
+            (0, 0, 0, S * S),
+            (S, usize::MAX, 0, S * S),
+            (S, 0, usize::MAX, S * S),
+        ];
+        for (stride, x, y, len) in places {
+            let start = &src[..len];
+            for d in blocks::<16>() {
+                let (mut got, mut want) = (start.to_vec(), start.to_vec());
+                idct_add(&mut got, stride, x, y, &d);
+                idct_add_ref(&mut want, stride, x, y, &d);
+                assert_eq!(got, want, "4x4 at {stride} {x} {y} {len}: {d:?}");
+            }
+            for d in blocks::<64>() {
+                let (mut got, mut want) = (start.to_vec(), start.to_vec());
+                idct8_add(&mut got, stride, x, y, &d);
+                idct8_add_ref(&mut want, stride, x, y, &d);
+                assert_eq!(got, want, "8x8 at {stride} {x} {y} {len}: {d:?}");
+            }
+        }
     }
 }
