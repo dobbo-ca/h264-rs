@@ -99,7 +99,7 @@ camera clips (Main 720p and High 1080p). It runs on pull requests that touch `sr
   (3840x2160, level 5.1) High stream encoded from it in CI with libx264; and a 4096x2304 level
   5.2 stream with 5 reference frames, the largest DPB those levels allow. For each it reports the
   frames per second of `oracle --frames` and of single thread ffmpeg (wall time, best of 3), the
-  CPU model, `peak_alloc` of `oracle --peak` and the max RSS. The 4K streams must also be bit
+  CPU model, `peak_alloc` of `oracle --frames --peak` and the max RSS. The 4K streams must also be bit
   exact with ffmpeg. It fails on a mismatch or a decode error, never on speed.
 
 Most of the clips carry location metadata. So the job does not cache or upload any media, the
