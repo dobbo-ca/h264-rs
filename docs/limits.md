@@ -42,4 +42,10 @@ It is the ledger's count, not the process's resident size.
 
 | Stream | Coded size | Pictures | Peak bytes |
 |---|---|---|---|
-| to be filled from CI | | | |
+| 1080p phone clip (High) | 1920x1088 | 472 | 42383724 |
+| 4K High, level 5.1, 5 reference frames | 3840x2160 | 300 | 189890656 |
+| 4K High, level 5.2, 5 reference frames | 4096x2304 | 300 | 216013963 |
+
+The largest of these, 216 MB, is about one fifth of the default `max_alloc`. Five reference
+frames is the most that levels 5.1 and 5.2 allow at these sizes. The streams come from
+`tests/phone/speed.sh`, which also reports the process's maximum resident size.

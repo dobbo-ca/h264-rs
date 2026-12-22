@@ -3,7 +3,7 @@
 A pure-Rust H.264 (AVC) decoder with strict resource limits. It is written from the ITU-T H.264
 Recommendation, has no dependencies and forbids `unsafe` code.
 
-Status: M1e: High profile (8x8 transform, scaling matrices). I, P and B slices are decoded in
+Status: milestone 1 is complete (`docs/m1-report.md`). I, P and B slices are decoded in
 CAVLC and CABAC (Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and the P macroblock types, the
 B macroblock types with direct spatial and temporal prediction, bi-prediction, explicit and
 implicit weighted prediction, quarter-sample motion compensation, the 4x4 and 8x8 transforms, 4x4

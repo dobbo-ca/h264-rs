@@ -31,8 +31,10 @@ best() {
 fps() { awk -v n="$1" -v t="$2" 'BEGIN { if (t > 0) printf "%.1f", n / t; else printf "-" }'; }
 
 fail=0
+cpu=$(lscpu | sed -n 's/^Model name: *//p')
+echo "CPU: $cpu"
 {
-  echo "CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+  echo "CPU: $cpu"
   echo
   echo "| input | frames | oracle fps | ffmpeg 1 thread fps | peak_alloc bytes | max RSS KiB | bit exact |"
   echo "|---|---|---|---|---|---|---|"
