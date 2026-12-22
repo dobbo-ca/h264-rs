@@ -47,7 +47,7 @@ for e in cycles cpu-clock task-clock; do
   fi
 done
 [ -n "$event" ] || { say "no perf event gives samples"; exit 1; }
-say "perf event: $event"
+say "perf event: $("$P" evlist -i "$w/probe.data" 2> /dev/null | grep -v '^dummy' | head -n 1)"
 say ''
 
 # The executable LOAD segment: virtual address minus file offset.
@@ -152,6 +152,7 @@ for name in 1080p 4k 720p; do
       }' > "$w/samples"
   awk -F'\t' '$2 == "bin" { print $3 }' "$w/samples" | sort -u |
     addr2line -e "$bin" -a -f -C -i > "$w/loc"
+  [ -s "$w/samples" ] && [ -s "$w/loc" ] || { say "$name: no samples in the oracle binary"; fail=1; continue; }
 
   # attr: period, stage, file, line. An address counts at its innermost frame inside this
   # repository, so inlined std code counts at the caller.
