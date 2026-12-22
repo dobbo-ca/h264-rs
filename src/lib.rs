@@ -1,10 +1,10 @@
 //! H.264 (ITU-T H.264, AVC) decoding under strict resource limits, written from the
 //! Recommendation. The build plan is `docs/design.md`.
 //!
-//! Status: milestone M1b: CAVLC I and P slices (Intra_4x4, Intra_16x16, I_PCM, P_Skip and the
-//! P macroblock types, quarter-sample motion compensation, the 4x4 transform, 4x4 scaling
+//! Status: milestone M1c: CABAC and CAVLC I and P slices (Intra_4x4, Intra_16x16, I_PCM, P_Skip
+//! and the P macroblock types, quarter-sample motion compensation, the 4x4 transform, 4x4 scaling
 //! lists), multi-slice pictures, deblocking, cropping, reference picture marking, frame_num
-//! gaps and output in C.4 bumping order through the decoded picture buffer. B slices, CABAC,
+//! gaps and output in C.4 bumping order through the decoded picture buffer. B slices,
 //! weighted prediction and the 8x8 transform are [`Error::Unsupported`] for now. Milestone 1
 //! covers progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO, other chroma formats, other bit
 //! depths, SP/SI slices and data partitioning are rejected with [`Error::Unsupported`].
@@ -71,6 +71,9 @@
 )]
 
 mod bits;
+mod cabac;
+mod cabac_mb;
+mod cabac_tables;
 mod cavlc;
 mod deblock;
 mod decoder;
@@ -244,7 +247,7 @@ impl Decoder {
 /// # Errors
 ///
 /// [`Error::NoPicture`] when the stream has no picture; [`Error::Unsupported`] for B slices,
-/// CABAC, weighted prediction and transform_8x8_mode_flag (not yet decoded) and the features
+/// weighted prediction and transform_8x8_mode_flag (not yet decoded) and the features
 /// outside milestone 1; [`Error::InvalidData`], the limit errors, [`Error::OutOfMemory`] and
 /// [`Error::Cancelled`].
 pub fn decode_into(

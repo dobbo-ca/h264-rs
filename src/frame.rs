@@ -113,6 +113,29 @@ pub(crate) struct MbInfo {
     /// reference pictures" rule of the bS (8.7.2.1), which `ref_idx` cannot answer across
     /// slices whose lists differ. Meaningful only when `kind` is Inter.
     pub ref_id: [u8; 4],
+    /// The rest is the CABAC neighbour state (9.3.3.1.1), written by mb.rs for every macroblock
+    /// of a CABAC slice (a CAVLC slice may leave it at the Default: its neighbours in other
+    /// slices are never available). The storage conventions below make the I_PCM and P_Skip
+    /// special cases of the ctxIdxInc rules fall out of plain reads; cabac_mb.rs relies on them.
+    ///
+    /// mb_skip_flag: the macroblock is P_Skip (kind Inter).
+    pub skip: bool,
+    /// coded_block_pattern: CodedBlockPatternLuma | CodedBlockPatternChroma << 4 (7-38). For
+    /// I_16x16 derived from mb_type (Table 7-11): luma 0 or 15, chroma 0..=2. I_PCM: 47 (all
+    /// luma bits, chroma 2). P_Skip: 0.
+    pub cbp: u8,
+    /// intra_chroma_pred_mode (0..=3) of an I_NxN or I_16x16 macroblock; 0 for every other kind.
+    pub chroma_pred_mode: u8,
+    /// coded_block_flag of each transform block that was decoded with coded_block_flag 1: bit
+    /// luma4x4BlkIdx (0..16) for the 4x4 luma blocks (the Intra16x16ACLevel block for I_16x16),
+    /// 16 + chroma4x4BlkIdx for the Cb AC blocks, 20 + chroma4x4BlkIdx for Cr AC, 24 luma DC
+    /// (Intra16x16DCLevel), 25 Cb DC, 26 Cr DC (`cabac_mb::Block::cbf_bit`). A block that was
+    /// not parsed (cbp bit clear, not I_16x16, ...) has 0. I_PCM: all 27 bits set. P_Skip: 0.
+    pub cbf: u32,
+    /// Abs(mvd_l0) by luma4x4BlkIdx, `[horizontal, vertical]`, saturated to 255 (9.3.3.1.1.7
+    /// compares only with 2 and 32). Every 4x4 block of a partition holds that partition's mvd;
+    /// 0 for intra macroblocks and P_Skip.
+    pub mvd: [[u8; 2]; 16],
 }
 
 /// One entry of RefPicList0 as the macroblock layer sees it (8.4.2.1).
