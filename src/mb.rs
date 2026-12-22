@@ -97,6 +97,7 @@ pub(crate) fn decode_slice(
     let mut addr = s.header.first_mb_in_slice as usize;
     let stop = r.stop_bit().unwrap_or(0);
     let inter = s.header.slice_type != SliceType::I;
+    let mut res = Residual::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
@@ -120,7 +121,7 @@ pub(crate) fn decode_slice(
                 return Ok(());
             }
         }
-        macroblock(&mut Ent::Vlc(&mut *r), s, f, addr, &mut qp)?;
+        macroblock(&mut Ent::Vlc(&mut *r), s, f, addr, &mut qp, &mut res)?;
         // `macroblock` checked addr < the number of macroblocks.
         addr += 1;
         if r.pos() >= stop {
@@ -148,18 +149,14 @@ fn decode_slice_cabac(
     let mut c = Cabac::new(r.clone(), s.header.slice_qp, init_idc)?;
     let mut prev_dqp = false;
     let mut addr = s.header.first_mb_in_slice as usize;
+    let mut res = Residual::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let (mb_x, mb_y) = mb_pos(f, addr)?;
+        let pos = mb_pos(f, addr)?;
         let skipped = ty != SliceType::I && {
-            let a = f.avail(mb_x, mb_y, -1, 0, s.slice_num).copied();
-            let b = f.avail(mb_x, mb_y, 0, -1, s.slice_num).copied();
-            let nb = Nb {
-                a: a.as_ref(),
-                b: b.as_ref(),
-            };
+            let nb = left_up(f, pos, s.slice_num);
             if ty == SliceType::B {
                 cabac_mb::mb_skip_flag_b(&mut c, nb)?
             } else {
@@ -171,7 +168,7 @@ fn decode_slice_cabac(
             prev_dqp = false;
         } else {
             let mut e = Ent::Cabac(&mut c, &mut prev_dqp);
-            macroblock(&mut e, s, f, addr, &mut qp)?;
+            macroblock(&mut e, s, f, addr, &mut qp, &mut res)?;
         }
         if cabac_mb::end_of_slice_flag(&mut c)? {
             return Ok(());
@@ -331,20 +328,20 @@ impl Ent<'_, '_> {
         }
     }
 
-    /// residual() of a macroblock of `kind`; `a` and `b` are the left and upper macroblocks
-    /// when available, `t8` is transform_size_8x8_flag.
+    /// residual() of a macroblock of `kind` into `res`; `nb` holds the left and upper
+    /// macroblocks when available, `t8` is transform_size_8x8_flag.
     fn residual(
         &mut self,
         i16: bool,
         kind: MbKind,
         cbp: (u8, u8),
-        a: Option<&MbInfo>,
-        b: Option<&MbInfo>,
+        nb: Nb<'_>,
         t8: bool,
-    ) -> Result<Residual> {
+        res: &mut Residual,
+    ) -> Result<()> {
         match self {
-            Self::Vlc(r) => read_residual(r, i16, cbp, a, b, t8),
-            Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, Nb { a, b }, t8),
+            Self::Vlc(r) => read_residual(r, i16, cbp, nb, t8, res),
+            Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, nb, t8, res),
         }
     }
 }
@@ -386,7 +383,9 @@ struct Mb {
     cbp_c: u8,
 }
 
-/// The levels of one macroblock, in scan order, and the TotalCoeff of each block.
+/// The levels of one macroblock, in scan order, and the TotalCoeff of each block. One per
+/// slice: only `tc` and `cbf` are reset per macroblock, so the levels of a block that was not
+/// parsed are those of an earlier macroblock and must not be read (its `tc` is 0).
 struct Residual {
     luma_dc: [i32; 16],
     /// By luma4x4BlkIdx; for Intra_16x16 the AC levels sit at 1..16.
@@ -424,16 +423,12 @@ fn macroblock(
     f: &mut Frame,
     addr: usize,
     qp: &mut u8,
+    res: &mut Residual,
 ) -> Result<()> {
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let ty = s.header.slice_type;
     let slice = s.slice_num;
-    let a = f.avail(mb_x, mb_y, -1, 0, slice).copied();
-    let b = f.avail(mb_x, mb_y, 0, -1, slice).copied();
-    let cnb = Nb {
-        a: a.as_ref(),
-        b: b.as_ref(),
-    };
+    let cnb = left_up(f, (mb_x, mb_y), slice);
     let raw = e.mb_type(ty, cnb)?;
     // Tables 7-13 and 7-14: the inter types come first (P 0..=4, B 0..=22), then the intra
     // types of Table 7-11.
@@ -443,7 +438,7 @@ fn macroblock(
         SliceType::B => 23,
     };
     let Some(mb_type) = raw.checked_sub(intra_base) else {
-        return inter_mb(e, s, f, addr, (mb_x, mb_y), raw, qp);
+        return inter_mb(e, s, f, (addr, (mb_x, mb_y)), raw, qp, res);
     };
     if mb_type == 25 {
         return pcm(e, s, f, addr, (mb_x, mb_y));
@@ -452,8 +447,8 @@ fn macroblock(
     // for intra prediction, and (8.3.1.1) sets dcPredModePredictedFlag. nC (a, b) is not
     // affected.
     let cip = s.pps.constrained_intra_pred;
-    let ia = a.filter(|m| usable(cip, m));
-    let ib = b.filter(|m| usable(cip, m));
+    let ia = cnb.a.filter(|m| usable(cip, m));
+    let ib = cnb.b.filter(|m| usable(cip, m));
     let nb = Neighbours {
         a: ia.is_some(),
         b: ib.is_some(),
@@ -474,11 +469,11 @@ fn macroblock(
         for (blk, &(bx, by)) in BLK_XY.iter().enumerate().step_by(n) {
             let left = match bx.checked_sub(1) {
                 Some(x) => modes.get(blk_at(x, by)).copied(),
-                None => neighbour_mode(ia.as_ref(), 15, by),
+                None => neighbour_mode(ia, 15, by),
             };
             let above = match by.checked_sub(1) {
                 Some(y) => modes.get(blk_at(bx, y)).copied(),
-                None => neighbour_mode(ib.as_ref(), bx, 15),
+                None => neighbour_mode(ib, bx, 15),
             };
             // 8.3.1.1: dcPredModePredictedFlag when a neighbour is unavailable.
             let pred = left.zip(above).map_or(2, |(l, u)| l.min(u));
@@ -498,7 +493,7 @@ fn macroblock(
     };
     qp_delta(e, qp, i16 || cbp_l != 0 || cbp_c != 0)?;
     let kind = if i16 { MbKind::I16x16 } else { MbKind::I4x4 };
-    let res = e.residual(i16, kind, (cbp_l, cbp_c), a.as_ref(), b.as_ref(), t8)?;
+    e.residual(i16, kind, (cbp_l, cbp_c), cnb, t8, res)?;
     let qp_c = chroma_qps(s, *qp);
     let m = Mb {
         x: mb_x,
@@ -515,7 +510,7 @@ fn macroblock(
         chroma_mode,
         cbp_c,
     };
-    reconstruct(f, s.scale, s.scale8, &m, &res)?;
+    reconstruct(f, s.scale, s.scale8, &m, res)?;
     let info = MbInfo {
         transform_8x8: t8,
         intra4x4_modes: modes,
@@ -563,6 +558,14 @@ fn mb_pos(f: &Frame, addr: usize) -> Result<(usize, usize)> {
         addr.checked_rem(f.width_mbs).unwrap_or(0),
         addr.checked_div(f.width_mbs).unwrap_or(0),
     ))
+}
+
+/// mbAddrA and mbAddrB of the macroblock at `(x, y)` of slice `slice`, borrowed from `f`.
+fn left_up(f: &Frame, (x, y): (usize, usize), slice: u32) -> Nb<'_> {
+    Nb {
+        a: f.avail(x, y, -1, 0, slice),
+        b: f.avail(x, y, 0, -1, slice),
+    }
 }
 
 /// Whether the neighbour `m` may be used for intra prediction: any decoded macroblock, or with
@@ -924,17 +927,12 @@ fn inter_mb(
     e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
-    addr: usize,
-    pos: (usize, usize),
+    (addr, pos): (usize, (usize, usize)),
     mb_type: u32,
     qp: &mut u8,
+    res: &mut Residual,
 ) -> Result<()> {
-    let a = f.avail(pos.0, pos.1, -1, 0, s.slice_num).copied();
-    let b = f.avail(pos.0, pos.1, 0, -1, s.slice_num).copied();
-    let nb = Nb {
-        a: a.as_ref(),
-        b: b.as_ref(),
-    };
+    let nb = left_up(f, pos, s.slice_num);
     let is_b = s.header.slice_type == SliceType::B;
     // The shape (0: 16x16, 1: 16x8, 2: 8x16, 3: four 8x8) and the prediction mode masks of the
     // first and second partition.
@@ -1035,36 +1033,36 @@ fn inter_mb(
         }
     }
     derive(s, f, &mut cur, pos, parts.as_slice())?;
+    // `derive` wrote samples, not records: the same neighbours, borrowed again.
+    let nb = left_up(f, pos, s.slice_num);
     let cbp = e.cbp(false, nb)?;
     let t8 = cbp & 15 != 0 && s.pps.transform_8x8_mode && no_sub_8x8 && e.transform_8x8(nb)?;
     cur.transform_8x8 = t8;
     qp_delta(e, qp, cbp != 0)?;
-    let kind = MbKind::Inter;
-    let res = e.residual(
-        false,
-        kind,
-        (cbp & 15, cbp >> 4),
-        a.as_ref(),
-        b.as_ref(),
-        t8,
-    )?;
     let qp_c = chroma_qps(s, *qp);
-    let mb = Mb {
-        x: pos.0,
-        y: pos.1,
-        qp: *qp,
-        qp_c,
-        nb: Neighbours::default(),
-        luma: Luma::Inter,
-        t8,
-        chroma_mode: 0,
-        cbp_c: cbp >> 4,
+    // With cbp 0 there is no residual() to read and nothing to add to the prediction.
+    let (total_coeff, cbf) = if cbp == 0 {
+        ([0; 24], 0)
+    } else {
+        e.residual(false, MbKind::Inter, (cbp & 15, cbp >> 4), nb, t8, res)?;
+        let mb = Mb {
+            x: pos.0,
+            y: pos.1,
+            qp: *qp,
+            qp_c,
+            nb: Neighbours::default(),
+            luma: Luma::Inter,
+            t8,
+            chroma_mode: 0,
+            cbp_c: cbp >> 4,
+        };
+        reconstruct(f, s.scale, s.scale8, &mb, res)?;
+        (res.tc, res.cbf)
     };
-    reconstruct(f, s.scale, s.scale8, &mb, &res)?;
     let info = MbInfo {
-        total_coeff: res.tc,
+        total_coeff,
         cbp,
-        cbf: res.cbf,
+        cbf,
         ..with_slice(s, cur, *qp, qp_c)
     };
     if let Some(slot) = f.mbs.get_mut(addr) {
@@ -1132,19 +1130,19 @@ fn pcm(
     Ok(())
 }
 
-/// residual() (7.3.5.3) of an Intra macroblock with the coded_block_pattern `(luma, chroma)`;
-/// `a` and `b` are the left and upper macroblocks when available (for nC). With `t8`
+/// residual() (7.3.5.3) of a CAVLC macroblock with the coded_block_pattern `(luma, chroma)`
+/// into `res`; `nb` holds the left and upper macroblocks when available (for nC). With `t8`
 /// (transform_size_8x8_flag) the four 4x4 blocks of each 8x8 block are also interleaved into
 /// `luma8` (7.3.5.3.1); nC and `tc` stay per 4x4 block.
 fn read_residual(
     r: &mut BitReader<'_>,
     i16: bool,
     (cbp_l, cbp_c): (u8, u8),
-    a: Option<&MbInfo>,
-    b: Option<&MbInfo>,
+    Nb { a, b }: Nb<'_>,
     t8: bool,
-) -> Result<Residual> {
-    let mut res = Residual::default();
+    res: &mut Residual,
+) -> Result<()> {
+    res.tc = [0; 24];
     if i16 {
         let n = nc(&res.tc, a, b, 0, (0, 0));
         cavlc::residual_block(r, n, &mut res.luma_dc)?;
@@ -1188,13 +1186,14 @@ fn read_residual(
             }
         }
     }
-    Ok(res)
+    Ok(())
 }
 
 /// residual() of a CABAC macroblock of `kind` (I4x4, I16x16 or Inter) with the
-/// coded_block_pattern `(luma, chroma)`. `cur` is the record cabac_mb reads for the blocks of
-/// this macroblock decoded so far (kind, cbp, cbf). With `t8` (transform_size_8x8_flag) luma is
-/// one Luma8x8 block per set cbp bit, and its count goes to all four of its `tc` entries.
+/// coded_block_pattern `(luma, chroma)` into `res`. `cur` is the record cabac_mb reads for the
+/// blocks of this macroblock decoded so far (kind, cbp, cbf). With `t8`
+/// (transform_size_8x8_flag) luma is one Luma8x8 block per set cbp bit, and its count goes to all
+/// four of its `tc` entries.
 fn read_residual_cabac(
     c: &mut Cabac<'_>,
     i16: bool,
@@ -1202,8 +1201,9 @@ fn read_residual_cabac(
     (cbp_l, cbp_c): (u8, u8),
     nb: Nb<'_>,
     t8: bool,
-) -> Result<Residual> {
-    let mut res = Residual::default();
+    res: &mut Residual,
+) -> Result<()> {
+    res.tc = [0; 24];
     let mut cur = MbInfo {
         kind,
         cbp: cbp_l | (cbp_c << 4),
@@ -1251,7 +1251,7 @@ fn read_residual_cabac(
         }
     }
     res.cbf = cur.cbf;
-    Ok(res)
+    Ok(())
 }
 
 /// One CABAC residual block; a non-zero count sets its coded_block_flag bit in `cur.cbf`
@@ -1412,6 +1412,8 @@ fn reconstruct(
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
                 let d = dc.get(blk).copied().unwrap_or(0);
                 if d != 0 || tc(blk) != 0 {
+                    // No AC levels: `lv` may be an earlier macroblock's.
+                    let lv = if tc(blk) != 0 { lv } else { &[0; 16] };
                     add_block(py, sy, (lx + bx, ly + by), lv, Some(d), m.qp, &scale[0]);
                 }
             }
@@ -1436,6 +1438,12 @@ fn reconstruct(
         for (blk, (lv, d)) in acs.iter().zip(dc).enumerate() {
             if d != 0 || tc(16 + 4 * comp + blk) != 0 {
                 let pos = (8 * m.x + 4 * (blk % 2), 8 * m.y + 4 * (blk / 2));
+                // As in Intra_16x16 above.
+                let lv = if tc(16 + 4 * comp + blk) != 0 {
+                    lv
+                } else {
+                    &[0; 16]
+                };
                 add_block(plane, sc, pos, lv, Some(d), qp, ls);
             }
         }
@@ -1627,6 +1635,29 @@ mod tests {
         }));
         let pics = run(&s).unwrap();
         assert!((0..3).all(|c| all(&pics[0], c, 128)));
+    }
+
+    /// The third picture reuses the first one's frame and decodes only its first macroblock:
+    /// the second comes out as 0, not as the old samples.
+    #[test]
+    fn undecoded_macroblocks_do_not_show_an_earlier_picture() {
+        let mut s = sets(2, 1);
+        for _ in 0..2 {
+            s.extend(idr_slice(0, 1, |w, bits| {
+                pcm_mb(w, bits, |_, _, _| 9);
+                pcm_mb(w, 0, |_, _, _| 9);
+            }));
+        }
+        s.extend(idr_slice(0, 1, |w, bits| pcm_mb(w, bits, |_, _, _| 5)));
+        let pics = run(&s).unwrap();
+        assert_eq!(pics.len(), 3);
+        for plane in &pics[2].planes {
+            let w = plane.width as usize;
+            for row in plane.data.chunks(w) {
+                assert!(row[..w / 2].iter().all(|&v| v == 5));
+                assert!(row[w / 2..].iter().all(|&v| v == 0));
+            }
+        }
     }
 
     #[test]
@@ -2615,7 +2646,8 @@ mod tests {
         w.flag(true);
         let bytes = w.finish();
         let mut r = BitReader::new(&bytes);
-        let res = read_residual(&mut r, false, (0b0010, 0), None, None, true).unwrap();
+        let mut res = Residual::default();
+        read_residual(&mut r, false, (0b0010, 0), Nb::default(), true, &mut res).unwrap();
         let mut want = [0i32; 64];
         want[1] = 1;
         assert_eq!(res.luma8[1], want);
@@ -2639,7 +2671,9 @@ mod tests {
         let bytes = e.finish();
         let mut c = Cabac::new(BitReader::new(&bytes), 26, None).unwrap();
         let kind = MbKind::I4x4;
-        let res = read_residual_cabac(&mut c, false, kind, (1, 0), Nb::default(), true).unwrap();
+        let mut res = Residual::default();
+        let nb = Nb::default();
+        read_residual_cabac(&mut c, false, kind, (1, 0), nb, true, &mut res).unwrap();
         assert_eq!(res.luma8[0][..2], [1, 0]);
         assert_eq!(res.tc[..5], [1, 1, 1, 1, 0]);
         assert_eq!(res.cbf, 0xF);
