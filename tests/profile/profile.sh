@@ -1,7 +1,8 @@
 #!/bin/sh
 # profile.sh: report only. Where $H264_ORACLE spends its time (perf, self time), the structure of
-# the streams (for judging threading) and what ffmpeg's threads and SIMD give on the same inputs.
-# Inputs as tests/phone/speed.sh makes them. The report goes to $PROFILE_OUT and the step summary.
+# the streams (for judging threading), its speed against $H264_ORACLE_BASE (the oracle of the base
+# commit) and what ffmpeg's threads and SIMD give on the same inputs. Inputs as tests/phone/speed.sh
+# makes them. The report goes to $PROFILE_OUT and the step summary.
 # CI only; needs perf, GNU time, addr2line, readelf, and an oracle built with line info. Prints
 # symbols, source lines and counts only; perf.data stays in the temp directory.
 set -u
@@ -10,6 +11,7 @@ export LC_ALL=C
 phone=$(dirname "$0")/../phone
 root=$(cd "$phone/../.." && pwd)
 bin=$(readlink -f "$H264_ORACLE")
+basebin=$(readlink -f "${H264_ORACLE_BASE:?H264_ORACLE_BASE not set}")
 out=${PROFILE_OUT:-profile.txt}
 : > "$out"
 trap 'cat "$out" >> "$summary"; rm -rf "$w"' EXIT
@@ -86,14 +88,35 @@ structure() {
       }'
 }
 
+# once <times file> <command...>: appends the wall time of one run, in seconds.
+once() {
+  f=$1
+  shift
+  /usr/bin/time -f %e -o "$w/time" "$@" > /dev/null 2>&1 < /dev/null || return 1
+  cat "$w/time" >> "$f"
+}
+
 # best <command...>: the least wall time of 3 runs, in seconds; fails if a run fails.
 best() {
   : > "$w/times"
   for _ in 1 2 3; do
-    /usr/bin/time -f %e -o "$w/time" "$@" > /dev/null 2>&1 < /dev/null || return 1
-    cat "$w/time" >> "$w/times"
+    once "$w/times" "$@" || return 1
   done
   sort -n "$w/times" | head -n 1
+}
+
+# pair <stream>: best of 3 for both oracles, runs alternating so that host drift hits both. Sets t
+# (head) and tb (base, empty if a base run fails); fails if a head run fails.
+pair() {
+  : > "$w/t.base"
+  : > "$w/t.head"
+  ok=1
+  for _ in 1 2 3; do
+    once "$w/t.base" "$basebin" --frames "$1" || ok=0
+    once "$w/t.head" "$bin" --frames "$1" || return 1
+  done
+  t=$(sort -n "$w/t.head" | head -n 1) tb=
+  [ $ok = 0 ] || tb=$(sort -n "$w/t.base" | head -n 1)
 }
 
 fps() { awk -v n="$1" -v t="$2" 'BEGIN { if (t > 0) printf "%.1f", n / t; else printf "-" }'; }
@@ -114,11 +137,11 @@ for name in 1080p 4k 720p; do
   structure "$s" | block
 
   n=$("$bin" --frames "$s" 2> /dev/null) || { say "$name: decode error"; fail=1; continue; }
-  t=$(best "$bin" --frames "$s") || { say "$name: decode error"; fail=1; continue; }
-  say "| frames | oracle fps | ffmpeg 1 thread | ffmpeg 4 threads | ffmpeg 1 thread, no SIMD |"
+  pair "$s" || { say "$name: decode error"; fail=1; continue; }
+  say "| frames | oracle fps base / head | ffmpeg 1 thread | ffmpeg 4 threads | ffmpeg 1 thread, no SIMD |"
   say "|---|---|---|---|---|"
-  say "| $n | $(fps "$n" "$t") | $(ff "$n" "$s" -threads 1) | $(ff "$n" "$s" -threads 4) |" \
-    "$(ff "$n" "$s" -cpuflags 0 -threads 1) |"
+  say "| $n | $(fps "$n" "$tb") / $(fps "$n" "$t") | $(ff "$n" "$s" -threads 1) |" \
+    "$(ff "$n" "$s" -threads 4) | $(ff "$n" "$s" -cpuflags 0 -threads 1) |"
   say ''
 
   # About 15 s of decoding under perf.
