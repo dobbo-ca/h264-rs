@@ -1,0 +1,79 @@
+name: fuzz
+on:
+  pull_request: {}
+  schedule: [{ cron: '23 12 * * 3' }]
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Seconds per target (at most 3000; the job times out at 60 minutes)'
+        default: '600'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [annexb, nal]
+    env:
+      TARGET: ${{ matrix.target }}
+      SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
+    steps:
+      - name: Check the duration
+        run: |
+          case "$SECONDS_PER_TARGET" in *[!0-9]*|'') echo "seconds must be a number" >&2; exit 1 ;; esac
+          [ "$SECONDS_PER_TARGET" -le 3000 ] || { echo "seconds over 3000 would pass the job timeout" >&2; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - name: Install the nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - id: tool
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-v1
+      - if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly install cargo-fuzz --locked
+      - if: steps.tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-v1
+      # Seeds: the bitstreams of the m1a conformance streams.
+      - id: seeds
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-seeds
+          key: fuzz-seeds-${{ hashFiles('tests/parity/corpus.toml') }}
+      - if: steps.seeds.outputs.cache-hit != 'true'
+        name: Fetch the seed streams
+        run: |
+          sh tests/parity/fetch.sh fuzz-data m1a
+          mkdir -p fuzz-seeds
+          find fuzz-data/x -type f \( -name '*.264' -o -name '*.jsv' \) -exec cp {} fuzz-seeds/ \;
+      - if: steps.seeds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-seeds
+          key: fuzz-seeds-${{ hashFiles('tests/parity/corpus.toml') }}
+      - name: Fuzz
+        run: |
+          seeds=fuzz-seeds
+          if [ "$TARGET" = nal ]; then
+            seeds=nal-seeds
+            cargo +nightly run --manifest-path tests/fuzz/Cargo.toml --example seeds -- fuzz-seeds "$seeds"
+          fi
+          mkdir -p "tests/fuzz/corpus/$TARGET"
+          cargo +nightly fuzz run --fuzz-dir tests/fuzz "$TARGET" "tests/fuzz/corpus/$TARGET" "$seeds" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -max_len=65536 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512
+      - if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: crashers-${{ matrix.target }}
+          path: tests/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
