@@ -108,7 +108,7 @@ pub(crate) fn p_list<'a>(
         // 8-37 and 8-38: insert at refIdxLX, then drop the later copy of the same picture.
         list.insert(ref_idx.min(list.len()), Some(target));
         let mut kept = ref_idx + 1;
-        for c in kept..list.len() {
+        for c in ref_idx + 1..list.len() {
             let Some(&e) = list.get(c) else { break };
             if !key.is(e, cur, max) {
                 if let Some(slot) = list.get_mut(kept) {
@@ -125,7 +125,9 @@ pub(crate) fn p_list<'a>(
             let Some(id) = e.and_then(|e| e.slot) else {
                 return Ok(None);
             };
-            let frame = dpb.frame(id).ok_or(Error::InvalidData("reference picture"))?;
+            let frame = dpb
+                .frame(id)
+                .ok_or(Error::InvalidData("reference picture"))?;
             if frame.width_mbs != sps.width_mbs as usize
                 || frame.height_mbs != sps.height_mbs as usize
             {

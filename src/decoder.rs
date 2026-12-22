@@ -165,6 +165,13 @@ impl Decoder {
             // A redundant coded picture may be ignored; the primary one is decoded.
             return Ok(());
         }
+        // Finish the previous picture first, so an unsupported-feature error cannot drop it.
+        let id = PicId::new(&h, nal.ref_idc);
+        let same = self.cur.as_ref().is_some_and(|c| c.id == id);
+        let new_pic = h.first_mb_in_slice == 0 || !same;
+        if new_pic {
+            self.finish_picture()?;
+        }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         if pps.cabac {
             return Err(Error::Unsupported("CABAC"));
@@ -179,10 +186,7 @@ impl Decoder {
             }
             _ => {}
         }
-        let id = PicId::new(&h, nal.ref_idc);
-        let same = self.cur.as_ref().is_some_and(|c| c.id == id);
-        if h.first_mb_in_slice == 0 || !same {
-            self.finish_picture()?;
+        if new_pic {
             self.start_picture(&h, id, nal.ref_idc)?;
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
@@ -402,6 +406,8 @@ mod tests {
             r.last(),
             Some(&Err(Error::Unsupported("weighted prediction")))
         );
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0]);
     }
 
     #[test]

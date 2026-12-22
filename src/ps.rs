@@ -184,7 +184,8 @@ pub(crate) struct Sps {
 
 impl Sps {
     /// The DPB size in frames (C.4.1, A.3.1 h, E.2.1), 1..=16: `max_dec_frame_buffering` when
-    /// sent, else MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16) with
+    /// sent (inferred 0 for profiles 44, 86, 100, 110, 122, 244 with constraint_set3_flag,
+    /// E.2.1), else MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16) with
     /// MaxDpbMbs of Table A-1 for the level (1b: level_idc 9, or 11 with constraint_set3_flag
     /// in profiles 66, 77 and 88; an unknown level gives 16), and never below
     /// Max(1, max_num_ref_frames), so that the references always fit.
@@ -212,6 +213,12 @@ impl Sps {
         };
         let frames = match self.max_dec_frame_buffering {
             Some(n) => n as usize,
+            // E.2.1: inferred to be 0 for the intra profiles with constraint_set3_flag.
+            None if matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+                && self.constraint_flags & 0x10 != 0 =>
+            {
+                0
+            }
             None => max_dpb_mbs.map_or(16, |m| {
                 let mbs = u64::from(self.width_mbs) * u64::from(self.height_mbs);
                 usize::try_from(m / mbs.max(1)).map_or(16, |f| f.min(16))
