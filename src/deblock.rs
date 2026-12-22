@@ -51,6 +51,17 @@ struct Edge {
     offset_b: i8,
 }
 
+/// One edge with its thresholds (8.7.2.2), as the line filters and `crate::simd` take it.
+pub(crate) struct Filter {
+    pub(crate) vertical: bool,
+    pub(crate) chroma: bool,
+    pub(crate) bs: [u8; 4],
+    pub(crate) alpha: i32,
+    pub(crate) beta: i32,
+    /// t'C0 of each segment; None for bS 0 and 4.
+    pub(crate) tc0: [Option<i32>; 4],
+}
+
 /// The luma4x4BlkIdx of the four blocks along vertical luma edge `n` (column `n`, top to
 /// bottom) and along horizontal luma edge `n` (row `n`, left to right).
 #[rustfmt::skip]
@@ -310,22 +321,43 @@ fn filter_edge(plane: &mut [u8], stride: usize, x: usize, y: usize, e: &Edge) {
     let (Some(&alpha), Some(&beta)) = (ALPHA.get(index_a), BETA.get(index_b)) else {
         return;
     };
-    let (alpha, beta) = (i32::from(alpha), i32::from(beta));
     // t'C0 of each segment; None for bS 0 and 4.
     let tc0 = e.bs.map(|bs| {
         let row = TC0.get(usize::from(bs).checked_sub(1)?)?;
         row.get(index_a).map(|&v| i32::from(v))
     });
-    let v = e.vertical;
-    if e.chroma {
+    let filter = Filter {
+        vertical: e.vertical,
+        chroma: e.chroma,
+        bs: e.bs,
+        alpha: i32::from(alpha),
+        beta: i32::from(beta),
+        tc0,
+    };
+    if !crate::simd::deblock::filter_edge(plane, stride, x, y, &filter) {
+        filter_scalar(plane, stride, x, y, &filter);
+    }
+}
+
+/// [`filter_edge`] one line at a time, for what no kernel covers.
+pub(crate) fn filter_scalar(plane: &mut [u8], stride: usize, x: usize, y: usize, edge: &Filter) {
+    let &Filter {
+        vertical: v,
+        chroma,
+        bs,
+        alpha,
+        beta,
+        tc0,
+    } = edge;
+    if chroma {
         for_lines::<8>(plane, stride, x, y, v, |i, line| {
-            match (e.bs.get(i / 2), tc0.get(i / 2)) {
+            match (bs.get(i / 2), tc0.get(i / 2)) {
                 (Some(&4), _) => chroma_line(line, alpha, beta, None),
                 (_, Some(&Some(tc0))) => chroma_line(line, alpha, beta, Some(tc0)),
                 _ => {}
             }
         });
-    } else if e.bs == [4; 4] {
+    } else if bs == [4; 4] {
         for_lines::<16>(plane, stride, x, y, v, |_, line| {
             luma_strong(line, alpha, beta)
         });
