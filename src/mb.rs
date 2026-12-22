@@ -1,8 +1,10 @@
-//! slice_data() (7.3.4) and macroblock_layer() (7.3.5) of CAVLC I and P slices: mb_skip_run
-//! and P_Skip (8.4.1.1), mb_type (Tables 7-11 and 7-13), I_PCM samples, mb_pred() intra modes
-//! (7.3.5.1) with the Intra4x4PredMode prediction of 8.3.1.1, mb_pred() / sub_mb_pred()
-//! motion of P macroblocks (ref_idx_l0 te(v), mvd_l0, mv = mvp + mvd with [`mvpred`], then
-//! [`mc::predict`]), intra_chroma_pred_mode, coded_block_pattern me(v) (9.1.2, Table 9-4),
+//! slice_data() (7.3.4) and macroblock_layer() (7.3.5) of CAVLC and CABAC I and P slices
+//! (the two entropy decoders sit behind [`Ent`]; the macroblock flow exists once): mb_skip_run
+//! or mb_skip_flag and P_Skip (8.4.1.1), mb_type (Tables 7-11 and 7-13), I_PCM samples,
+//! mb_pred() intra modes (7.3.5.1) with the Intra4x4PredMode prediction of 8.3.1.1, mb_pred() /
+//! sub_mb_pred() motion of P macroblocks (ref_idx_l0 te(v), mvd_l0, mv = mvp + mvd with
+//! [`mvpred`], then [`mc::predict`]), intra_chroma_pred_mode, coded_block_pattern me(v) (9.1.2,
+//! Table 9-4),
 //! mb_qp_delta (7.4.5, 7-37), residual() (7.3.5.3) with nC of 9.2.1, and the reconstruction of
 //! each macroblock into the frame.
 //!
@@ -16,6 +18,8 @@
 //! [`intra::pred_4x4`]: crate::intra::pred_4x4
 
 use crate::bits::BitReader;
+use crate::cabac::Cabac;
+use crate::cabac_mb::{self, Block, Nb};
 use crate::cavlc;
 use crate::error::{Error, Result};
 use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, RefPic, blk_at};
@@ -47,14 +51,15 @@ pub(crate) struct SliceCtx<'a> {
     pub refs: &'a [Option<RefPic<'a>>],
 }
 
-/// Decodes slice_data() of one CAVLC I or P slice into `f`, starting at `r` (just after the
-/// slice header), and writes each macroblock's [`MbInfo`](crate::frame::MbInfo).
+/// Decodes slice_data() of one I or P slice into `f`, starting at `r` (just after the slice
+/// header), and writes each macroblock's [`MbInfo`](crate::frame::MbInfo).
 ///
 /// Starts at CurrMbAddr = `first_mb_in_slice` and stops when `more_rbsp_data()` is false after
-/// a macroblock or after a non-zero mb_skip_run (7.3.4). Errors: [`Error::InvalidData`] for a
-/// macroblock address past the picture (including an mb_skip_run running past it), a
-/// macroblock that is already decoded (overlapping slices), any syntax value out of range
-/// (mb_type > 25 in I or > 30 in P slices, sub_mb_type > 3, ref_idx_l0 above
+/// a macroblock or after a non-zero mb_skip_run (7.3.4); a CABAC slice (`pps.cabac`) stops
+/// after end_of_slice_flag 1 and needs cabac_alignment_one_bits first. Errors:
+/// [`Error::InvalidData`] for a macroblock address past the picture (including an mb_skip_run
+/// running past it), a macroblock that is already decoded (overlapping slices), any syntax
+/// value out of range (mb_type > 25 in I or > 30 in P slices, sub_mb_type > 3, ref_idx_l0 above
 /// num_ref_idx_active - 1 or naming no picture, coded_block_pattern > 47, mb_qp_delta out of
 /// the range -26..=25, intra mode needing unavailable samples), truncated data; whatever
 /// [`crate::cavlc`] and [`crate::intra`] return.
@@ -63,6 +68,9 @@ pub(crate) fn decode_slice(r: &mut BitReader<'_>, s: &SliceCtx<'_>, f: &mut Fram
         .ok()
         .filter(|&q| q <= 51)
         .ok_or(Error::InvalidData("slice QP"))?;
+    if s.pps.cabac {
+        return decode_slice_cabac(r, s, f, qp);
+    }
     let mut addr = s.header.first_mb_in_slice as usize;
     let stop = r.stop_bit().unwrap_or(0);
     let p = s.header.slice_type == SliceType::P;
@@ -82,11 +90,184 @@ pub(crate) fn decode_slice(r: &mut BitReader<'_>, s: &SliceCtx<'_>, f: &mut Fram
                 return Ok(());
             }
         }
-        macroblock(r, s, f, addr, &mut qp)?;
+        macroblock(&mut Ent::Vlc(&mut *r), s, f, addr, &mut qp)?;
         // `macroblock` checked addr < the number of macroblocks.
         addr += 1;
         if r.pos() >= stop {
             return Ok(());
+        }
+    }
+}
+
+/// slice_data() (7.3.4) of a CABAC slice: cabac_alignment_one_bits, then per macroblock
+/// mb_skip_flag (P) or macroblock_layer(), then end_of_slice_flag.
+fn decode_slice_cabac(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    mut qp: u8,
+) -> Result<()> {
+    while !r.pos().is_multiple_of(8) {
+        if !r.flag()? {
+            return Err(Error::InvalidData("cabac_alignment_one_bit"));
+        }
+    }
+    let p = s.header.slice_type == SliceType::P;
+    let init_idc = p.then_some(s.header.cabac_init_idc);
+    let mut c = Cabac::new(r.clone(), s.header.slice_qp, init_idc)?;
+    let mut prev_dqp = false;
+    let mut addr = s.header.first_mb_in_slice as usize;
+    loop {
+        let (mb_x, mb_y) = mb_pos(f, addr)?;
+        let skipped = p && {
+            let a = f.avail(mb_x, mb_y, -1, 0, s.slice_num).copied();
+            let b = f.avail(mb_x, mb_y, 0, -1, s.slice_num).copied();
+            let nb = Nb {
+                a: a.as_ref(),
+                b: b.as_ref(),
+            };
+            cabac_mb::mb_skip_flag(&mut c, nb)?
+        };
+        if skipped {
+            p_skip_mb(s, f, addr, qp)?;
+            prev_dqp = false;
+        } else {
+            let mut e = Ent::Cabac(&mut c, &mut prev_dqp);
+            macroblock(&mut e, s, f, addr, &mut qp)?;
+        }
+        if cabac_mb::end_of_slice_flag(&mut c)? {
+            return Ok(());
+        }
+        addr += 1;
+    }
+}
+
+/// The entropy decoder of a slice. Cabac also carries "the previous macroblock's mb_qp_delta
+/// was not 0" (9.3.3.1.1.5).
+enum Ent<'r, 'a> {
+    Vlc(&'r mut BitReader<'a>),
+    Cabac(&'r mut Cabac<'a>, &'r mut bool),
+}
+
+impl Ent<'_, '_> {
+    /// mb_type in the numbering of Tables 7-11 and 7-13 (P: 5.. is intra).
+    fn mb_type(&mut self, p: bool, nb: Nb<'_>) -> Result<u32> {
+        match self {
+            Self::Vlc(r) => r.ue_max(if p { 30 } else { 25 }, "mb_type"),
+            Self::Cabac(c, _) if p => cabac_mb::mb_type_p(c),
+            Self::Cabac(c, _) => cabac_mb::mb_type_i(c, nb),
+        }
+    }
+
+    fn sub_mb_type(&mut self) -> Result<u32> {
+        match self {
+            Self::Vlc(r) => r.ue_max(3, "sub_mb_type"),
+            Self::Cabac(c, _) => cabac_mb::sub_mb_type_p(c),
+        }
+    }
+
+    /// Intra4x4PredMode from prev_intra4x4_pred_mode_flag / rem_intra4x4_pred_mode given the
+    /// predicted mode `pred` (8.3.1.1).
+    fn intra_mode(&mut self, pred: u8) -> Result<u8> {
+        let rem = match self {
+            Self::Vlc(r) => {
+                if r.flag()? {
+                    return Ok(pred);
+                }
+                r.u(3)? as u8
+            }
+            Self::Cabac(c, _) => {
+                if cabac_mb::prev_intra4x4_pred_mode_flag(c)? {
+                    return Ok(pred);
+                }
+                cabac_mb::rem_intra4x4_pred_mode(c)?
+            }
+        };
+        Ok(if rem < pred { rem } else { rem + 1 })
+    }
+
+    fn chroma_pred_mode(&mut self, nb: Nb<'_>) -> Result<u8> {
+        match self {
+            Self::Vlc(r) => r.ue_u8(3, "intra_chroma_pred_mode"),
+            Self::Cabac(c, _) => cabac_mb::intra_chroma_pred_mode(c, nb),
+        }
+    }
+
+    /// coded_block_pattern (CodedBlockPatternLuma | Chroma << 4) of a non-Intra_16x16
+    /// macroblock; `intra` picks the me(v) column.
+    fn cbp(&mut self, intra: bool, nb: Nb<'_>) -> Result<u8> {
+        match self {
+            Self::Vlc(r) => {
+                let code = r.ue_max(47, "coded_block_pattern")?;
+                let table = if intra { &CBP_INTRA } else { &CBP_INTER };
+                Ok(table.get(code as usize).copied().unwrap_or(0))
+            }
+            Self::Cabac(c, _) => cabac_mb::coded_block_pattern(c, nb),
+        }
+    }
+
+    /// mb_qp_delta when `present`, else 0.
+    fn qp_delta(&mut self, present: bool) -> Result<i32> {
+        match self {
+            Self::Vlc(r) if present => r.se_range(-26, 25, "mb_qp_delta"),
+            Self::Vlc(_) => Ok(0),
+            Self::Cabac(c, prev) => {
+                let d = if present {
+                    cabac_mb::mb_qp_delta(c, **prev)?
+                } else {
+                    0
+                };
+                **prev = d != 0;
+                Ok(d)
+            }
+        }
+    }
+
+    /// ref_idx_l0 (te(v) / CABAC) when `num_ref_idx_active[0] > 1`, else 0, of the partition
+    /// at `at` inside the macroblock whose record so far is `cur`; the picture must exist.
+    fn ref_idx(
+        &mut self,
+        s: &SliceCtx<'_>,
+        nb: Nb<'_>,
+        cur: &MbInfo,
+        at: (usize, usize),
+    ) -> Result<i8> {
+        let n = s.header.num_ref_idx_active[0];
+        let idx = match self {
+            Self::Vlc(r) => match n {
+                0 | 1 => 0,
+                2 => u32::from(!r.flag()?),
+                _ => r.ue_max(n - 1, "ref_idx_l0")?,
+            },
+            Self::Cabac(c, _) if n > 1 => cabac_mb::ref_idx_l0(c, nb, cur, at, n - 1)?,
+            Self::Cabac(..) => 0,
+        };
+        let idx = i8::try_from(idx).map_err(|_| Error::InvalidData("ref_idx_l0"))?;
+        ref_pic(s, idx)?;
+        Ok(idx)
+    }
+
+    /// mvd_l0 component `comp` of the partition at `at`.
+    fn mvd(&mut self, nb: Nb<'_>, cur: &MbInfo, at: (usize, usize), comp: usize) -> Result<i32> {
+        match self {
+            Self::Vlc(r) => r.se_range(-32768, 32767, "mvd_l0"),
+            Self::Cabac(c, _) => cabac_mb::mvd_l0(c, nb, cur, at, comp),
+        }
+    }
+
+    /// residual() of a macroblock of `kind`; `a` and `b` are the left and upper macroblocks
+    /// when available.
+    fn residual(
+        &mut self,
+        i16: bool,
+        kind: MbKind,
+        cbp: (u8, u8),
+        a: Option<&MbInfo>,
+        b: Option<&MbInfo>,
+    ) -> Result<Residual> {
+        match self {
+            Self::Vlc(r) => read_residual(r, i16, cbp, a, b),
+            Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, Nb { a, b }),
         }
     }
 }
@@ -136,11 +317,13 @@ struct Residual {
     chroma_ac: [[[i32; 16]; 4]; 2],
     /// `MbInfo::total_coeff`.
     tc: [u8; 24],
+    /// `MbInfo::cbf` (CABAC only).
+    cbf: u32,
 }
 
 /// One macroblock_layer() (7.3.5) at `addr`: parse, reconstruct, record.
 fn macroblock(
-    r: &mut BitReader<'_>,
+    e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
     addr: usize,
@@ -148,19 +331,23 @@ fn macroblock(
 ) -> Result<()> {
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let p = s.header.slice_type == SliceType::P;
-    let raw = r.ue_max(if p { 30 } else { 25 }, "mb_type")?;
+    let slice = s.slice_num;
+    let a = f.avail(mb_x, mb_y, -1, 0, slice).copied();
+    let b = f.avail(mb_x, mb_y, 0, -1, slice).copied();
+    let cnb = Nb {
+        a: a.as_ref(),
+        b: b.as_ref(),
+    };
+    let raw = e.mb_type(p, cnb)?;
     // Table 7-13: 0..=4 are the inter types, 5..=30 the intra types of Table 7-11.
     let mb_type = match (p, raw.checked_sub(5)) {
-        (true, None) => return inter_mb(r, s, f, addr, (mb_x, mb_y), raw, qp),
+        (true, None) => return inter_mb(e, s, f, addr, (mb_x, mb_y), raw, qp),
         (true, Some(t)) => t,
         (false, _) => raw,
     };
     if mb_type == 25 {
-        return pcm(r, s, f, addr, (mb_x, mb_y));
+        return pcm(e, s, f, addr, (mb_x, mb_y));
     }
-    let slice = s.slice_num;
-    let a = f.avail(mb_x, mb_y, -1, 0, slice).copied();
-    let b = f.avail(mb_x, mb_y, 0, -1, slice).copied();
     // 8.3.1.2, 8.3.3, 8.3.4: with constrained_intra_pred an Inter neighbour is not available
     // for intra prediction, and (8.3.1.1) sets dcPredModePredictedFlag. nC (a, b) is not
     // affected.
@@ -189,30 +376,23 @@ fn macroblock(
             };
             // 8.3.1.1: dcPredModePredictedFlag when a neighbour is unavailable.
             let pred = left.zip(above).map_or(2, |(l, u)| l.min(u));
-            let mode = if r.flag()? {
-                pred
-            } else {
-                let rem = r.u(3)? as u8;
-                if rem < pred { rem } else { rem + 1 }
-            };
+            let mode = e.intra_mode(pred)?;
             if let Some(m) = modes.get_mut(blk) {
                 *m = mode;
             }
         }
     }
-    let chroma_mode = r.ue_u8(3, "intra_chroma_pred_mode")?;
+    let chroma_mode = e.chroma_pred_mode(cnb)?;
     let t = mb_type.saturating_sub(1);
     let (cbp_l, cbp_c) = if i16 {
         (if mb_type >= 13 { 15 } else { 0 }, ((t / 4) % 3) as u8)
     } else {
-        let code = r.ue_max(47, "coded_block_pattern")?;
-        let cbp = CBP_INTRA.get(code as usize).copied().unwrap_or(0);
+        let cbp = e.cbp(true, cnb)?;
         (cbp & 15, cbp >> 4)
     };
-    if i16 || cbp_l != 0 || cbp_c != 0 {
-        qp_delta(r, qp)?;
-    }
-    let res = read_residual(r, i16, (cbp_l, cbp_c), a.as_ref(), b.as_ref())?;
+    qp_delta(e, qp, i16 || cbp_l != 0 || cbp_c != 0)?;
+    let kind = if i16 { MbKind::I16x16 } else { MbKind::I4x4 };
+    let res = e.residual(i16, kind, (cbp_l, cbp_c), a.as_ref(), b.as_ref())?;
     let qp_c = chroma_qps(s, *qp);
     let m = Mb {
         x: mb_x,
@@ -229,10 +409,12 @@ fn macroblock(
         cbp_c,
     };
     reconstruct(f, s.scale, &m, &res)?;
-    let kind = if i16 { MbKind::I16x16 } else { MbKind::I4x4 };
     let info = MbInfo {
         intra4x4_modes: modes,
         total_coeff: res.tc,
+        cbp: cbp_l | (cbp_c << 4),
+        chroma_pred_mode: chroma_mode,
+        cbf: res.cbf,
         ..mb_info(s, kind, *qp, qp_c)
     };
     if let Some(slot) = f.mbs.get_mut(addr) {
@@ -273,9 +455,9 @@ fn usable(constrained_intra_pred: bool, m: &MbInfo) -> bool {
     !constrained_intra_pred || m.kind.is_intra()
 }
 
-/// mb_qp_delta (7.4.5) applied to `qp` (7-37).
-fn qp_delta(r: &mut BitReader<'_>, qp: &mut u8) -> Result<()> {
-    let delta = r.se_range(-26, 25, "mb_qp_delta")?;
+/// mb_qp_delta (7.4.5), read when `present`, applied to `qp` (7-37).
+fn qp_delta(e: &mut Ent<'_, '_>, qp: &mut u8, present: bool) -> Result<()> {
+    let delta = e.qp_delta(present)?;
     let v = (i32::from(*qp) + delta + 52) % 52;
     *qp = u8::try_from(v).unwrap_or(0);
     Ok(())
@@ -300,19 +482,6 @@ fn ref_pic<'a>(s: &SliceCtx<'a>, idx: i8) -> Result<RefPic<'a>> {
         .ok_or(Error::InvalidData("ref_idx_l0"))
 }
 
-/// ref_idx_l0 (te(v), 9.1) when `num_ref_idx_active[0] > 1`, else 0; the picture must exist.
-fn read_ref_idx(r: &mut BitReader<'_>, s: &SliceCtx<'_>) -> Result<i8> {
-    let n = s.header.num_ref_idx_active[0];
-    let idx = match n {
-        0 | 1 => 0,
-        2 => u32::from(!r.flag()?),
-        _ => r.ue_max(n - 1, "ref_idx_l0")?,
-    };
-    let idx = i8::try_from(idx).map_err(|_| Error::InvalidData("ref_idx_l0"))?;
-    ref_pic(s, idx)?;
-    Ok(idx)
-}
-
 /// A P_Skip macroblock (8.4.1.1) at `addr`: refIdxL0 0, the predicted vector, no residual,
 /// QPY = QPY,PRED.
 fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
@@ -323,6 +492,7 @@ fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()>
     let info = MbInfo {
         mv: [mv; 16],
         ref_id: [rp.id; 4],
+        skip: true,
         ..mb_info(s, MbKind::Inter, qp, chroma_qps(s, qp))
     };
     if let Some(slot) = f.mbs.get_mut(addr) {
@@ -340,19 +510,31 @@ struct Motion {
     pos: (usize, usize),
 }
 
+/// Stores `ref_idx` in `cur` for the 8x8 quadrants of the partition `(x, y, w, h)`, so the
+/// CABAC ref_idx context of the next partition sees it (the motion itself is derived later).
+fn set_ref(cur: &mut MbInfo, (x, y, w, h): (usize, usize, usize, usize), ref_idx: i8) {
+    for (q, slot) in cur.ref_idx.iter_mut().enumerate() {
+        if (x..x + w).contains(&(8 * (q % 2))) && (y..y + h).contains(&(8 * (q / 2))) {
+            *slot = ref_idx;
+        }
+    }
+}
+
 /// One partition `(x, y, w, h)` of an inter macroblock: reads mvd_l0, derives mvL0 = mvpL0 +
 /// mvd (8.4.1, wrapping), records it in `m` and predicts the samples into `f` (8.4.2).
 fn motion(
-    r: &mut BitReader<'_>,
+    e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
     m: &mut Motion,
+    nb: Nb<'_>,
     (x, y, w, h): (usize, usize, usize, usize),
     ref_idx: i8,
 ) -> Result<()> {
     let rp = ref_pic(s, ref_idx)?;
-    let dx = r.se_range(-32768, 32767, "mvd_l0")?;
-    let dy = r.se_range(-32768, 32767, "mvd_l0")?;
+    let dx = e.mvd(nb, &m.cur, (x, y), 0)?;
+    let dy = e.mvd(nb, &m.cur, (x, y), 1)?;
+    let abs = |d: i32| u8::try_from(d.unsigned_abs().min(255)).unwrap_or(255);
     let part = (x, y, w, h);
     let [px, py] = mvpred::predict(f, &m.cur, m.done, m.pos, s.slice_num, part, ref_idx);
     let mv = [px.wrapping_add(dx as i16), py.wrapping_add(dy as i16)];
@@ -362,6 +544,9 @@ fn motion(
         }
         if let Some(v) = m.cur.mv.get_mut(blk) {
             *v = mv;
+        }
+        if let Some(v) = m.cur.mvd.get_mut(blk) {
+            *v = [abs(dx), abs(dy)];
         }
         m.done |= 1u16 << blk;
         let q = blk / 4;
@@ -379,7 +564,7 @@ fn motion(
 /// motion and prediction of each partition, coded_block_pattern (Inter column), mb_qp_delta,
 /// residual and reconstruction.
 fn inter_mb(
-    r: &mut BitReader<'_>,
+    e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
     addr: usize,
@@ -389,6 +574,10 @@ fn inter_mb(
 ) -> Result<()> {
     let a = f.avail(pos.0, pos.1, -1, 0, s.slice_num).copied();
     let b = f.avail(pos.0, pos.1, 0, -1, s.slice_num).copied();
+    let nb = Nb {
+        a: a.as_ref(),
+        b: b.as_ref(),
+    };
     let mut m = Motion {
         cur: MbInfo {
             kind: MbKind::Inter,
@@ -404,24 +593,27 @@ fn inter_mb(
             _ => &[(0, 0, 8, 16), (8, 0, 8, 16)],
         };
         let mut refs = [0i8; 2];
-        for slot in refs.iter_mut().take(parts.len()) {
-            *slot = read_ref_idx(r, s)?;
+        for (&part, slot) in parts.iter().zip(&mut refs) {
+            *slot = e.ref_idx(s, nb, &m.cur, (part.0, part.1))?;
+            set_ref(&mut m.cur, part, *slot);
         }
         for (&part, &ref_idx) in parts.iter().zip(&refs) {
-            motion(r, s, f, &mut m, part, ref_idx)?;
+            motion(e, s, f, &mut m, nb, part, ref_idx)?;
         }
     } else {
         let mut sub = [0u32; 4];
         for t in &mut sub {
-            *t = r.ue_max(3, "sub_mb_type")?;
+            *t = e.sub_mb_type()?;
         }
         let mut refs = [0i8; 4];
         if mb_type == 4 {
             // P_8x8ref0: ref_idx_l0 is not coded and 0.
             ref_pic(s, 0)?;
         } else {
-            for slot in &mut refs {
-                *slot = read_ref_idx(r, s)?;
+            for (q, slot) in refs.iter_mut().enumerate() {
+                let (x, y) = (8 * (q % 2), 8 * (q / 2));
+                *slot = e.ref_idx(s, nb, &m.cur, (x, y))?;
+                set_ref(&mut m.cur, (x, y, 8, 8), *slot);
             }
         }
         for (q, (&t, &ref_idx)) in sub.iter().zip(&refs).enumerate() {
@@ -436,16 +628,14 @@ fn inter_mb(
                 // 6.4.2.2: InverseRasterScan(subMbPartIdx, w, h, 8, ..).
                 let x = 8 * (q % 2) + (i * w) % 8;
                 let y = 8 * (q / 2) + (i * w / 8) * h;
-                motion(r, s, f, &mut m, (x, y, w, h), ref_idx)?;
+                motion(e, s, f, &mut m, nb, (x, y, w, h), ref_idx)?;
             }
         }
     }
-    let code = r.ue_max(47, "coded_block_pattern")?;
-    let cbp = CBP_INTER.get(code as usize).copied().unwrap_or(0);
-    if cbp != 0 {
-        qp_delta(r, qp)?;
-    }
-    let res = read_residual(r, false, (cbp & 15, cbp >> 4), a.as_ref(), b.as_ref())?;
+    let cbp = e.cbp(false, nb)?;
+    qp_delta(e, qp, cbp != 0)?;
+    let kind = MbKind::Inter;
+    let res = e.residual(false, kind, (cbp & 15, cbp >> 4), a.as_ref(), b.as_ref())?;
     let qp_c = chroma_qps(s, *qp);
     let mb = Mb {
         x: pos.0,
@@ -463,7 +653,10 @@ fn inter_mb(
         ref_idx: m.cur.ref_idx,
         ref_id: m.cur.ref_id,
         total_coeff: res.tc,
-        ..mb_info(s, MbKind::Inter, *qp, qp_c)
+        cbp,
+        cbf: res.cbf,
+        mvd: m.cur.mvd,
+        ..mb_info(s, kind, *qp, qp_c)
     };
     if let Some(slot) = f.mbs.get_mut(addr) {
         *slot = info;
@@ -482,12 +675,16 @@ fn neighbour_mode(m: Option<&MbInfo>, x: usize, y: usize) -> Option<u8> {
 
 /// An I_PCM macroblock (7.3.5, 8.3.5): alignment, then the samples as coded.
 fn pcm(
-    r: &mut BitReader<'_>,
+    e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
     addr: usize,
     (mb_x, mb_y): (usize, usize),
 ) -> Result<()> {
+    let r = match e {
+        Ent::Vlc(r) => &mut **r,
+        Ent::Cabac(c, _) => c.reader(),
+    };
     while !r.pos().is_multiple_of(8) {
         if r.flag()? {
             return Err(Error::InvalidData("pcm_alignment_zero_bit"));
@@ -505,12 +702,19 @@ fn pcm(
             }
         }
     }
+    if let Ent::Cabac(c, prev_dqp) = e {
+        // 9.3.1.2: the engine restarts after the samples; contexts are kept.
+        c.reinit()?;
+        **prev_dqp = false;
+    }
     let qp_c = [
         transform::chroma_qp(0, s.pps.chroma_qp_index_offset),
         transform::chroma_qp(0, s.pps.second_chroma_qp_index_offset),
     ];
     let info = MbInfo {
         total_coeff: [16; 24],
+        cbp: 47,
+        cbf: 0x07FF_FFFF,
         ..mb_info(s, MbKind::Pcm, 0, qp_c)
     };
     if let Some(slot) = f.mbs.get_mut(addr) {
@@ -564,6 +768,89 @@ fn read_residual(
         }
     }
     Ok(res)
+}
+
+/// residual() of a CABAC macroblock of `kind` (I4x4, I16x16 or Inter) with the
+/// coded_block_pattern `(luma, chroma)`. `cur` is the record cabac_mb reads for the blocks of
+/// this macroblock decoded so far (kind, cbp, cbf).
+fn read_residual_cabac(
+    c: &mut Cabac<'_>,
+    i16: bool,
+    kind: MbKind,
+    (cbp_l, cbp_c): (u8, u8),
+    nb: Nb<'_>,
+) -> Result<Residual> {
+    let mut res = Residual::default();
+    let mut cur = MbInfo {
+        kind,
+        cbp: cbp_l | (cbp_c << 4),
+        ..MbInfo::default()
+    };
+    if i16 {
+        cabac_block(c, nb, &mut cur, Block::LumaDc, &mut res.luma_dc)?;
+    }
+    for (blk, lv) in res.luma.iter_mut().enumerate() {
+        if (cbp_l >> (blk / 4)) & 1 == 0 {
+            continue;
+        }
+        let t = if i16 {
+            cabac_ac(c, nb, &mut cur, Block::LumaAc(blk), lv)?
+        } else {
+            cabac_block(c, nb, &mut cur, Block::Luma4x4(blk), lv)?
+        };
+        if let Some(n) = res.tc.get_mut(blk) {
+            *n = t;
+        }
+    }
+    if cbp_c != 0 {
+        for (comp, dc) in res.chroma_dc.iter_mut().enumerate() {
+            cabac_block(c, nb, &mut cur, Block::ChromaDc(comp), dc)?;
+        }
+    }
+    if cbp_c == 2 {
+        for (comp, blocks) in res.chroma_ac.iter_mut().enumerate() {
+            for (blk, lv) in blocks.iter_mut().enumerate() {
+                let t = cabac_ac(c, nb, &mut cur, Block::ChromaAc(comp, blk), lv)?;
+                if let Some(n) = res.tc.get_mut(16 + 4 * comp + blk) {
+                    *n = t;
+                }
+            }
+        }
+    }
+    res.cbf = cur.cbf;
+    Ok(res)
+}
+
+/// One CABAC residual block; a non-zero count sets its coded_block_flag bit in `cur.cbf`
+/// before the next block, which may be its neighbour.
+fn cabac_block(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &mut MbInfo,
+    blk: Block,
+    lv: &mut [i32],
+) -> Result<u8> {
+    let n = cabac_mb::residual_block(c, nb, cur, blk, lv)?;
+    if n > 0 {
+        cur.cbf |= blk.cbf_bit();
+    }
+    Ok(n)
+}
+
+/// A 15-level CABAC AC block into `lv[1..16]`; returns its number of non-zero levels.
+fn cabac_ac(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &mut MbInfo,
+    blk: Block,
+    lv: &mut [i32; 16],
+) -> Result<u8> {
+    let mut ac = [0i32; 15];
+    let t = cabac_block(c, nb, cur, blk, &mut ac)?;
+    for (d, v) in lv.iter_mut().skip(1).zip(ac) {
+        *d = v;
+    }
+    Ok(t)
 }
 
 /// A 15-level AC block into `lv[1..16]`; returns its TotalCoeff.
@@ -687,6 +974,7 @@ fn reconstruct(f: &mut Frame, scale: &LevelScale, m: &Mb, res: &Residual) -> Res
 mod tests {
     use super::*;
     use crate::bits::BitWriter;
+    use crate::cabac::Encoder;
     use crate::ps::tests::{pps_rbsp, sps_rbsp};
     use crate::{Limits, Options, Picture, decode, decode_into};
     use std::sync::atomic::AtomicBool;
@@ -1146,5 +1434,148 @@ mod tests {
         assert_eq!(cur.mbs[1].kind, MbKind::I16x16);
         let mut cur = frame(2, 1);
         assert!(run_p(&mut cur, &[rp(0, &r0)], true, data).is_err());
+    }
+
+    /// Decodes the CABAC slice data at `r` into `f` (slice QP 26, cabac_init_idc 0).
+    fn run_cabac(
+        f: &mut Frame,
+        ty: SliceType,
+        refs: &[Option<RefPic<'_>>],
+        mut r: BitReader<'_>,
+    ) -> Result<()> {
+        let pps = crate::ps::parse_pps(&pps_rbsp((0, 3), true, 0, false, |_| {})).unwrap();
+        let mut header = p_header(refs.len() as u32);
+        header.slice_type = ty;
+        let scale = transform::level_scale(&crate::ps::ScalingMatrix {
+            l4: [[16; 16]; 6],
+            l8: [[16; 64]; 2],
+        });
+        let s = SliceCtx {
+            header: &header,
+            pps: &pps,
+            slice_num: 0,
+            scale: &scale,
+            refs,
+        };
+        decode_slice(&mut r, &s, f)
+    }
+
+    fn bins(e: &mut Encoder, v: &[(usize, bool)]) {
+        for &(ctx, bin) in v {
+            e.decision(ctx, bin);
+        }
+    }
+
+    /// mb_type I_16x16_2_0_0 (Table 9-36: 1 0 0 0 1 0, bin 0 at ctxIdx `ctx0`), chroma mode
+    /// DC, mb_qp_delta 0 and an empty Intra16x16DCLevel (coded_block_flag at ctxIdx `cbf`).
+    fn i16_dc_mb(e: &mut Encoder, ctx0: usize, cbf: usize) {
+        e.decision(ctx0, true);
+        e.terminate(false);
+        bins(e, &[(6, false), (7, false), (9, true), (10, false)]);
+        bins(e, &[(64, false), (60, false), (cbf, false)]);
+    }
+
+    #[test]
+    fn cabac_i16x16_dc_without_residual_is_flat() {
+        let mut e = Encoder::new(26, None);
+        i16_dc_mb(&mut e, 3, 88);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut cur = frame(1, 1);
+        run_cabac(&mut cur, SliceType::I, &[], BitReader::new(&bytes)).unwrap();
+        assert!(cur.planes.iter().all(|p| p.iter().all(|&v| v == 128)));
+        assert_eq!(cur.mbs[0].kind, MbKind::I16x16);
+        assert_eq!(cur.mbs[0].cbp, 0);
+    }
+
+    #[test]
+    fn cabac_pcm_then_i16x16_restarts_the_engine() {
+        let mut e = Encoder::new(26, None);
+        e.decision(3, true);
+        e.terminate(true);
+        e.pcm(&[77; 384]);
+        e.terminate(false);
+        // The I_PCM neighbour on the left: mb_type inc 1, coded_block_flag inc 3.
+        i16_dc_mb(&mut e, 4, 88);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut cur = frame(2, 1);
+        run_cabac(&mut cur, SliceType::I, &[], BitReader::new(&bytes)).unwrap();
+        assert_eq!(cur.mbs[0].kind, MbKind::Pcm);
+        assert_eq!((cur.mbs[0].cbp, cur.mbs[0].cbf), (47, 0x07FF_FFFF));
+        assert_eq!(cur.mbs[1].kind, MbKind::I16x16);
+        assert!(cur.planes[0].iter().all(|&v| v == 77));
+        assert!(cur.planes[1].iter().all(|&v| v == 77));
+    }
+
+    #[test]
+    fn cabac_p_skip_then_p_l0_16x16() {
+        let r0 = ramp(2, 1);
+        let mut e = Encoder::new(26, Some(0));
+        e.decision(11, true); // mb_skip_flag
+        e.terminate(false);
+        e.decision(11, false);
+        bins(&mut e, &[(14, false), (15, false), (16, false)]); // P_L0_16x16
+        // mvd_l0 x = 4: TU prefix 1111 0, then the sign; y = 0.
+        bins(&mut e, &[(40, true), (43, true), (44, true), (45, true), (46, false)]);
+        e.bypass(false);
+        e.decision(47, false);
+        // coded_block_pattern 0: luma bins (inc 1, 1, 3, 3 next to a skipped left macroblock),
+        // chroma bin 0.
+        bins(&mut e, &[(74, false), (74, false), (76, false), (76, false), (77, false)]);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut cur = frame(2, 1);
+        let refs = [rp(0, &r0)];
+        run_cabac(&mut cur, SliceType::P, &refs, BitReader::new(&bytes)).unwrap();
+        assert!(cur.mbs[0].skip && !cur.mbs[1].skip);
+        assert_eq!(cur.mbs[1].mv, [[4, 0]; 16]);
+        assert_eq!(cur.mbs[1].mvd, [[4, 0]; 16]);
+        assert_eq!(cur.mbs[1].cbp, 0);
+        let st = cur.stride[0];
+        assert_eq!(cur.planes[0][5 * st + 19], r0.planes[0][5 * st + 20]);
+        assert_eq!(cur.planes[0][5 * st + 3], r0.planes[0][5 * st + 3]);
+    }
+
+    #[test]
+    fn cabac_alignment_bits_must_be_one() {
+        let bytes = [0u8; 8];
+        let mut r = BitReader::new(&bytes);
+        r.u(3).unwrap();
+        let mut cur = frame(1, 1);
+        let err = run_cabac(&mut cur, SliceType::I, &[], r).unwrap_err();
+        assert_eq!(err, Error::InvalidData("cabac_alignment_one_bit"));
+    }
+
+    #[test]
+    fn cabac_end_of_slice_zero_at_the_last_macroblock_is_an_error() {
+        let mut e = Encoder::new(26, None);
+        i16_dc_mb(&mut e, 3, 88);
+        e.terminate(false);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut cur = frame(1, 1);
+        let err = run_cabac(&mut cur, SliceType::I, &[], BitReader::new(&bytes)).unwrap_err();
+        assert_eq!(err, Error::InvalidData("macroblock address"));
+    }
+
+    #[test]
+    fn cabac_truncated_and_garbage_data_is_an_error() {
+        let mut e = Encoder::new(26, None);
+        e.decision(3, true);
+        e.terminate(true);
+        e.pcm(&[9; 384]);
+        e.terminate(true);
+        let bytes = e.finish();
+        let mut cur = frame(1, 1);
+        run_cabac(&mut cur, SliceType::I, &[], BitReader::new(&bytes)).unwrap();
+        let mut cur = frame(1, 1);
+        let cut = bytes.get(..bytes.len() / 2).unwrap();
+        assert!(run_cabac(&mut cur, SliceType::I, &[], BitReader::new(cut)).is_err());
+        let r0 = ramp(1, 1);
+        for ty in [SliceType::I, SliceType::P] {
+            let mut cur = frame(1, 1);
+            let _ = run_cabac(&mut cur, ty, &[rp(0, &r0)], BitReader::new(&[0xFF; 64]));
+        }
     }
 }

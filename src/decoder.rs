@@ -184,9 +184,6 @@ impl Decoder {
             *finished = self.finish_picture();
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
-        if pps.cabac {
-            return Err(Error::Unsupported("CABAC"));
-        }
         if pps.transform_8x8_mode {
             return Err(Error::Unsupported("transform_8x8_mode_flag"));
         }

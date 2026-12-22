@@ -4,7 +4,9 @@ use crate::error::{Error, Result};
 
 const TRUNCATED: Error = Error::InvalidData("truncated");
 
-/// Reads bits from a byte slice. `pos` is the bit position from the start of `data`.
+/// Reads bits from a byte slice. `pos` is the bit position from the start of `data`. Clone: the
+/// CABAC engine takes its own copy at the start of the slice data.
+#[derive(Clone)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
