@@ -10,9 +10,11 @@
 
 use crate::frame::Frame;
 use crate::weight::Weights;
+use std::array::from_fn;
 
-/// The 6-tap filter of 8.4.2.2.1, applied to the samples at offsets -2..=3.
-const TAPS: [i32; 6] = [1, -5, 20, 20, -5, 1];
+/// The largest reference window: a 16x16 luma block and the 5 more rows and columns of the
+/// 6-tap filter.
+const WINDOW: usize = 21 * 21;
 
 /// One plane of the reference picture; reads outside it are clamped (8-239, 8-240, 8-262 to
 /// 8-269). `w` and `h` are at least 1.
@@ -23,36 +25,47 @@ struct Ref<'a> {
     h: i32,
 }
 
-impl Ref<'_> {
-    /// The sample at `(x, y)` clamped into the plane.
-    fn at(&self, x: i32, y: i32) -> i32 {
-        let (x, y) = (x.clamp(0, self.w - 1), y.clamp(0, self.h - 1));
-        let i = y as usize * self.stride + x as usize;
-        self.data.get(i).map_or(0, |&s| i32::from(s))
+impl<'a> Ref<'a> {
+    /// The `ww` x `wh` samples from `(x0, y0)` on: the plane itself when they are all inside
+    /// it, else a copy in `buf` with the coordinates clamped into the plane (8-239, 8-240,
+    /// 8-262 to 8-269). `ww` is at least 1.
+    fn window(
+        &self,
+        (x0, y0): (i32, i32),
+        (ww, wh): (usize, usize),
+        buf: &'a mut [u8; WINDOW],
+    ) -> Win<'a> {
+        if x0 >= 0 && y0 >= 0 && x0 + ww as i32 <= self.w && y0 + wh as i32 <= self.h {
+            let at = y0 as usize * self.stride + x0 as usize;
+            if let Some(s) = self.data.get(at..) {
+                let stride = self.stride;
+                return Win { s, stride };
+            }
+        }
+        for (row, y) in buf.chunks_exact_mut(ww).take(wh).zip(y0..) {
+            let at = y.clamp(0, self.h - 1) as usize * self.stride;
+            for (o, x) in row.iter_mut().zip(x0..) {
+                let i = at + x.clamp(0, self.w - 1) as usize;
+                *o = self.data.get(i).copied().unwrap_or(0);
+            }
+        }
+        Win { s: buf, stride: ww }
     }
+}
 
-    /// b1 (8-241) of the half sample right of `(x, y)`; also aa, bb, gg, s1, hh by row.
-    fn tap_h(&self, x: i32, y: i32) -> i32 {
-        TAPS.iter()
-            .zip(-2..)
-            .map(|(c, k)| c * self.at(x + k, y))
-            .sum()
-    }
+/// A reference window: rows `stride` apart, from its top-left sample on.
+#[derive(Clone, Copy)]
+struct Win<'a> {
+    s: &'a [u8],
+    stride: usize,
+}
 
-    /// h1 (8-242) of the half sample below `(x, y)`; also cc, dd, ee, m1, ff by column.
-    fn tap_v(&self, x: i32, y: i32) -> i32 {
-        TAPS.iter()
-            .zip(-2..)
-            .map(|(c, k)| c * self.at(x, y + k))
-            .sum()
-    }
-
-    /// j1 (8-246): the filter over the b1 values of six rows.
-    fn j1(&self, x: i32, y: i32) -> i32 {
-        TAPS.iter()
-            .zip(-2..)
-            .map(|(c, k)| c * self.tap_h(x, y + k))
-            .sum()
+impl Win<'_> {
+    /// `N` samples of row `y` from column `x`.
+    fn row<const N: usize>(self, x: usize, y: usize) -> [u8; N] {
+        let tail = self.s.get(y * self.stride + x..);
+        let row = tail.and_then(<[u8]>::first_chunk);
+        row.copied().unwrap_or([0; N])
     }
 }
 
@@ -61,48 +74,114 @@ fn clip1(v: i32) -> i32 {
     v.clamp(0, 255)
 }
 
-/// b, h, s, m from their intermediate value (8-243, 8-244, 8-248, 8-249).
-fn half(v1: i32) -> i32 {
-    clip1((v1 + 16) >> 5)
+/// The 6-tap filter of 8.4.2.2.1 over six rows of samples at offsets -2..=3 (8-241, 8-242);
+/// -2550..=10710.
+#[allow(clippy::indexing_slicing)] // i < W, from_fn
+fn tap<const W: usize>([a, b, c, d, e, f]: [[u8; W]; 6]) -> [i16; W] {
+    from_fn(|i| {
+        let v = |r: &[u8; W]| i16::from(r[i]);
+        v(&a) + v(&f) - 5 * (v(&b) + v(&e)) + 20 * (v(&c) + v(&d))
+    })
 }
 
-/// The luma prediction sample for integer position `(x, y)` and fraction `(fx, fy)` in
-/// quarter samples (Table 8-12, 8-250 to 8-261). G is `(x, y)`, H `(x + 1, y)`, M `(x, y + 1)`;
-/// b is right of G, h below G, m below H, s right of M.
-fn luma(r: &Ref<'_>, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
-    let g = |dx: i32, dy: i32| r.at(x + dx, y + dy);
-    let b = || half(r.tap_h(x, y));
-    let h = || half(r.tap_v(x, y));
-    let j = || clip1((r.j1(x, y) + 512) >> 10);
-    let s = || half(r.tap_h(x, y + 1));
-    let m = || half(r.tap_v(x + 1, y));
-    let avg = |p: i32, q: i32| (p + q + 1) >> 1;
-    match (fx, fy) {
-        (0, 1) => avg(g(0, 0), h()),
-        (0, 2) => h(),
-        (0, 3) => avg(g(0, 1), h()),
-        (1, 0) => avg(g(0, 0), b()),
-        (1, 1) => avg(b(), h()),
-        (1, 2) => avg(h(), j()),
-        (1, 3) => avg(h(), s()),
-        (2, 0) => b(),
-        (2, 1) => avg(b(), j()),
-        (2, 2) => j(),
-        (2, 3) => avg(j(), s()),
-        (3, 0) => avg(g(1, 0), b()),
-        (3, 1) => avg(b(), m()),
-        (3, 2) => avg(j(), m()),
-        (3, 3) => avg(m(), s()),
-        _ => g(0, 0),
+/// b, h, s, m from their intermediate values (8-243, 8-244, 8-248, 8-249).
+#[allow(clippy::indexing_slicing)] // i < W, from_fn
+fn half<const W: usize>(v1: &[i16; W]) -> [u8; W] {
+    from_fn(|i| ((v1[i] + 16) >> 5).clamp(0, 255) as u8)
+}
+
+/// j (8-246, 8-247) of block row `j`: the filter over the b1 values of window rows
+/// `j..j + 6`, `j` below 16.
+#[allow(clippy::indexing_slicing)] // j + k <= 20 and i < W
+fn centre<const W: usize>(b1: &[[i16; W]; 21], j: usize) -> [u8; W] {
+    from_fn(|i| {
+        let v = |k: usize| i32::from(b1[j + k][i]);
+        let j1 = v(0) + v(5) - 5 * (v(1) + v(4)) + 20 * (v(2) + v(3));
+        clip1((j1 + 512) >> 10) as u8
+    })
+}
+
+/// The rounded average of two rows (8-250 to 8-261).
+#[allow(clippy::indexing_slicing)] // i < W, from_fn
+fn avg<const W: usize>(p: [u8; W], q: [u8; W]) -> [u8; W] {
+    from_fn(|i| ((u16::from(p[i]) + u16::from(q[i]) + 1) >> 1) as u8)
+}
+
+/// Writes `row(j)` to row `j < bh` of the `W` wide block in `buf`.
+fn rows<const W: usize>(buf: &mut [u8; 256], bh: usize, row: impl Fn(usize) -> [u8; W]) {
+    let (out, _) = buf.as_chunks_mut::<W>();
+    for (j, o) in out.iter_mut().take(bh).enumerate() {
+        *o = row(j);
     }
 }
 
-/// The chroma prediction sample (8-270) for integer position `(x, y)` and fraction
-/// `(fx, fy)` in eighth samples.
-fn chroma(r: &Ref<'_>, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
-    let (a, b) = (r.at(x, y), r.at(x + 1, y));
-    let (c, d) = (r.at(x, y + 1), r.at(x + 1, y + 1));
-    ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32) >> 6
+/// The luma prediction of a `W` x `bh` block (`bh` at most 16) at fraction `(fx, fy)` in
+/// quarter samples (Table 8-12, 8-250 to 8-261). `win` starts 2 rows and columns before the
+/// block's integer position. G is the sample there, H right of it, M below it; b is right of
+/// G, h below G, m below H, s right of M.
+fn luma<const W: usize>(buf: &mut [u8; 256], win: Win<'_>, bh: usize, (fx, fy): (i32, i32)) {
+    let g = |dx: usize, dy: usize, j: usize| win.row::<W>(2 + dx, 2 + dy + j);
+    // b1 of window row y.
+    let b1 = |y: usize| tap::<W>(from_fn(|k| win.row(k, y)));
+    let b = |j: usize| half(&b1(j + 2));
+    let s = |j: usize| half(&b1(j + 3));
+    // The vertical half sample of the column `dx` right of G.
+    let vertical = |dx: usize, j: usize| half(&tap::<W>(from_fn(|k| win.row(2 + dx, j + k))));
+    let h = |j: usize| vertical(0, j);
+    let m = |j: usize| vertical(1, j);
+    match (fx, fy) {
+        (0, 0) => rows(buf, bh, |j| g(0, 0, j)),
+        (0, 1) => rows(buf, bh, |j| avg(g(0, 0, j), h(j))),
+        (0, 2) => rows(buf, bh, h),
+        (0, 3) => rows(buf, bh, |j| avg(g(0, 1, j), h(j))),
+        (1, 0) => rows(buf, bh, |j| avg(g(0, 0, j), b(j))),
+        (1, 1) => rows(buf, bh, |j| avg(b(j), h(j))),
+        (1, 3) => rows(buf, bh, |j| avg(h(j), s(j))),
+        (2, 0) => rows(buf, bh, b),
+        (3, 0) => rows(buf, bh, |j| avg(g(1, 0, j), b(j))),
+        (3, 1) => rows(buf, bh, |j| avg(b(j), m(j))),
+        (3, 3) => rows(buf, bh, |j| avg(m(j), s(j))),
+        // The positions that need j: b1 of every window row once.
+        _ => {
+            let mut mid = [[0; W]; 21];
+            for (y, row) in mid.iter_mut().take(bh + 5).enumerate() {
+                *row = b1(y);
+            }
+            let c = |j: usize| centre(&mid, j);
+            // b (dy 0) or s (dy 1) from the rows already filtered.
+            #[allow(clippy::indexing_slicing)] // j < 16, dy <= 1
+            let kept = |dy: usize, j: usize| half(&mid[j + 2 + dy]);
+            match (fx, fy) {
+                (1, 2) => rows(buf, bh, |j| avg(h(j), c(j))),
+                (2, 1) => rows(buf, bh, |j| avg(kept(0, j), c(j))),
+                (2, 3) => rows(buf, bh, |j| avg(c(j), kept(1, j))),
+                (3, 2) => rows(buf, bh, |j| avg(c(j), m(j))),
+                _ => rows(buf, bh, c),
+            }
+        }
+    }
+}
+
+/// The chroma prediction (8-270) of a `W` x `bh` block at fraction `(fx, fy)` in eighth
+/// samples; `win` starts at the block's integer position. The sum is at most 16352.
+#[allow(clippy::indexing_slicing)] // i < W, from_fn
+fn chroma<const W: usize>(buf: &mut [u8; 256], win: Win<'_>, bh: usize, (fx, fy): (i32, i32)) {
+    if (fx, fy) == (0, 0) {
+        return rows::<W>(buf, bh, |j| win.row(0, j));
+    }
+    let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+    let [wa, wb, wc, wd] = weights.map(|v| v as u16);
+    rows::<W>(buf, bh, |j| {
+        let (a, b) = (win.row::<W>(0, j), win.row::<W>(1, j));
+        let (c, d) = (win.row::<W>(0, j + 1), win.row::<W>(1, j + 1));
+        from_fn(|i| {
+            let sum = wa * u16::from(a[i])
+                + wb * u16::from(b[i])
+                + wc * u16::from(c[i])
+                + wd * u16::from(d[i]);
+            ((sum + 32) >> 6) as u8
+        })
+    });
 }
 
 /// Predicts one partition: luma samples `(x..x + w, y..y + h)` of `dst` (picture
@@ -151,18 +230,26 @@ fn interpolate(
         h: (16 * src.height_mbs / sub) as i32,
     };
     let [mvx, mvy] = mv.map(i32::from);
-    for j in 0..bh {
-        for i in 0..bw {
-            let (ix, iy) = ((px + i) as i32, (py + j) as i32);
-            let v = if c == 0 {
-                luma(&r, ix + (mvx >> 2), iy + (mvy >> 2), mvx & 3, mvy & 3)
-            } else {
-                chroma(&r, ix + (mvx >> 3), iy + (mvy >> 3), mvx & 7, mvy & 7)
-            };
-            if let Some(s) = buf.get_mut(j * bw + i) {
-                *s = v as u8;
-            }
-        }
+    // Bits of the vector below a whole sample; samples the filter reads besides the block,
+    // and how many of them lie before it.
+    let (shift, extra, lead) = if c == 0 { (2, 5, 2) } else { (3, 1, 0) };
+    let mask = (1 << shift) - 1;
+    let frac = (mvx & mask, mvy & mask);
+    let bh = bh.min(16);
+    let origin = (
+        px as i32 + (mvx >> shift) - lead,
+        py as i32 + (mvy >> shift) - lead,
+    );
+    let mut window = [0; WINDOW];
+    let win = r.window(origin, (bw + extra, bh + extra), &mut window);
+    match (c, bw) {
+        (0, 16) => luma::<16>(buf, win, bh, frac),
+        (0, 8) => luma::<8>(buf, win, bh, frac),
+        (0, 4) => luma::<4>(buf, win, bh, frac),
+        (1.., 8) => chroma::<8>(buf, win, bh, frac),
+        (1.., 4) => chroma::<4>(buf, win, bh, frac),
+        (1.., 2) => chroma::<2>(buf, win, bh, frac),
+        _ => return false,
     }
     true
 }
@@ -232,15 +319,30 @@ pub(crate) fn predict_bi(
         });
         let [b0, b1] = bufs;
         let [h0, h1] = have;
-        let sample =
-            |b: &[u8; 256], used: bool, i: usize| b.get(i).filter(|_| used).map(|&v| i32::from(v));
-        let out_w = 16 * dst_width_mbs / sub;
-        for oy in py..py + bh {
-            for ox in px..(px + bw).min(out_w) {
-                let i = (oy - py) * bw + (ox - px);
-                let v = combine([sample(&b0, h0, i), sample(&b1, h1, i)], wp);
-                if let Some(s) = out.get_mut(oy * out_stride + ox) {
-                    *s = v as u8;
+        // Weights 32/32 with logWD 5 and offsets 0 (8-276) are the plain average (8-273).
+        let plain = wp.is_none_or(|t| t == (5, [32, 32], [0, 0]));
+        // Samples per row inside `dst`.
+        let n = bw.min((16 * dst_width_mbs / sub).saturating_sub(px));
+        for j in 0..bh {
+            let at = (py + j) * out_stride + px;
+            let row = j * bw..j * bw + n;
+            let out = out.get_mut(at..at + n);
+            let (Some(out), Some(a), Some(b)) = (out, b0.get(row.clone()), b1.get(row)) else {
+                continue;
+            };
+            match (h0, h1) {
+                (true, false) if wp.is_none() => out.copy_from_slice(a),
+                (false, true) if wp.is_none() => out.copy_from_slice(b),
+                (true, true) if plain => {
+                    for ((s, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                        *s = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+                    }
+                }
+                _ => {
+                    for ((s, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                        let p = [h0.then(|| i32::from(a)), h1.then(|| i32::from(b))];
+                        *s = combine(p, wp) as u8;
+                    }
                 }
             }
         }
@@ -471,5 +573,226 @@ mod tests {
         let r = [Some((&b, [0, 0])), Some((&b, [0, 0]))];
         assert_eq!(run(r, Some(&wt(7, [127, 127], [127, 127]))), [255, 255]);
         assert_eq!(run(r, Some(&wt(7, [-128, -128], [-128, -128]))), [0, 0]);
+    }
+
+    /// The per-sample form of 8.4.2.2, kept as the reference for the block kernels.
+    mod reference {
+        use super::super::{Ref, clip1};
+
+        /// The 6-tap filter of 8.4.2.2.1, applied to the samples at offsets -2..=3.
+        const TAPS: [i32; 6] = [1, -5, 20, 20, -5, 1];
+
+        impl Ref<'_> {
+            /// The sample at `(x, y)` clamped into the plane.
+            fn at(&self, x: i32, y: i32) -> i32 {
+                let (x, y) = (x.clamp(0, self.w - 1), y.clamp(0, self.h - 1));
+                i32::from(self.data[y as usize * self.stride + x as usize])
+            }
+
+            /// b1 (8-241) of the half sample right of `(x, y)`; also aa, bb, gg, s1, hh.
+            fn tap_h(&self, x: i32, y: i32) -> i32 {
+                TAPS.iter()
+                    .zip(-2..)
+                    .map(|(c, k)| c * self.at(x + k, y))
+                    .sum()
+            }
+
+            /// h1 (8-242) of the half sample below `(x, y)`; also cc, dd, ee, m1, ff.
+            fn tap_v(&self, x: i32, y: i32) -> i32 {
+                TAPS.iter()
+                    .zip(-2..)
+                    .map(|(c, k)| c * self.at(x, y + k))
+                    .sum()
+            }
+
+            /// j1 (8-246): the filter over the b1 values of six rows.
+            fn j1(&self, x: i32, y: i32) -> i32 {
+                TAPS.iter()
+                    .zip(-2..)
+                    .map(|(c, k)| c * self.tap_h(x, y + k))
+                    .sum()
+            }
+        }
+
+        /// b, h, s, m from their intermediate value (8-243, 8-244, 8-248, 8-249).
+        fn half(v1: i32) -> i32 {
+            clip1((v1 + 16) >> 5)
+        }
+
+        /// The luma prediction sample for integer position `(x, y)` and fraction `(fx, fy)`
+        /// in quarter samples (Table 8-12, 8-250 to 8-261). G is `(x, y)`, H `(x + 1, y)`,
+        /// M `(x, y + 1)`; b is right of G, h below G, m below H, s right of M.
+        pub(super) fn luma(r: &Ref<'_>, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
+            let g = |dx: i32, dy: i32| r.at(x + dx, y + dy);
+            let b = || half(r.tap_h(x, y));
+            let h = || half(r.tap_v(x, y));
+            let j = || clip1((r.j1(x, y) + 512) >> 10);
+            let s = || half(r.tap_h(x, y + 1));
+            let m = || half(r.tap_v(x + 1, y));
+            let avg = |p: i32, q: i32| (p + q + 1) >> 1;
+            match (fx, fy) {
+                (0, 1) => avg(g(0, 0), h()),
+                (0, 2) => h(),
+                (0, 3) => avg(g(0, 1), h()),
+                (1, 0) => avg(g(0, 0), b()),
+                (1, 1) => avg(b(), h()),
+                (1, 2) => avg(h(), j()),
+                (1, 3) => avg(h(), s()),
+                (2, 0) => b(),
+                (2, 1) => avg(b(), j()),
+                (2, 2) => j(),
+                (2, 3) => avg(j(), s()),
+                (3, 0) => avg(g(1, 0), b()),
+                (3, 1) => avg(b(), m()),
+                (3, 2) => avg(j(), m()),
+                (3, 3) => avg(m(), s()),
+                _ => g(0, 0),
+            }
+        }
+
+        /// The chroma prediction sample (8-270) for integer position `(x, y)` and fraction
+        /// `(fx, fy)` in eighth samples.
+        pub(super) fn chroma(r: &Ref<'_>, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
+            let (a, b) = (r.at(x, y), r.at(x + 1, y));
+            let (c, d) = (r.at(x, y + 1), r.at(x + 1, y + 1));
+            ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32)
+                >> 6
+        }
+    }
+
+    /// Partition sizes in luma samples.
+    const PARTITIONS: [(usize, usize); 7] =
+        [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)];
+
+    /// A 4 x 4 macroblock frame of pseudo-random samples; with `extreme` only 0 and 255.
+    fn noise(seed: u32, extreme: bool) -> Frame {
+        let l = Arc::new(Ledger::default());
+        l.reset(1 << 20).unwrap();
+        let mut f = Frame::new(4, 4, &l).unwrap();
+        let mut state = seed;
+        for s in f.planes.iter_mut().flatten() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (state >> 24) as u8;
+            *s = match extreme {
+                true if v < 128 => 0,
+                true => 255,
+                false => v,
+            };
+        }
+        f
+    }
+
+    /// The reference samples of component `c`, row stride `bw` (as `interpolate` writes).
+    fn expected(
+        src: &Frame,
+        c: usize,
+        (px, py): (usize, usize),
+        (bw, bh): (usize, usize),
+        mv: [i16; 2],
+    ) -> [u8; 256] {
+        let sub = if c == 0 { 1 } else { 2 };
+        let r = Ref {
+            data: &src.planes[c],
+            stride: src.stride[c],
+            w: (16 * src.width_mbs / sub) as i32,
+            h: (16 * src.height_mbs / sub) as i32,
+        };
+        let [mvx, mvy] = mv.map(i32::from);
+        let mut out = [0; 256];
+        for j in 0..bh {
+            for i in 0..bw {
+                let (ix, iy) = ((px + i) as i32, (py + j) as i32);
+                let v = if c == 0 {
+                    reference::luma(&r, ix + (mvx >> 2), iy + (mvy >> 2), mvx & 3, mvy & 3)
+                } else {
+                    reference::chroma(&r, ix + (mvx >> 3), iy + (mvy >> 3), mvx & 7, mvy & 7)
+                };
+                out[j * bw + i] = v as u8;
+            }
+        }
+        out
+    }
+
+    /// All 64 chroma and (with them) all 16 luma fractions, all block sizes, with the window
+    /// inside, flush with, over each edge and corner of, and far outside the picture.
+    #[test]
+    fn block_kernels_equal_the_per_sample_reference() {
+        // Whole chroma samples (two luma samples each) from the block at luma (16, 16).
+        const D: [i16; 9] = [-4000, -11, -9, -7, 0, 3, 15, 22, 4000];
+        let sources = [noise(1, false), noise(2, true)];
+        for (n, (w, h)) in PARTITIONS.into_iter().enumerate() {
+            for f in 0..64i16 {
+                for (i, dx) in D.into_iter().enumerate() {
+                    for (k, dy) in D.into_iter().enumerate() {
+                        let mv = [8 * dx + f % 8, 8 * dy + f / 8];
+                        let src = &sources[(n + i + k) % 2];
+                        for c in 0..3 {
+                            let sub = if c == 0 { 1 } else { 2 };
+                            let (at, size) = ((16 / sub, 16 / sub), (w / sub, h / sub));
+                            let mut got = [0; 256];
+                            assert!(interpolate(&mut got, src, c, at, size, mv));
+                            let want = expected(src, c, at, size, mv);
+                            assert_eq!(got, want, "c {c} size {size:?} mv {mv:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copy, average and weighted rows against `combine` over the reference samples, with
+    /// extreme weights and offsets, inside the picture and partly outside it.
+    #[test]
+    fn combined_rows_equal_the_per_sample_reference() {
+        const W: [i32; 8] = [-128, -1, 0, 1, 32, 64, 127, 128];
+        const O: [i32; 3] = [-128, 0, 127];
+        let sources = [noise(3, false), noise(4, true)];
+        let mvs = [[5, -7], [-13, 22]];
+        let mut weights = vec![None];
+        for log_wd in 0..8 {
+            for w0 in W {
+                for w1 in W {
+                    for o0 in O {
+                        for o1 in O {
+                            weights.push(Some(wt(log_wd, [w0, w1], [o0, o1])));
+                        }
+                    }
+                }
+            }
+        }
+        for (x, y) in [(16, 16), (56, 60)] {
+            let (w, h) = (16, 8);
+            let mut samples = Vec::new();
+            for c in 0..3 {
+                let sub = if c == 0 { 1 } else { 2 };
+                let (at, size) = ((x / sub, y / sub), (w / sub, h / sub));
+                samples.push([0, 1].map(|l| expected(&sources[l], c, at, size, mvs[l])));
+            }
+            for used in [[true, false], [false, true], [true, true]] {
+                let refs = [0, 1].map(|l| used[l].then_some((&sources[l], mvs[l])));
+                for t in &weights {
+                    let mut got = noise(5, false);
+                    let mut want = noise(5, false);
+                    predict_bi(&mut got, (x, y), (w, h), refs, t.as_ref());
+                    for (c, p) in samples.iter().enumerate() {
+                        let sub = if c == 0 { 1 } else { 2 };
+                        let (bw, stride) = (w / sub, want.stride[c]);
+                        let wp = t.as_ref().map(|t| (t.log_wd[c], t.w[c], t.o[c]));
+                        for j in 0..h / sub {
+                            for i in 0..bw {
+                                let (ox, oy) = (x / sub + i, y / sub + j);
+                                if ox >= stride || oy >= 64 / sub {
+                                    continue;
+                                }
+                                let k = j * bw + i;
+                                let s = [0, 1].map(|l| used[l].then(|| i32::from(p[l][k])));
+                                want.planes[c][oy * stride + ox] = combine(s, wp) as u8;
+                            }
+                        }
+                    }
+                    assert_eq!(got.planes, want.planes, "at {x},{y} {used:?} {t:?}");
+                }
+            }
+        }
     }
 }
