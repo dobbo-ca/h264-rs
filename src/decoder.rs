@@ -1,21 +1,24 @@
 //! From NAL units to output pictures: parameter sets, the first slice of each picture
-//! (7.4.1.2.4), picture order count (8.2.1, frames), slice decoding (mb.rs), and at the end of
-//! each picture deblocking (8.7), cropping and output.
+//! (7.4.1.2.4), picture order count (poc.rs), slice decoding (mb.rs), and at the end of each
+//! picture deblocking (8.7), cropping and output.
 //!
-//! Output order: finished pictures wait in `pending` until an IDR picture, a picture with
-//! memory_management_control_operation 5, or the end of the stream, and are then output sorted
-//! by POC. This buffers a whole IDR period (a known ceiling); the DPB and bumping of C.4 (M1b)
-//! replace it.
+//! Per picture (C.4.1): frame_num gap (8.2.5.2), POC, [`Dpb::take_frame`]; per P slice
+//! `reflist::p_list` and slice decoding; at the end of the picture deblocking, then
+//! [`Dpb::finish_picture`] (marking, storage and bumping into `out`, so pictures leave in
+//! output order).
 
 use crate::bits::BitReader;
+use crate::dpb::{Decoded, Dpb, OutQueue};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
-use crate::ledger::Ledger;
+use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
-use crate::ps::{self, ParamSets, PocType, Sps};
+use crate::poc::PocState;
+use crate::ps::{self, ParamSets};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale};
-use crate::{Info, Limits, Options, Picture, deblock, mb};
+use crate::{Info, Limits, Options, Picture, deblock, mb, reflist};
+use std::sync::Arc;
 
 /// The slice header fields that 7.4.1.2.4 compares to find the first slice of a new picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,125 +49,11 @@ impl PicId {
     }
 }
 
-/// The prev* variables of 8.2.1 carried from picture to picture.
-#[derive(Debug, Default)]
-struct PocState {
-    /// prevPicOrderCntMsb and prevPicOrderCntLsb (type 0): of the previous reference picture.
-    prev_msb: i64,
-    prev_lsb: i64,
-    /// prevFrameNumOffset and prevFrameNum (types 1 and 2): of the previous picture.
-    prev_frame_num_offset: i64,
-    prev_frame_num: i64,
-}
-
-impl PocState {
-    /// PicOrderCnt (8-1) of the frame whose first slice header is `h`, and the prev* update for
-    /// the next picture. With `mmco5` the value is the one after the reset of 8.2.1 (0).
-    fn next(&mut self, h: &SliceHeader, sps: &Sps, nal_ref_idc: u8, mmco5: bool) -> Result<i32> {
-        let is_ref = nal_ref_idc != 0;
-        let frame_num = i64::from(h.frame_num);
-        let max_frame_num = 1i64 << sps.log2_max_frame_num;
-        // 8-6 and 8-11.
-        let frame_num_offset = if h.idr {
-            0
-        } else if self.prev_frame_num > frame_num {
-            self.prev_frame_num_offset.saturating_add(max_frame_num)
-        } else {
-            self.prev_frame_num_offset
-        };
-        let (top, bottom) = match &sps.poc {
-            PocType::Lsb { log2_max_lsb } => {
-                // 8.2.1.1.
-                let max = 1i64 << *log2_max_lsb;
-                let (prev_msb, prev_lsb) = if h.idr {
-                    (0, 0)
-                } else {
-                    (self.prev_msb, self.prev_lsb)
-                };
-                let lsb = i64::from(h.pic_order_cnt_lsb);
-                let msb = if lsb < prev_lsb && prev_lsb - lsb >= max / 2 {
-                    prev_msb.saturating_add(max)
-                } else if lsb > prev_lsb && lsb - prev_lsb > max / 2 {
-                    prev_msb.saturating_sub(max)
-                } else {
-                    prev_msb
-                };
-                let top = msb.saturating_add(lsb);
-                let bottom = top.saturating_add(i64::from(h.delta_pic_order_cnt_bottom));
-                if is_ref {
-                    // After mmco5: TopFieldOrderCnt of the picture after the reset.
-                    (self.prev_msb, self.prev_lsb) = if mmco5 {
-                        (0, top.saturating_sub(top.min(bottom)))
-                    } else {
-                        (msb, lsb)
-                    };
-                }
-                (top, bottom)
-            }
-            PocType::Cycle {
-                offset_for_non_ref_pic: non_ref,
-                offset_for_top_to_bottom_field: t2b,
-                offset_for_ref_frame: cycle,
-                ..
-            } => {
-                // 8.2.1.2. The cycle has at most 255 entries.
-                let n = cycle.len() as i64;
-                let mut abs = if n != 0 {
-                    frame_num_offset.saturating_add(frame_num)
-                } else {
-                    0
-                };
-                if !is_ref && abs > 0 {
-                    abs -= 1;
-                }
-                let mut expected = 0i64;
-                if abs > 0 {
-                    let cycles = (abs - 1).checked_div(n).unwrap_or(0);
-                    let in_cycle = (abs - 1).checked_rem(n).unwrap_or(0);
-                    let per_cycle: i64 = cycle.iter().map(|&v| i64::from(v)).sum();
-                    expected = cycles.saturating_mul(per_cycle);
-                    for &v in cycle.iter().take(in_cycle as usize + 1) {
-                        expected = expected.saturating_add(i64::from(v));
-                    }
-                }
-                if !is_ref {
-                    expected = expected.saturating_add(i64::from(*non_ref));
-                }
-                let [d0, d1] = h.delta_pic_order_cnt;
-                let top = expected.saturating_add(i64::from(d0));
-                let bottom = top.saturating_add(i64::from(*t2b) + i64::from(d1));
-                (top, bottom)
-            }
-            PocType::Frame => {
-                // 8.2.1.3.
-                let t = frame_num_offset.saturating_add(frame_num);
-                let t = if h.idr {
-                    0
-                } else if is_ref {
-                    t.saturating_mul(2)
-                } else {
-                    t.saturating_mul(2).saturating_sub(1)
-                };
-                (t, t)
-            }
-        };
-        // 7.4.3: after mmco5 the picture is inferred to have had frame_num 0, and the next
-        // prevFrameNumOffset is 0.
-        (self.prev_frame_num, self.prev_frame_num_offset) = if mmco5 {
-            (0, 0)
-        } else {
-            (frame_num, frame_num_offset)
-        };
-        if mmco5 {
-            return Ok(0);
-        }
-        i32::try_from(top.min(bottom)).map_err(|_| Error::InvalidData("picture order count"))
-    }
-}
-
 /// The picture under construction.
-struct Current<'l> {
-    frame: Frame<'l>,
+struct Current {
+    /// The pool slot of `frame` ([`Dpb::take_frame`]).
+    slot: u8,
+    frame: Frame,
     id: PicId,
     info: Info,
     /// Sps::crop.
@@ -173,28 +62,40 @@ struct Current<'l> {
     poc: i32,
     /// Slices decoded so far; the number of the next one.
     slices: u32,
-    mmco5: bool,
+    /// dec_ref_pic_marking() of the first slice (every slice carries the same).
+    marking: Option<RefMarking>,
+    max_num_ref_frames: u32,
+    dpb_frames: usize,
+    log2_max_frame_num: u32,
 }
 
-/// Decodes NAL units in decoding order into pictures in output order.
-pub(crate) struct Decoder<'l> {
-    ledger: &'l Ledger,
+/// Decodes NAL units in decoding order into pictures in output order. Owns its ledger, so it
+/// can live across calls (the public [`crate::Decoder`]).
+pub(crate) struct Decoder {
+    ledger: Arc<Ledger>,
     limits: Limits,
     options: Options,
     sets: ParamSets,
     poc: PocState,
-    cur: Option<Current<'l>>,
-    /// Pictures started (`Limits::max_pictures`).
+    /// Reference frames and frames waiting for output.
+    dpb: Dpb,
+    cur: Option<Current>,
+    /// Pictures started (`Limits::max_pictures`, over the decoder's life).
     count: usize,
-    /// Finished pictures of the current IDR period, in decoding order.
-    pending: Vec<Picture>,
-    /// Pictures in output order.
-    out: Vec<Picture>,
+    /// Pictures in output order, until [`Decoder::pop_output`] takes them.
+    out: OutQueue,
 }
 
-impl<'l> Decoder<'l> {
-    pub(crate) fn new(ledger: &'l Ledger, limits: &Limits, options: &Options) -> Self {
-        Self {
+impl Decoder {
+    /// A decoder with its own ledger of `limits.max_alloc` bytes. Allocates nothing else.
+    ///
+    /// Errors: [`Error::AllocLimit`] when `max_alloc` is below the fixed reserve
+    /// [`crate::ledger::SMALL`].
+    pub(crate) fn new(options: &Options, limits: &Limits) -> Result<Self> {
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(limits.max_alloc)?;
+        Ok(Self {
+            dpb: Dpb::new(Arc::clone(&ledger)),
             ledger,
             limits: *limits,
             options: *options,
@@ -202,53 +103,85 @@ impl<'l> Decoder<'l> {
             poc: PocState::default(),
             cur: None,
             count: 0,
-            pending: Vec::new(),
-            out: Vec::new(),
-        }
+            out: OutQueue::new(),
+        })
     }
 
-    /// Decodes one NAL unit.
+    /// Decodes one NAL unit. After an error in this NAL's own work the picture under
+    /// construction is dropped (the pictures finished before it are kept) and the decoder stays
+    /// usable. An error finishing the previous picture does not discard this NAL.
     pub(crate) fn push_nal(&mut self, nal: &Nal<'_>) -> Result<()> {
+        self.push(nal)
+    }
+
+    /// Drops the picture under construction, if any.
+    pub(crate) fn drop_picture(&mut self) {
+        self.cur = None;
+    }
+
+    /// The next picture in output order, with its ledger charge.
+    pub(crate) fn pop_output(&mut self) -> Option<(Picture, Held)> {
+        self.out.pop_front()
+    }
+
+    /// End of stream: finishes the picture under construction, then outputs every picture
+    /// still waiting, in output order. Decoding may continue afterwards with an IDR picture.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let r = self.finish_picture();
+        let flushed = self.dpb.flush(&mut self.out);
+        r.and(flushed)
+    }
+
+    fn push(&mut self, nal: &Nal<'_>) -> Result<()> {
         // 7.4.1.2.3: SEI, SPS, PPS, access unit delimiter, end of sequence and end of stream
         // follow the last slice of a picture.
-        if (6..=11).contains(&nal.kind) {
-            self.finish_picture()?;
-        }
-        match nal.kind {
-            1 | 5 => self.slice(nal),
+        let finished = if (6..=11).contains(&nal.kind) {
+            self.finish_picture()
+        } else {
+            Ok(())
+        };
+        let r = match nal.kind {
+            1 | 5 => return self.slice(nal),
             2..=4 => Err(Error::Unsupported("data partitioning")),
             7 => {
-                let (_held, rbsp) = nal::unescape(nal.payload, self.ledger)?;
+                let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
                 let sps = ps::parse_sps(&rbsp, &self.limits)?;
-                self.sets.set_sps(sps, self.ledger)
+                self.sets.set_sps(sps, &self.ledger)
             }
             8 => {
-                let (_held, rbsp) = nal::unescape(nal.payload, self.ledger)?;
+                let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
                 let pps = ps::parse_pps(&rbsp)?;
-                self.sets.set_pps(pps, self.ledger)
+                self.sets.set_pps(pps, &self.ledger)
             }
             _ => Ok(()),
-        }
+        };
+        finished.and(r)
     }
 
-    /// Finishes the last picture when `complete` (drops it otherwise, after an error), then
-    /// appends every finished picture to `out` in output order.
-    pub(crate) fn finish(mut self, complete: bool, out: &mut Vec<Picture>) -> Result<()> {
-        let mut r = Ok(());
-        if complete {
-            r = self.finish_picture();
-        }
-        self.flush();
-        out.append(&mut self.out);
-        r
-    }
-
+    /// Decodes a slice. A failure of its own work drops the picture under construction; a
+    /// failure finishing the previous picture is reported after the slice was decoded.
     fn slice(&mut self, nal: &Nal<'_>) -> Result<()> {
-        let (_held, rbsp) = nal::unescape(nal.payload, self.ledger)?;
+        let mut finished = Ok(());
+        let r = self.slice_work(nal, &mut finished);
+        if r.is_err() {
+            self.drop_picture();
+        }
+        r.and(finished)
+    }
+
+    fn slice_work(&mut self, nal: &Nal<'_>, finished: &mut Result<()>) -> Result<()> {
+        let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
         let h = slice::parse(&rbsp, nal.ref_idc, nal.kind, &self.sets)?;
         if h.redundant_pic_cnt > 0 {
             // A redundant coded picture may be ignored; the primary one is decoded.
             return Ok(());
+        }
+        // Finish the previous picture first, so an unsupported-feature error cannot drop it.
+        let id = PicId::new(&h, nal.ref_idc);
+        let same = self.cur.as_ref().is_some_and(|c| c.id == id);
+        let new_pic = h.first_mb_in_slice == 0 || !same;
+        if new_pic {
+            *finished = self.finish_picture();
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         if pps.cabac {
@@ -257,19 +190,25 @@ impl<'l> Decoder<'l> {
         if pps.transform_8x8_mode {
             return Err(Error::Unsupported("transform_8x8_mode_flag"));
         }
-        if h.slice_type != SliceType::I {
-            return Err(Error::Unsupported("P and B slices"));
+        match h.slice_type {
+            SliceType::B => return Err(Error::Unsupported("B slices")),
+            SliceType::P if pps.weighted_pred => {
+                return Err(Error::Unsupported("weighted prediction"));
+            }
+            _ => {}
         }
-        let id = PicId::new(&h, nal.ref_idc);
-        let same = self.cur.as_ref().is_some_and(|c| c.id == id);
-        if h.first_mb_in_slice == 0 || !same {
-            self.finish_picture()?;
+        if new_pic {
             self.start_picture(&h, id, nal.ref_idc)?;
         }
+        let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
+        let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
+        let refs = match h.slice_type {
+            SliceType::P => reflist::p_list(&self.dpb, &h, sps)?,
+            _ => Vec::new(),
+        };
         let Some(cur) = self.cur.as_mut() else {
             return Err(Error::InvalidData("slice without a picture"));
         };
-        let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let mut r = BitReader::new(&rbsp);
         r.skip(h.header_bits)?;
         let ctx = mb::SliceCtx {
@@ -277,6 +216,7 @@ impl<'l> Decoder<'l> {
             pps,
             slice_num: cur.slices,
             scale: &cur.scale,
+            refs: &refs,
         };
         mb::decode_slice(&mut r, &ctx, &mut cur.frame)?;
         cur.slices = cur.slices.saturating_add(1);
@@ -295,21 +235,31 @@ impl<'l> Decoder<'l> {
             Some(RefMarking::Adaptive(ops)) => ops.contains(&Mmco::ClearAll),
             _ => false,
         };
+        if !h.idr {
+            let (lg, n) = (sps.log2_max_frame_num, sps.max_num_ref_frames);
+            self.dpb.frame_num_gap(h.frame_num, lg, n, &mut self.out)?;
+        }
         let poc = self.poc.next(h, sps, nal_ref_idc, mmco5)?;
+        let (slot, frame) = self.dpb.take_frame(sps.width_mbs, sps.height_mbs)?;
         self.cur = Some(Current {
-            frame: Frame::new(sps.width_mbs, sps.height_mbs, self.ledger)?,
+            slot,
+            frame,
             id,
             info: sps.info(),
             crop: sps.crop,
             scale: transform::level_scale(&pps.scaling_matrix(sps)),
             poc,
             slices: 0,
-            mmco5,
+            marking: h.marking.clone(),
+            max_num_ref_frames: sps.max_num_ref_frames,
+            dpb_frames: sps.dpb_frames(),
+            log2_max_frame_num: sps.log2_max_frame_num,
         });
         Ok(())
     }
 
-    /// Deblocks, crops and queues the picture under construction, if any.
+    /// Deblocks the picture under construction, if any, and hands it to the DPB (marking,
+    /// storage, output).
     fn finish_picture(&mut self) -> Result<()> {
         let Some(mut cur) = self.cur.take() else {
             return Ok(());
@@ -317,19 +267,21 @@ impl<'l> Decoder<'l> {
         if self.options.deblocking {
             deblock::deblock_frame(&mut cur.frame);
         }
-        let (info, crop, poc) = (&cur.info, cur.crop, cur.poc);
-        let pic = cur.frame.output(info, crop, poc, self.ledger)?;
-        if cur.id.idr || cur.mmco5 {
-            self.flush();
-        }
-        self.pending.push(pic);
-        Ok(())
-    }
-
-    /// Outputs the pending pictures in POC order (stable: equal POCs keep decoding order).
-    fn flush(&mut self) {
-        self.pending.sort_by_key(|p| p.poc);
-        self.out.append(&mut self.pending);
+        let pic = Decoded {
+            slot: cur.slot,
+            frame: cur.frame,
+            poc: cur.poc,
+            reference: !cur.id.non_ref,
+            idr: cur.id.idr,
+            frame_num: cur.id.frame_num,
+            marking: cur.marking,
+            info: cur.info,
+            crop: cur.crop,
+            max_num_ref_frames: cur.max_num_ref_frames,
+            dpb_frames: cur.dpb_frames,
+            log2_max_frame_num: cur.log2_max_frame_num,
+        };
+        self.dpb.finish_picture(pic, &mut self.out)
     }
 }
 
@@ -339,74 +291,182 @@ const MISSING_SPS: Error = Error::InvalidData("PPS of a missing SPS");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ps::tests::sps_rbsp;
+    use crate::bits::BitWriter;
+    use crate::ledger::SMALL;
+    use crate::poc::tests::header;
+    use crate::ps::tests::{pps_rbsp, sps_rbsp};
+    use std::sync::atomic::AtomicBool;
 
-    fn header(idr: bool, frame_num: u32, lsb: u32) -> SliceHeader {
-        SliceHeader {
-            first_mb_in_slice: 0,
-            slice_type: SliceType::I,
-            pps_id: 0,
-            idr,
-            frame_num,
-            idr_pic_id: 0,
-            pic_order_cnt_lsb: lsb,
-            delta_pic_order_cnt_bottom: 0,
-            delta_pic_order_cnt: [0; 2],
-            redundant_pic_cnt: 0,
-            direct_spatial_mv_pred: false,
-            num_ref_idx_active: [0; 2],
-            ref_pic_list_modification: [Vec::new(), Vec::new()],
-            pred_weights: None,
-            marking: None,
-            cabac_init_idc: 0,
-            slice_qp: 26,
-            disable_deblocking_filter_idc: 0,
-            slice_alpha_c0_offset_div2: 0,
-            slice_beta_offset_div2: 0,
-            header_bits: 0,
+    type Api = crate::Decoder;
+
+    fn nal_unit(header: u8, rbsp: &[u8]) -> Vec<u8> {
+        let mut v = vec![header];
+        v.extend(nal::escape(rbsp));
+        v
+    }
+
+    /// SPS and PPS of a one-macroblock stream: POC type 0 with a 6-bit lsb, 4-bit frame_num,
+    /// 2 reference frames, 3 default list 0 entries.
+    fn param_sets(weighted: bool) -> [Vec<u8>; 2] {
+        [
+            nal_unit(0x67, &sps_rbsp(66, 0, (1, 1), true, None, |_| {})),
+            nal_unit(0x68, &pps_rbsp((0, 3), false, 0, weighted, |_| {})),
+        ]
+    }
+
+    /// An IDR picture of one I_16x16 DC macroblock without coefficients.
+    fn idr(idr_pic_id: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0); // first_mb_in_slice
+        w.ue(7); // slice_type: I
+        w.ue(0); // pic_parameter_set_id
+        w.u(4, 0); // frame_num
+        w.ue(idr_pic_id);
+        w.u(6, 0); // pic_order_cnt_lsb
+        w.flag(false); // no_output_of_prior_pics_flag
+        w.flag(false); // long_term_reference_flag
+        w.se(0); // slice_qp_delta
+        w.ue(1); // disable_deblocking_filter_idc
+        w.ue(3); // mb_type I_16x16_2_0_0
+        w.ue(0); // intra_chroma_pred_mode
+        w.se(0); // mb_qp_delta
+        w.flag(true); // coeff_token of the DC levels: no coefficients
+        nal_unit(0x65, &w.finish())
+    }
+
+    /// A P picture of one macroblock: `skip_run` P_Skip macroblocks (1 is the picture, more is
+    /// an error), sliding window marking.
+    fn p_pic(frame_num: u32, lsb: u32, ref_idc: u8, skip_run: u32, weighted: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(5); // slice_type: P
+        w.ue(0);
+        w.u(4, frame_num);
+        w.u(6, lsb);
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        if weighted {
+            w.ue(0);
+            w.ue(0);
+            for _ in 0..3 {
+                w.flag(false); // luma_weight_l0_flag
+                w.flag(false); // chroma_weight_l0_flag
+            }
         }
+        if ref_idc != 0 {
+            w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        }
+        w.se(0);
+        w.ue(1);
+        w.ue(skip_run);
+        nal_unit((ref_idc << 5) | 1, &w.finish())
     }
 
-    fn sps(poc_type: u32) -> Sps {
-        let rbsp = sps_rbsp(66, poc_type, (1, 1), true, None, |_| {});
-        ps::parse_sps(&rbsp, &Limits::default()).unwrap()
+    fn push_all(dec: &mut Api, nals: &[Vec<u8>]) -> Vec<Result<()>> {
+        let cancel = AtomicBool::new(false);
+        nals.iter().map(|n| dec.push_nal(n, &cancel)).collect()
     }
 
-    #[test]
-    fn poc_type_0_wraps_the_lsb() {
-        // 6-bit lsb: MaxPicOrderCntLsb 64.
-        let sps = sps(0);
-        let mut s = PocState::default();
-        assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), 0);
-        assert_eq!(s.next(&header(false, 1, 4), &sps, 2, false).unwrap(), 4);
-        // A non-reference picture does not move prevPicOrderCnt.
-        assert_eq!(s.next(&header(false, 2, 2), &sps, 0, false).unwrap(), 2);
-        // lsb 62 after prev lsb 4: 62 - 4 > 32, so PicOrderCntMsb is -64 (8-3).
-        assert_eq!(s.next(&header(false, 2, 62), &sps, 1, false).unwrap(), -2);
+    fn drain(dec: &mut Api) -> Vec<i32> {
+        std::iter::from_fn(|| dec.next_picture())
+            .map(|p| p.poc)
+            .collect()
     }
 
-    #[test]
-    fn poc_type_2_follows_decoding_order() {
-        // 4-bit frame_num: MaxFrameNum 16.
-        let sps = sps(2);
-        let mut s = PocState::default();
-        assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), 0);
-        assert_eq!(s.next(&header(false, 1, 0), &sps, 2, false).unwrap(), 2);
-        assert_eq!(s.next(&header(false, 2, 0), &sps, 0, false).unwrap(), 3);
-        assert_eq!(s.next(&header(false, 2, 0), &sps, 1, false).unwrap(), 4);
-        // frame_num wraps: FrameNumOffset 16, so 2 * (16 + 0).
-        assert_eq!(s.next(&header(false, 0, 0), &sps, 1, false).unwrap(), 32);
+    fn api() -> Api {
+        Api::new(Options::default(), Limits::default()).unwrap()
     }
 
     #[test]
-    fn mmco5_resets_the_order_count() {
-        let sps = sps(0);
-        let mut s = PocState::default();
-        s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
-        assert_eq!(s.next(&header(false, 1, 10), &sps, 2, true).unwrap(), 0);
-        // After the reset prevPicOrderCntMsb is 0 and prevPicOrderCntLsb the picture's
-        // tempPicOrderCnt (0 for a frame whose bottom field is not before the top).
-        assert_eq!(s.next(&header(false, 1, 6), &sps, 2, false).unwrap(), 6);
+    fn pictures_leave_in_poc_order_within_each_idr_period() {
+        let [sps, pps] = param_sets(false);
+        let nals = [
+            sps,
+            pps,
+            idr(1),
+            p_pic(1, 8, 2, 1, false),
+            p_pic(2, 4, 2, 1, false),
+            idr(2),
+            p_pic(1, 2, 2, 1, false),
+        ];
+        let mut dec = api();
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0, 4, 8, 0, 2]);
+    }
+
+    #[test]
+    fn an_error_drops_one_picture_and_decoding_goes_on_at_the_next_idr() {
+        let [sps, pps] = param_sets(false);
+        let nals = [sps, pps, idr(1), p_pic(1, 2, 2, 5, false), idr(2)];
+        let mut dec = api();
+        let r = push_all(&mut dec, &nals);
+        assert!(matches!(r.get(3), Some(Err(Error::InvalidData(_)))));
+        assert!(r.iter().enumerate().all(|(i, r)| i == 3 || r.is_ok()));
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0, 0]);
+    }
+
+    #[test]
+    fn weighted_prediction_is_unsupported() {
+        let [sps, pps] = param_sets(true);
+        let nals = [sps, pps, idr(1), p_pic(1, 2, 2, 1, true)];
+        let mut dec = api();
+        let r = push_all(&mut dec, &nals);
+        assert_eq!(
+            r.last(),
+            Some(&Err(Error::Unsupported("weighted prediction")))
+        );
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0]);
+    }
+
+    #[test]
+    fn max_pictures_counts_over_the_decoders_life() {
+        let limits = Limits {
+            max_pictures: 2,
+            ..Limits::default()
+        };
+        let mut dec = Api::new(Options::default(), limits).unwrap();
+        let [sps, pps] = param_sets(false);
+        let nals = [sps, pps, idr(1), p_pic(1, 2, 2, 1, false)];
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        let r = push_all(&mut dec, &[p_pic(2, 4, 2, 1, false)]);
+        assert_eq!(r, [Err(Error::PictureLimit)]);
+    }
+
+    #[test]
+    fn cancel_is_read_before_a_nal_unit() {
+        let [sps, _] = param_sets(false);
+        let r = api().push_nal(&sps, &AtomicBool::new(true));
+        assert_eq!(r, Err(Error::Cancelled));
+    }
+
+    #[test]
+    fn taken_pictures_release_their_ledger_bytes() {
+        let limits = Limits {
+            max_alloc: SMALL + (256 << 10),
+            ..Limits::default()
+        };
+        let mut dec = Api::new(Options::default(), limits).unwrap();
+        let cancel = AtomicBool::new(false);
+        let [sps, pps] = param_sets(false);
+        for n in [sps, pps, idr(1)] {
+            dec.push_nal(&n, &cancel).unwrap();
+        }
+        let mut taken = 0;
+        for i in 1..3000u32 {
+            let n = p_pic(i % 16, (2 * i) % 64, 2, 1, false);
+            dec.push_nal(&n, &cancel).unwrap();
+            while dec.next_picture().is_some() {
+                taken += 1;
+            }
+        }
+        dec.flush().unwrap();
+        while dec.next_picture().is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, 3000);
     }
 
     #[test]

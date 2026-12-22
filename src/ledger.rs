@@ -2,6 +2,7 @@
 //! is allocated and released when its guard drops.
 
 use crate::error::Error;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Booked at the start of every call for the small allocations that are bounded by the syntax
@@ -12,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `Error::AllocLimit` at once.
 pub(crate) const SMALL: usize = 64 << 10;
 
-/// Bytes booked against `Limits::max_alloc`.
+/// Bytes booked against `Limits::max_alloc`. Shared through an [`Arc`] so that a [`Held`] guard
+/// can live as long as the buffer it pays for (a frame in the DPB of a streaming decoder).
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     max: AtomicU64,
@@ -54,9 +56,12 @@ impl Ledger {
     }
 
     /// Books `n` bytes until the returned guard drops.
-    pub(crate) fn charge(&self, n: usize) -> Result<Held<'_>, Error> {
+    pub(crate) fn charge(self: &Arc<Self>, n: usize) -> Result<Held, Error> {
         self.reserve(n)?;
-        Ok(Held { l: self, n })
+        Ok(Held {
+            l: Arc::clone(self),
+            n,
+        })
     }
 
     /// Gives back `n` bytes booked with [`Ledger::reserve`], for a buffer that was freed.
@@ -65,14 +70,23 @@ impl Ledger {
     }
 }
 
-/// Bytes booked in a [`Ledger`], released on drop.
+/// Bytes booked in a [`Ledger`], released on drop. The guard keeps its ledger alive.
 #[derive(Debug)]
-pub(crate) struct Held<'a> {
-    l: &'a Ledger,
+pub(crate) struct Held {
+    l: Arc<Ledger>,
     n: usize,
 }
 
-impl Drop for Held<'_> {
+impl Held {
+    /// Leaves the bytes booked for the rest of the ledger's life instead of releasing them on
+    /// drop: for a picture that leaves a one-shot call such as [`crate::decode_into`], whose
+    /// output counts against `max_alloc` until the call returns.
+    pub(crate) fn keep(mut self) {
+        self.n = 0;
+    }
+}
+
+impl Drop for Held {
     fn drop(&mut self) {
         self.l.release(self.n);
     }
@@ -84,13 +98,21 @@ mod tests {
 
     #[test]
     fn charges_release_and_peak() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         l.reset(SMALL + 100).unwrap();
         let a = l.charge(60).unwrap();
         assert_eq!(l.charge(50).unwrap_err(), Error::AllocLimit);
         drop(a);
         let _b = l.charge(100).unwrap();
         assert_eq!(l.peak(), SMALL as u64 + 100);
+        assert_eq!(l.reserve(1).unwrap_err(), Error::AllocLimit);
+    }
+
+    #[test]
+    fn kept_bytes_stay_booked() {
+        let l = Arc::new(Ledger::default());
+        l.reset(SMALL + 10).unwrap();
+        l.charge(10).unwrap().keep();
         assert_eq!(l.reserve(1).unwrap_err(), Error::AllocLimit);
     }
 

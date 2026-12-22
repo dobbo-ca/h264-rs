@@ -1,8 +1,10 @@
-//! slice_data() (7.3.4) and macroblock_layer() (7.3.5) of CAVLC I slices: mb_type (Table
-//! 7-11), I_PCM samples, mb_pred() intra modes (7.3.5.1) with the Intra4x4PredMode prediction
-//! of 8.3.1.1, intra_chroma_pred_mode, coded_block_pattern me(v) (9.1.2, Table 9-4, intra
-//! column), mb_qp_delta (7.4.5, 7-37), residual() (7.3.5.3) with nC of 9.2.1, and the
-//! reconstruction of each macroblock into the frame.
+//! slice_data() (7.3.4) and macroblock_layer() (7.3.5) of CAVLC I and P slices: mb_skip_run
+//! and P_Skip (8.4.1.1), mb_type (Tables 7-11 and 7-13), I_PCM samples, mb_pred() intra modes
+//! (7.3.5.1) with the Intra4x4PredMode prediction of 8.3.1.1, mb_pred() / sub_mb_pred()
+//! motion of P macroblocks (ref_idx_l0 te(v), mvd_l0, mv = mvp + mvd with [`mvpred`], then
+//! [`mc::predict`]), intra_chroma_pred_mode, coded_block_pattern me(v) (9.1.2, Table 9-4),
+//! mb_qp_delta (7.4.5, 7-37), residual() (7.3.5.3) with nC of 9.2.1, and the reconstruction of
+//! each macroblock into the frame.
 //!
 //! Reconstruction order inside a macroblock: luma, then Cb, then Cr. Intra_4x4 goes block by
 //! block in luma4x4BlkIdx order: predict ([`intra::pred_4x4`]) then add the residual of that
@@ -16,15 +18,18 @@
 use crate::bits::BitReader;
 use crate::cavlc;
 use crate::error::{Error, Result};
-use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, blk_at};
+use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, RefPic, blk_at};
 use crate::intra::{self, Neighbours};
+use crate::mc;
+use crate::mvpred;
 use crate::ps::Pps;
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, ListScale};
 
 /// What the macroblock layer needs from its slice and picture.
 pub(crate) struct SliceCtx<'a> {
-    /// The slice header: `first_mb_in_slice`, `slice_qp` (QPY,PRED of the first macroblock),
+    /// The slice header: `slice_type`, `first_mb_in_slice`, `slice_qp` (QPY,PRED of the first
+    /// macroblock), `num_ref_idx_active[0]` (the te(v) range of ref_idx_l0),
     /// `disable_deblocking_filter_idc` and the two offsets (copied into every
     /// [`MbInfo`](crate::frame::MbInfo) of the slice, the offsets doubled).
     pub header: &'a SliceHeader,
@@ -33,31 +38,50 @@ pub(crate) struct SliceCtx<'a> {
     pub pps: &'a Pps,
     /// The number of this slice in its picture, for `MbInfo::slice`.
     pub slice_num: u32,
-    /// LevelScale4x4 of the picture's scaling matrix: list 0 for Y, 1 for Cb, 2 for Cr (intra).
+    /// LevelScale4x4 of the picture's scaling matrix: lists 0, 1, 2 (Y, Cb, Cr) for intra
+    /// macroblocks, 3, 4, 5 for inter macroblocks.
     pub scale: &'a LevelScale,
+    /// RefPicList0 of a P slice after modification (8.2.4), exactly `num_ref_idx_active[0]`
+    /// entries; empty for an I slice. None is "no reference picture" or a "non-existing" frame
+    /// (8.2.5.2): a macroblock that uses it is [`Error::InvalidData`].
+    pub refs: &'a [Option<RefPic<'a>>],
 }
 
-/// Decodes slice_data() of one CAVLC I slice into `f`, starting at `r` (just after the slice
-/// header), and writes each macroblock's [`MbInfo`](crate::frame::MbInfo).
+/// Decodes slice_data() of one CAVLC I or P slice into `f`, starting at `r` (just after the
+/// slice header), and writes each macroblock's [`MbInfo`](crate::frame::MbInfo).
 ///
 /// Starts at CurrMbAddr = `first_mb_in_slice` and stops when `more_rbsp_data()` is false after
-/// a macroblock (7.3.4). Errors: [`Error::InvalidData`] for a macroblock address past the
-/// picture, a macroblock that is already decoded (overlapping slices), any syntax value out of
-/// range (mb_type > 25, coded_block_pattern > 47, mb_qp_delta outside -26..=25, intra mode
-/// needing unavailable samples), truncated data; whatever [`crate::cavlc`] and
-/// [`crate::intra`] return.
-pub(crate) fn decode_slice(
-    r: &mut BitReader<'_>,
-    s: &SliceCtx<'_>,
-    f: &mut Frame<'_>,
-) -> Result<()> {
+/// a macroblock or after a non-zero mb_skip_run (7.3.4). Errors: [`Error::InvalidData`] for a
+/// macroblock address past the picture (including an mb_skip_run running past it), a
+/// macroblock that is already decoded (overlapping slices), any syntax value out of range
+/// (mb_type > 25 in I or > 30 in P slices, sub_mb_type > 3, ref_idx_l0 above
+/// num_ref_idx_active - 1 or naming no picture, coded_block_pattern > 47, mb_qp_delta out of
+/// the range -26..=25, intra mode needing unavailable samples), truncated data; whatever
+/// [`crate::cavlc`] and [`crate::intra`] return.
+pub(crate) fn decode_slice(r: &mut BitReader<'_>, s: &SliceCtx<'_>, f: &mut Frame) -> Result<()> {
     let mut qp = u8::try_from(s.header.slice_qp)
         .ok()
         .filter(|&q| q <= 51)
         .ok_or(Error::InvalidData("slice QP"))?;
     let mut addr = s.header.first_mb_in_slice as usize;
     let stop = r.stop_bit().unwrap_or(0);
+    let p = s.header.slice_type == SliceType::P;
     loop {
+        if p {
+            // mb_skip_run (7.3.4): that many P_Skip macroblocks, then more data or the end.
+            let run = r.ue()? as usize;
+            let end = addr
+                .checked_add(run)
+                .filter(|&e| e <= f.mbs.len())
+                .ok_or(Error::InvalidData("mb_skip_run"))?;
+            while addr < end {
+                p_skip_mb(s, f, addr, qp)?;
+                addr += 1;
+            }
+            if run > 0 && r.pos() >= stop {
+                return Ok(());
+            }
+        }
         macroblock(r, s, f, addr, &mut qp)?;
         // `macroblock` checked addr < the number of macroblocks.
         addr += 1;
@@ -73,8 +97,16 @@ const CBP_INTRA: [u8; 48] = [
     35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
 ];
 
+/// Table 9-4 (a), Inter column: coded_block_pattern by codeNum.
+const CBP_INTER: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
+];
+
 /// The luma prediction of a macroblock.
 enum Luma {
+    /// Inter: the prediction is already in the frame; the residual uses the inter lists.
+    Inter,
     /// Intra_4x4 with Intra4x4PredMode by luma4x4BlkIdx.
     Nxn([u8; 16]),
     /// Intra_16x16 with its prediction mode.
@@ -110,28 +142,38 @@ struct Residual {
 fn macroblock(
     r: &mut BitReader<'_>,
     s: &SliceCtx<'_>,
-    f: &mut Frame<'_>,
+    f: &mut Frame,
     addr: usize,
     qp: &mut u8,
 ) -> Result<()> {
-    let state = f.mbs.get(addr).map(|m| m.kind);
-    if state != Some(MbKind::NotDecoded) {
-        return Err(Error::InvalidData("macroblock address"));
-    }
-    let mb_x = addr.checked_rem(f.width_mbs).unwrap_or(0);
-    let mb_y = addr.checked_div(f.width_mbs).unwrap_or(0);
-    let mb_type = r.ue_max(25, "mb_type")?;
+    let (mb_x, mb_y) = mb_pos(f, addr)?;
+    let p = s.header.slice_type == SliceType::P;
+    let raw = r.ue_max(if p { 30 } else { 25 }, "mb_type")?;
+    // Table 7-13: 0..=4 are the inter types, 5..=30 the intra types of Table 7-11.
+    let mb_type = match (p, raw.checked_sub(5)) {
+        (true, None) => return inter_mb(r, s, f, addr, (mb_x, mb_y), raw, qp),
+        (true, Some(t)) => t,
+        (false, _) => raw,
+    };
     if mb_type == 25 {
         return pcm(r, s, f, addr, (mb_x, mb_y));
     }
     let slice = s.slice_num;
     let a = f.avail(mb_x, mb_y, -1, 0, slice).copied();
     let b = f.avail(mb_x, mb_y, 0, -1, slice).copied();
+    // 8.3.1.2, 8.3.3, 8.3.4: with constrained_intra_pred an Inter neighbour is not available
+    // for intra prediction, and (8.3.1.1) sets dcPredModePredictedFlag. nC (a, b) is not
+    // affected.
+    let cip = s.pps.constrained_intra_pred;
+    let ia = a.filter(|m| usable(cip, m));
+    let ib = b.filter(|m| usable(cip, m));
     let nb = Neighbours {
-        a: a.is_some(),
-        b: b.is_some(),
-        c: f.avail(mb_x, mb_y, 1, -1, slice).is_some(),
-        d: f.avail(mb_x, mb_y, -1, -1, slice).is_some(),
+        a: ia.is_some(),
+        b: ib.is_some(),
+        c: f.avail(mb_x, mb_y, 1, -1, slice)
+            .is_some_and(|m| usable(cip, m)),
+        d: f.avail(mb_x, mb_y, -1, -1, slice)
+            .is_some_and(|m| usable(cip, m)),
     };
     let i16 = mb_type != 0;
     let mut modes = [0u8; 16];
@@ -139,11 +181,11 @@ fn macroblock(
         for (blk, &(bx, by)) in BLK_XY.iter().enumerate() {
             let left = match bx.checked_sub(1) {
                 Some(x) => modes.get(blk_at(x, by)).copied(),
-                None => neighbour_mode(a.as_ref(), 15, by),
+                None => neighbour_mode(ia.as_ref(), 15, by),
             };
             let above = match by.checked_sub(1) {
                 Some(y) => modes.get(blk_at(bx, y)).copied(),
-                None => neighbour_mode(b.as_ref(), bx, 15),
+                None => neighbour_mode(ib.as_ref(), bx, 15),
             };
             // 8.3.1.1: dcPredModePredictedFlag when a neighbour is unavailable.
             let pred = left.zip(above).map_or(2, |(l, u)| l.min(u));
@@ -168,16 +210,10 @@ fn macroblock(
         (cbp & 15, cbp >> 4)
     };
     if i16 || cbp_l != 0 || cbp_c != 0 {
-        let delta = r.se_range(-26, 25, "mb_qp_delta")?;
-        // 7-37.
-        let v = (i32::from(*qp) + delta + 52) % 52;
-        *qp = u8::try_from(v).unwrap_or(0);
+        qp_delta(r, qp)?;
     }
     let res = read_residual(r, i16, (cbp_l, cbp_c), a.as_ref(), b.as_ref())?;
-    let qp_c = [
-        transform::chroma_qp(*qp, s.pps.chroma_qp_index_offset),
-        transform::chroma_qp(*qp, s.pps.second_chroma_qp_index_offset),
-    ];
+    let qp_c = chroma_qps(s, *qp);
     let m = Mb {
         x: mb_x,
         y: mb_y,
@@ -220,6 +256,221 @@ fn mb_info(s: &SliceCtx<'_>, kind: MbKind, qp_y: u8, qp_c: [u8; 2]) -> MbInfo {
     }
 }
 
+/// The column and row of the macroblock at `addr`, which must exist and not be decoded yet.
+fn mb_pos(f: &Frame, addr: usize) -> Result<(usize, usize)> {
+    if f.mbs.get(addr).map(|m| m.kind) != Some(MbKind::NotDecoded) {
+        return Err(Error::InvalidData("macroblock address"));
+    }
+    Ok((
+        addr.checked_rem(f.width_mbs).unwrap_or(0),
+        addr.checked_div(f.width_mbs).unwrap_or(0),
+    ))
+}
+
+/// Whether the neighbour `m` may be used for intra prediction: any decoded macroblock, or with
+/// constrained_intra_pred_flag only an intra one.
+fn usable(constrained_intra_pred: bool, m: &MbInfo) -> bool {
+    !constrained_intra_pred || m.kind.is_intra()
+}
+
+/// mb_qp_delta (7.4.5) applied to `qp` (7-37).
+fn qp_delta(r: &mut BitReader<'_>, qp: &mut u8) -> Result<()> {
+    let delta = r.se_range(-26, 25, "mb_qp_delta")?;
+    let v = (i32::from(*qp) + delta + 52) % 52;
+    *qp = u8::try_from(v).unwrap_or(0);
+    Ok(())
+}
+
+/// QPC of Cb and Cr for the luma QP `qp`.
+fn chroma_qps(s: &SliceCtx<'_>, qp: u8) -> [u8; 2] {
+    [
+        transform::chroma_qp(qp, s.pps.chroma_qp_index_offset),
+        transform::chroma_qp(qp, s.pps.second_chroma_qp_index_offset),
+    ]
+}
+
+/// RefPicList0[`idx`], or [`Error::InvalidData`] when there is no such entry or it is "no
+/// reference picture" / a "non-existing" frame.
+fn ref_pic<'a>(s: &SliceCtx<'a>, idx: i8) -> Result<RefPic<'a>> {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| s.refs.get(i))
+        .copied()
+        .flatten()
+        .ok_or(Error::InvalidData("ref_idx_l0"))
+}
+
+/// ref_idx_l0 (te(v), 9.1) when `num_ref_idx_active[0] > 1`, else 0; the picture must exist.
+fn read_ref_idx(r: &mut BitReader<'_>, s: &SliceCtx<'_>) -> Result<i8> {
+    let n = s.header.num_ref_idx_active[0];
+    let idx = match n {
+        0 | 1 => 0,
+        2 => u32::from(!r.flag()?),
+        _ => r.ue_max(n - 1, "ref_idx_l0")?,
+    };
+    let idx = i8::try_from(idx).map_err(|_| Error::InvalidData("ref_idx_l0"))?;
+    ref_pic(s, idx)?;
+    Ok(idx)
+}
+
+/// A P_Skip macroblock (8.4.1.1) at `addr`: refIdxL0 0, the predicted vector, no residual,
+/// QPY = QPY,PRED.
+fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
+    let (mb_x, mb_y) = mb_pos(f, addr)?;
+    let rp = ref_pic(s, 0)?;
+    let mv = mvpred::p_skip(f, (mb_x, mb_y), s.slice_num);
+    mc::predict(f, rp.frame, (16 * mb_x, 16 * mb_y), (16, 16), mv);
+    let info = MbInfo {
+        mv: [mv; 16],
+        ref_id: [rp.id; 4],
+        ..mb_info(s, MbKind::Inter, qp, chroma_qps(s, qp))
+    };
+    if let Some(slot) = f.mbs.get_mut(addr) {
+        *slot = info;
+    }
+    Ok(())
+}
+
+/// The motion of the current inter macroblock derived so far, for [`mvpred::predict`].
+struct Motion {
+    cur: MbInfo,
+    /// Bit luma4x4BlkIdx set for each 4x4 block whose motion is in `cur`.
+    done: u16,
+    /// Macroblock column and row.
+    pos: (usize, usize),
+}
+
+/// One partition `(x, y, w, h)` of an inter macroblock: reads mvd_l0, derives mvL0 = mvpL0 +
+/// mvd (8.4.1, wrapping), records it in `m` and predicts the samples into `f` (8.4.2).
+fn motion(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    m: &mut Motion,
+    (x, y, w, h): (usize, usize, usize, usize),
+    ref_idx: i8,
+) -> Result<()> {
+    let rp = ref_pic(s, ref_idx)?;
+    let dx = r.se_range(-32768, 32767, "mvd_l0")?;
+    let dy = r.se_range(-32768, 32767, "mvd_l0")?;
+    let part = (x, y, w, h);
+    let [px, py] = mvpred::predict(f, &m.cur, m.done, m.pos, s.slice_num, part, ref_idx);
+    let mv = [px.wrapping_add(dx as i16), py.wrapping_add(dy as i16)];
+    for (blk, &(bx, by)) in BLK_XY.iter().enumerate() {
+        if !(x..x + w).contains(&bx) || !(y..y + h).contains(&by) {
+            continue;
+        }
+        if let Some(v) = m.cur.mv.get_mut(blk) {
+            *v = mv;
+        }
+        m.done |= 1u16 << blk;
+        let q = blk / 4;
+        if let (Some(i), Some(id)) = (m.cur.ref_idx.get_mut(q), m.cur.ref_id.get_mut(q)) {
+            *i = ref_idx;
+            *id = rp.id;
+        }
+    }
+    let at = (16 * m.pos.0 + x, 16 * m.pos.1 + y);
+    mc::predict(f, rp.frame, at, (w, h), mv);
+    Ok(())
+}
+
+/// A P macroblock of mb_type `mb_type` 0..=4 (Table 7-13): mb_pred() / sub_mb_pred() with the
+/// motion and prediction of each partition, coded_block_pattern (Inter column), mb_qp_delta,
+/// residual and reconstruction.
+fn inter_mb(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    addr: usize,
+    pos: (usize, usize),
+    mb_type: u32,
+    qp: &mut u8,
+) -> Result<()> {
+    let a = f.avail(pos.0, pos.1, -1, 0, s.slice_num).copied();
+    let b = f.avail(pos.0, pos.1, 0, -1, s.slice_num).copied();
+    let mut m = Motion {
+        cur: MbInfo {
+            kind: MbKind::Inter,
+            ..MbInfo::default()
+        },
+        done: 0,
+        pos,
+    };
+    if mb_type < 3 {
+        let parts: &[(usize, usize, usize, usize)] = match mb_type {
+            0 => &[(0, 0, 16, 16)],
+            1 => &[(0, 0, 16, 8), (0, 8, 16, 8)],
+            _ => &[(0, 0, 8, 16), (8, 0, 8, 16)],
+        };
+        let mut refs = [0i8; 2];
+        for slot in refs.iter_mut().take(parts.len()) {
+            *slot = read_ref_idx(r, s)?;
+        }
+        for (&part, &ref_idx) in parts.iter().zip(&refs) {
+            motion(r, s, f, &mut m, part, ref_idx)?;
+        }
+    } else {
+        let mut sub = [0u32; 4];
+        for t in &mut sub {
+            *t = r.ue_max(3, "sub_mb_type")?;
+        }
+        let mut refs = [0i8; 4];
+        if mb_type == 4 {
+            // P_8x8ref0: ref_idx_l0 is not coded and 0.
+            ref_pic(s, 0)?;
+        } else {
+            for slot in &mut refs {
+                *slot = read_ref_idx(r, s)?;
+            }
+        }
+        for (q, (&t, &ref_idx)) in sub.iter().zip(&refs).enumerate() {
+            // Table 7-17: SubMbPartWidth x SubMbPartHeight.
+            let (w, h) = match t {
+                0 => (8, 8),
+                1 => (8, 4),
+                2 => (4, 8),
+                _ => (4, 4),
+            };
+            for i in 0..64 / (w * h) {
+                // 6.4.2.2: InverseRasterScan(subMbPartIdx, w, h, 8, ..).
+                let x = 8 * (q % 2) + (i * w) % 8;
+                let y = 8 * (q / 2) + (i * w / 8) * h;
+                motion(r, s, f, &mut m, (x, y, w, h), ref_idx)?;
+            }
+        }
+    }
+    let code = r.ue_max(47, "coded_block_pattern")?;
+    let cbp = CBP_INTER.get(code as usize).copied().unwrap_or(0);
+    if cbp != 0 {
+        qp_delta(r, qp)?;
+    }
+    let res = read_residual(r, false, (cbp & 15, cbp >> 4), a.as_ref(), b.as_ref())?;
+    let qp_c = chroma_qps(s, *qp);
+    let mb = Mb {
+        x: pos.0,
+        y: pos.1,
+        qp: *qp,
+        qp_c,
+        nb: Neighbours::default(),
+        luma: Luma::Inter,
+        chroma_mode: 0,
+        cbp_c: cbp >> 4,
+    };
+    reconstruct(f, s.scale, &mb, &res)?;
+    let info = MbInfo {
+        mv: m.cur.mv,
+        ref_idx: m.cur.ref_idx,
+        ref_id: m.cur.ref_id,
+        total_coeff: res.tc,
+        ..mb_info(s, MbKind::Inter, *qp, qp_c)
+    };
+    if let Some(slot) = f.mbs.get_mut(addr) {
+        *slot = info;
+    }
+    Ok(())
+}
+
 /// Intra4x4PredMode of the neighbouring block at (x, y) of the macroblock `m` (8.3.1.1), or
 /// None when that macroblock is unavailable. A macroblock that is not Intra_4x4 counts as 2.
 fn neighbour_mode(m: Option<&MbInfo>, x: usize, y: usize) -> Option<u8> {
@@ -233,7 +484,7 @@ fn neighbour_mode(m: Option<&MbInfo>, x: usize, y: usize) -> Option<u8> {
 fn pcm(
     r: &mut BitReader<'_>,
     s: &SliceCtx<'_>,
-    f: &mut Frame<'_>,
+    f: &mut Frame,
     addr: usize,
     (mb_x, mb_y): (usize, usize),
 ) -> Result<()> {
@@ -372,12 +623,21 @@ fn add_block(
 }
 
 /// Predicts and reconstructs the macroblock into the frame (8.3, 8.5).
-fn reconstruct(f: &mut Frame<'_>, scale: &LevelScale, m: &Mb, res: &Residual) -> Result<()> {
+fn reconstruct(f: &mut Frame, scale: &LevelScale, m: &Mb, res: &Residual) -> Result<()> {
     let [sy, sc, _] = f.stride;
     let [py, pcb, pcr] = &mut f.planes;
     let tc = |i: usize| res.tc.get(i).copied().unwrap_or(0);
     let (lx, ly) = (16 * m.x, 16 * m.y);
+    let inter = matches!(m.luma, Luma::Inter);
     match &m.luma {
+        Luma::Inter => {
+            // The prediction is in the frame already (8.4.2); only the residual is added.
+            for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
+                if tc(blk) != 0 {
+                    add_block(py, sy, (lx + bx, ly + by), lv, None, m.qp, &scale[3]);
+                }
+            }
+        }
         Luma::Nxn(modes) => {
             for (blk, (&mode, &(bx, by))) in modes.iter().zip(&BLK_XY).enumerate() {
                 intra::pred_4x4(py, sy, m.x, m.y, blk, mode, m.nb)?;
@@ -398,7 +658,9 @@ fn reconstruct(f: &mut Frame<'_>, scale: &LevelScale, m: &Mb, res: &Residual) ->
         }
     }
     for (comp, plane) in [pcb, pcr].into_iter().enumerate() {
-        intra::pred_chroma(plane, sc, m.x, m.y, m.chroma_mode, m.nb)?;
+        if !inter {
+            intra::pred_chroma(plane, sc, m.x, m.y, m.chroma_mode, m.nb)?;
+        }
         if m.cbp_c == 0 {
             continue;
         }
@@ -406,7 +668,7 @@ fn reconstruct(f: &mut Frame<'_>, scale: &LevelScale, m: &Mb, res: &Residual) ->
             res.chroma_dc.get(comp),
             res.chroma_ac.get(comp),
             m.qp_c.get(comp),
-            scale.get(1 + comp),
+            scale.get(comp + if inter { 4 } else { 1 }),
         ) else {
             continue;
         };
@@ -647,5 +909,242 @@ mod tests {
         let r = decode_into(&s, &Options::default(), &Limits::default(), &none, &mut out);
         assert_eq!(r.unwrap_err(), Error::InvalidData("macroblock address"));
         assert!(out.is_empty());
+    }
+
+    fn frame(w: u32, h: u32) -> Frame {
+        let l = std::sync::Arc::new(crate::ledger::Ledger::default());
+        l.reset(1 << 24).unwrap();
+        Frame::new(w, h, &l).unwrap()
+    }
+
+    /// A frame with luma `(10 * x + y) % 256` at (x, y) and a chroma ramp.
+    fn ramp(w: u32, h: u32) -> Frame {
+        let mut f = frame(w, h);
+        let stride = f.stride[0];
+        for (i, s) in f.planes[0].iter_mut().enumerate() {
+            *s = ((10 * (i % stride) + i / stride) % 256) as u8;
+        }
+        for plane in &mut f.planes[1..] {
+            for (i, s) in plane.iter_mut().enumerate() {
+                *s = (i % 200) as u8;
+            }
+        }
+        f
+    }
+
+    fn rp(id: u8, f: &Frame) -> Option<RefPic<'_>> {
+        Some(RefPic { id, frame: f })
+    }
+
+    fn p_header(nref: u32) -> SliceHeader {
+        SliceHeader {
+            first_mb_in_slice: 0,
+            slice_type: SliceType::P,
+            pps_id: 0,
+            idr: false,
+            frame_num: 1,
+            idr_pic_id: 0,
+            pic_order_cnt_lsb: 0,
+            delta_pic_order_cnt_bottom: 0,
+            delta_pic_order_cnt: [0, 0],
+            redundant_pic_cnt: 0,
+            direct_spatial_mv_pred: false,
+            num_ref_idx_active: [nref, 0],
+            ref_pic_list_modification: [Vec::new(), Vec::new()],
+            pred_weights: None,
+            marking: None,
+            cabac_init_idc: 0,
+            slice_qp: 26,
+            disable_deblocking_filter_idc: 1,
+            slice_alpha_c0_offset_div2: 0,
+            slice_beta_offset_div2: 0,
+            header_bits: 0,
+        }
+    }
+
+    /// Decodes the P slice data written by `data` into `f` with the list `refs`.
+    fn run_p(
+        f: &mut Frame,
+        refs: &[Option<RefPic<'_>>],
+        constrained_intra_pred: bool,
+        data: impl FnOnce(&mut BitWriter),
+    ) -> Result<()> {
+        let mut pps = crate::ps::parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        pps.constrained_intra_pred = constrained_intra_pred;
+        let header = p_header(refs.len() as u32);
+        let scale = transform::level_scale(&crate::ps::ScalingMatrix {
+            l4: [[16; 16]; 6],
+            l8: [[16; 64]; 2],
+        });
+        let mut w = BitWriter::default();
+        data(&mut w);
+        let bytes = w.finish();
+        let s = SliceCtx {
+            header: &header,
+            pps: &pps,
+            slice_num: 0,
+            scale: &scale,
+            refs,
+        };
+        decode_slice(&mut BitReader::new(&bytes), &s, f)
+    }
+
+    #[test]
+    fn cbp_inter_table_is_a_permutation() {
+        let mut t = CBP_INTER;
+        t.sort_unstable();
+        assert!(t.iter().copied().eq(0..48));
+        // Table 9-4 (a), Inter column.
+        assert_eq!(CBP_INTER.get(..4), Some(&[0, 16, 1, 2][..]));
+        assert_eq!(CBP_INTER.get(12), Some(&47));
+        assert_eq!(CBP_INTER.get(47), Some(&41));
+    }
+
+    #[test]
+    fn p_skip_copies_the_reference() {
+        let r0 = ramp(2, 1);
+        let mut cur = frame(2, 1);
+        run_p(&mut cur, &[rp(0, &r0)], false, |w| w.ue(2)).unwrap();
+        assert_eq!(cur.planes, r0.planes);
+        assert!(cur.mbs.iter().all(|m| m.kind == MbKind::Inter));
+        assert!(cur.mbs.iter().all(|m| m.mv == [[0, 0]; 16]));
+        assert!(cur.mbs.iter().all(|m| m.ref_id == [0; 4]));
+    }
+
+    #[test]
+    fn p_l0_16x16_shifts_by_one_sample() {
+        let r0 = ramp(1, 1);
+        let mut cur = frame(1, 1);
+        run_p(&mut cur, &[rp(0, &r0)], false, |w| {
+            w.ue(0); // mb_skip_run
+            w.ue(0); // P_L0_16x16
+            w.se(4); // mvd_l0: one luma sample right
+            w.se(0);
+            w.ue(0); // coded_block_pattern 0
+        })
+        .unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let want = r0.planes[0][y * 16 + (x + 1).min(15)];
+                assert_eq!(cur.planes[0][y * 16 + x], want, "({x}, {y})");
+            }
+        }
+        assert_eq!(cur.mbs[0].mv, [[4, 0]; 16]);
+    }
+
+    #[test]
+    fn ref_idx_is_te_coded() {
+        let (r0, r1, r2) = (ramp(1, 1), ramp(1, 1), ramp(1, 1));
+        // Two entries: one bit, inverted (9.1).
+        let refs2 = [rp(0, &r0), rp(1, &r1)];
+        let mut cur = frame(1, 1);
+        run_p(&mut cur, &refs2, false, |w| {
+            w.ue(0);
+            w.ue(0);
+            w.flag(false);
+            w.se(0);
+            w.se(0);
+            w.ue(0);
+        })
+        .unwrap();
+        assert_eq!(cur.mbs[0].ref_idx, [1; 4]);
+        assert_eq!(cur.mbs[0].ref_id, [1; 4]);
+        // Three entries: ue(v).
+        let refs3 = [rp(0, &r0), rp(1, &r1), rp(2, &r2)];
+        let mut cur = frame(1, 1);
+        run_p(&mut cur, &refs3, false, |w| {
+            w.ue(0);
+            w.ue(0);
+            w.ue(2);
+            w.se(0);
+            w.se(0);
+            w.ue(0);
+        })
+        .unwrap();
+        assert_eq!(cur.mbs[0].ref_idx, [2; 4]);
+        assert_eq!(cur.mbs[0].ref_id, [2; 4]);
+        // Above num_ref_idx_active - 1.
+        let mut cur = frame(1, 1);
+        let r = run_p(&mut cur, &refs3, false, |w| {
+            w.ue(0);
+            w.ue(0);
+            w.ue(3);
+        });
+        assert_eq!(r.unwrap_err(), Error::InvalidData("ref_idx_l0"));
+        // An entry that is no reference picture.
+        let holes = [rp(0, &r0), None];
+        let mut cur = frame(1, 1);
+        let r = run_p(&mut cur, &holes, false, |w| {
+            w.ue(0);
+            w.ue(0);
+            w.flag(false);
+        });
+        assert_eq!(r.unwrap_err(), Error::InvalidData("ref_idx_l0"));
+    }
+
+    #[test]
+    fn mb_skip_run_past_the_picture_is_an_error() {
+        let r0 = ramp(1, 1);
+        let mut cur = frame(1, 1);
+        let r = run_p(&mut cur, &[rp(0, &r0)], false, |w| w.ue(2));
+        assert_eq!(r.unwrap_err(), Error::InvalidData("mb_skip_run"));
+    }
+
+    #[test]
+    fn p_8x8ref0_has_no_ref_idx_and_sub_partitions_predict() {
+        let (r0, r1, r2) = (ramp(1, 1), ramp(1, 1), ramp(1, 1));
+        let refs = [rp(0, &r0), rp(1, &r1), rp(2, &r2)];
+        let mut cur = frame(1, 1);
+        run_p(&mut cur, &refs, false, |w| {
+            w.ue(0); // mb_skip_run
+            w.ue(4); // P_8x8ref0
+            for t in [0, 1, 2, 3] {
+                w.ue(t); // sub_mb_type: 8x8, 8x4, 4x8, 4x4
+            }
+            // 1 + 2 + 2 + 4 partitions; only the first two have a non-zero mvd.
+            w.se(2);
+            w.se(0);
+            w.se(1);
+            w.se(1);
+            for _ in 0..14 {
+                w.se(0);
+            }
+            w.ue(0); // coded_block_pattern 0
+        })
+        .unwrap();
+        let m = &cur.mbs[0];
+        assert_eq!(m.ref_idx, [0; 4]);
+        assert_eq!(m.ref_id, [0; 4]);
+        assert_eq!(m.mv[..4], [[2, 0]; 4]);
+        // Quadrant 1, 8x4 top: A is quadrant 0 only (B and C unavailable): mv (2, 0) + (1, 1).
+        assert_eq!(m.mv[4..6], [[3, 1]; 2]);
+        // Bottom: A = block 3 (2, 0), B = block 4 (3, 1), C (right of the MB) -> D = block 1
+        // (2, 0): median (2, 0).
+        assert_eq!(m.mv[6..8], [[2, 0]; 2]);
+    }
+
+    #[test]
+    fn constrained_intra_pred_hides_inter_neighbours() {
+        let r0 = ramp(2, 1);
+        let data = |w: &mut BitWriter| {
+            // Macroblock 0: P_L0_16x16, zero mvd, no residual.
+            w.ue(0);
+            w.ue(0);
+            w.se(0);
+            w.se(0);
+            w.ue(0);
+            // Macroblock 1: I_16x16_1_0_0 (horizontal: needs A), then chroma mode DC,
+            // mb_qp_delta 0 and an empty Intra16x16DCLevel.
+            w.ue(0);
+            w.ue(5 + 2);
+            w.ue(0);
+            w.se(0);
+            w.flag(true);
+        };
+        let mut cur = frame(2, 1);
+        run_p(&mut cur, &[rp(0, &r0)], false, data).unwrap();
+        assert_eq!(cur.mbs[1].kind, MbKind::I16x16);
+        let mut cur = frame(2, 1);
+        assert!(run_p(&mut cur, &[rp(0, &r0)], true, data).is_err());
     }
 }

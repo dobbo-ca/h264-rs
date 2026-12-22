@@ -2,8 +2,9 @@
 //! and the picture parameter set (7.3.2.2).
 //!
 //! Only what milestone 1 decodes is accepted: profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits,
-//! frame pictures, one slice group. Everything else is `Error::Unsupported`. The VUI is not
-//! parsed: it is the last syntax structure of the SPS, so it is left as trailing data.
+//! frame pictures, one slice group. Everything else is `Error::Unsupported`. The VUI (E.1.1) is
+//! parsed and range checked, but only max_num_reorder_frames and max_dec_frame_buffering of its
+//! bitstream_restriction are kept.
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
 
@@ -171,9 +172,62 @@ pub(crate) struct Sps {
     pub direct_8x8_inference: bool,
     /// Frame cropping in luma samples: left, right, top, bottom.
     pub crop: [u32; 4],
+    /// The byte after profile_idc: constraint_set0_flag (bit 7) to constraint_set5_flag (bit 2).
+    /// constraint_set3_flag (0x10) with level_idc 11 is level 1b for profiles 66, 77 and 88.
+    pub constraint_flags: u8,
+    /// max_num_reorder_frames of the VUI bitstream_restriction (E.2.1), None when not sent.
+    /// Output follows C.4 bumping with [`Sps::dpb_frames`]; this is informative only.
+    pub max_num_reorder_frames: Option<u32>,
+    /// max_dec_frame_buffering of the VUI bitstream_restriction (E.2.1), None when not sent.
+    pub max_dec_frame_buffering: Option<u32>,
 }
 
 impl Sps {
+    /// The DPB size in frames (C.4.1, A.3.1 h, E.2.1), 1..=16: `max_dec_frame_buffering` when
+    /// sent (inferred 0 for profiles 44, 86, 100, 110, 122, 244 with constraint_set3_flag,
+    /// E.2.1), else MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16) with
+    /// MaxDpbMbs of Table A-1 for the level (1b: level_idc 9, or 11 with constraint_set3_flag
+    /// in profiles 66, 77 and 88; an unknown level gives 16), and never below
+    /// Max(1, max_num_ref_frames), so that the references always fit.
+    pub(crate) fn dpb_frames(&self) -> usize {
+        let level_1b = self.level_idc == 9
+            || (self.level_idc == 11
+                && self.constraint_flags & 0x10 != 0
+                && matches!(self.profile_idc, 66 | 77 | 88));
+        // Table A-1, MaxDpbMbs.
+        let max_dpb_mbs: Option<u64> = match self.level_idc {
+            9 | 10 => Some(396),
+            11 if level_1b => Some(396),
+            11 => Some(900),
+            12 | 13 | 20 => Some(2376),
+            21 => Some(4752),
+            22 | 30 => Some(8100),
+            31 => Some(18000),
+            32 => Some(20480),
+            40 | 41 => Some(32768),
+            42 => Some(34816),
+            50 => Some(110_400),
+            51 | 52 => Some(184_320),
+            60..=62 => Some(696_320),
+            _ => None,
+        };
+        let frames = match self.max_dec_frame_buffering {
+            Some(n) => n as usize,
+            // E.2.1: inferred to be 0 for the intra profiles with constraint_set3_flag.
+            None if matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244)
+                && self.constraint_flags & 0x10 != 0 =>
+            {
+                0
+            }
+            None => max_dpb_mbs.map_or(16, |m| {
+                let mbs = u64::from(self.width_mbs) * u64::from(self.height_mbs);
+                usize::try_from(m / mbs.max(1)).map_or(16, |f| f.min(16))
+            }),
+        };
+        let floor = (self.max_num_ref_frames as usize).clamp(1, 16);
+        frames.min(16).max(floor)
+    }
+
     pub(crate) fn info(&self) -> Info {
         let coded_width = self.width_mbs.saturating_mul(16);
         let coded_height = self.height_mbs.saturating_mul(16);
@@ -192,6 +246,71 @@ impl Sps {
     }
 }
 
+/// hrd_parameters() (E.1.2): read and discarded.
+fn hrd_parameters(r: &mut BitReader) -> Result<()> {
+    let cpb_cnt = r.ue_max(31, "cpb_cnt_minus1")? + 1;
+    r.skip(8)?; // bit_rate_scale, cpb_size_scale
+    for _ in 0..cpb_cnt {
+        r.ue()?; // bit_rate_value_minus1
+        r.ue()?; // cpb_size_value_minus1
+        r.flag()?; // cbr_flag
+    }
+    // initial_cpb_removal_delay_length_minus1, cpb_removal_delay_length_minus1,
+    // dpb_output_delay_length_minus1, time_offset_length.
+    r.skip(20)
+}
+
+/// vui_parameters() (E.1.1), of which only the bitstream_restriction values
+/// max_num_reorder_frames and max_dec_frame_buffering are kept.
+fn vui_parameters(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
+    if r.flag()? && r.byte()? == 255 {
+        r.skip(32)?; // Extended_SAR: sar_width, sar_height
+    }
+    if r.flag()? {
+        r.flag()?; // overscan_appropriate_flag
+    }
+    if r.flag()? {
+        r.skip(4)?; // video_format, video_full_range_flag
+        if r.flag()? {
+            r.skip(24)?; // colour_primaries, transfer_characteristics, matrix_coefficients
+        }
+    }
+    if r.flag()? {
+        r.ue_max(5, "chroma_sample_loc_type_top_field")?;
+        r.ue_max(5, "chroma_sample_loc_type_bottom_field")?;
+    }
+    if r.flag()? {
+        r.skip(64)?; // num_units_in_tick, time_scale
+        r.flag()?; // fixed_frame_rate_flag
+    }
+    let nal_hrd = r.flag()?;
+    if nal_hrd {
+        hrd_parameters(r)?;
+    }
+    let vcl_hrd = r.flag()?;
+    if vcl_hrd {
+        hrd_parameters(r)?;
+    }
+    if nal_hrd || vcl_hrd {
+        r.flag()?; // low_delay_hrd_flag
+    }
+    r.flag()?; // pic_struct_present_flag
+    if !r.flag()? {
+        return Ok((None, None));
+    }
+    r.flag()?; // motion_vectors_over_pic_boundaries_flag
+    r.ue_max(16, "max_bytes_per_pic_denom")?;
+    r.ue_max(16, "max_bits_per_mb_denom")?;
+    r.ue_max(15, "log2_max_mv_length_horizontal")?;
+    r.ue_max(15, "log2_max_mv_length_vertical")?;
+    let reorder = r.ue()?;
+    let buffering = r.ue_max(16, "max_dec_frame_buffering")?;
+    if reorder > buffering {
+        return Err(Error::InvalidData("max_num_reorder_frames"));
+    }
+    Ok((Some(reorder), Some(buffering)))
+}
+
 /// A crop offset in chroma units (2 luma samples each, for 4:2:0) as luma samples.
 fn crop_samples(units: u64) -> Result<u32> {
     u32::try_from(units * 2).map_err(|_| Error::InvalidData("frame cropping"))
@@ -205,7 +324,7 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
     if !matches!(profile_idc, 66 | 77 | 88 | 100) {
         return Err(Error::Unsupported("profile_idc"));
     }
-    r.u(8)?; // constraint_set0..5_flag, reserved_zero_2bits
+    let constraint_flags = r.byte()?; // constraint_set0..5_flag, reserved_zero_2bits
     let level_idc = r.byte()?;
     let id = r.ue_u8(31, "seq_parameter_set_id")?;
 
@@ -296,7 +415,11 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
             crop_samples(bottom)?,
         ];
     }
-    // vui_parameters_present_flag and the VUI follow; they are not needed.
+    let (max_num_reorder_frames, max_dec_frame_buffering) = if r.flag()? {
+        vui_parameters(&mut r)?
+    } else {
+        (None, None)
+    };
 
     Ok(Sps {
         id,
@@ -312,6 +435,9 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
         height_mbs: u32::try_from(height_mbs).map_err(|_| Error::HeightLimit)?,
         direct_8x8_inference,
         crop,
+        constraint_flags,
+        max_num_reorder_frames,
+        max_dec_frame_buffering,
     })
 }
 
@@ -829,5 +955,168 @@ pub(crate) mod tests {
         assert_eq!(err, Error::AllocLimit);
         assert!(sets.sps(4).is_none());
         assert!(sets.sps(200).is_none());
+    }
+
+    /// A baseline CIF SPS (level 3.0, poc type 2, 2 reference frames) whose VUI is `vui`.
+    fn sps_with_vui(vui: impl FnOnce(&mut BitWriter)) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(8, 66);
+        w.u(8, 0);
+        w.u(8, 30);
+        w.ue(0); // seq_parameter_set_id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(2); // pic_order_cnt_type
+        w.ue(2); // max_num_ref_frames
+        w.flag(false);
+        w.ue(21);
+        w.ue(17);
+        w.flag(true); // frame_mbs_only_flag
+        w.flag(true); // direct_8x8_inference_flag
+        w.flag(false); // frame_cropping_flag
+        w.flag(true); // vui_parameters_present_flag
+        vui(&mut w);
+        w.finish()
+    }
+
+    /// hrd_parameters() with `cpb_cnt_minus1`.
+    fn hrd(w: &mut BitWriter, cpb_cnt_minus1: u32) {
+        w.ue(cpb_cnt_minus1);
+        w.u(4, 1);
+        w.u(4, 2);
+        for _ in 0..=cpb_cnt_minus1.min(31) {
+            w.ue(1000);
+            w.ue(2000);
+            w.flag(true);
+        }
+        for _ in 0..4 {
+            w.u(5, 23);
+        }
+    }
+
+    #[test]
+    fn vui_with_hrd_and_bitstream_restriction() {
+        let rbsp = sps_with_vui(|w| {
+            w.flag(true); // aspect_ratio_info_present_flag
+            w.u(8, 255);
+            w.u(16, 4);
+            w.u(16, 3);
+            w.flag(true); // overscan_info_present_flag
+            w.flag(true);
+            w.flag(true); // video_signal_type_present_flag
+            w.u(3, 5);
+            w.flag(false);
+            w.flag(true); // colour_description_present_flag
+            w.u(8, 1);
+            w.u(8, 1);
+            w.u(8, 1);
+            w.flag(true); // chroma_loc_info_present_flag
+            w.ue(1);
+            w.ue(5);
+            w.flag(true); // timing_info_present_flag
+            w.u(32, 1001);
+            w.u(32, 60_000);
+            w.flag(true);
+            w.flag(true); // nal_hrd_parameters_present_flag
+            hrd(w, 1);
+            w.flag(false); // vcl_hrd_parameters_present_flag
+            w.flag(false); // low_delay_hrd_flag
+            w.flag(false); // pic_struct_present_flag
+            w.flag(true); // bitstream_restriction_flag
+            w.flag(true);
+            w.ue(2);
+            w.ue(1);
+            w.ue(15);
+            w.ue(15);
+            w.ue(1); // max_num_reorder_frames
+            w.ue(4); // max_dec_frame_buffering
+        });
+        let sps = parse(&rbsp).unwrap();
+        assert_eq!(sps.max_num_reorder_frames, Some(1));
+        assert_eq!(sps.max_dec_frame_buffering, Some(4));
+        assert_eq!(sps.dpb_frames(), 4);
+    }
+
+    #[test]
+    fn vui_without_bitstream_restriction_keeps_the_level_size() {
+        let rbsp = sps_with_vui(|w| {
+            for _ in 0..4 {
+                w.flag(false); // aspect, overscan, video signal, chroma loc
+            }
+            w.flag(false); // timing
+            w.flag(false); // nal hrd
+            w.flag(false); // vcl hrd
+            w.flag(false); // pic_struct_present_flag
+            w.flag(false); // bitstream_restriction_flag
+        });
+        let sps = parse(&rbsp).unwrap();
+        let restriction = (sps.max_num_reorder_frames, sps.max_dec_frame_buffering);
+        assert_eq!(restriction, (None, None));
+        // Level 3.0, CIF: 8100 / 396 = 20 frames, at most 16.
+        assert_eq!(sps.dpb_frames(), 16);
+    }
+
+    #[test]
+    fn vui_out_of_range_or_truncated_is_invalid() {
+        let cases = [
+            // cpb_cnt_minus1 32.
+            sps_with_vui(|w| {
+                for _ in 0..5 {
+                    w.flag(false);
+                }
+                w.flag(true); // nal_hrd_parameters_present_flag
+                hrd(w, 32);
+            }),
+            // max_num_reorder_frames above max_dec_frame_buffering.
+            sps_with_vui(|w| {
+                for _ in 0..8 {
+                    w.flag(false);
+                }
+                w.flag(true); // bitstream_restriction_flag
+                w.flag(true);
+                for v in [2, 1, 15, 15, 5, 4] {
+                    w.ue(v);
+                }
+            }),
+            // chroma_sample_loc_type 6.
+            sps_with_vui(|w| {
+                for _ in 0..3 {
+                    w.flag(false);
+                }
+                w.flag(true);
+                w.ue(6);
+                w.ue(0);
+            }),
+            // Cut off inside the VUI.
+            sps_with_vui(|w| w.flag(true)),
+        ];
+        for rbsp in &cases {
+            assert!(matches!(parse(rbsp), Err(Error::InvalidData(_))));
+        }
+    }
+
+    #[test]
+    fn dpb_frames_follows_table_a1() {
+        let mut sps = parse(&baseline((1, 1), None)).unwrap();
+        let mut frames = |profile: u8, flags: u8, level: u8, mbs: (u32, u32), refs: u32| {
+            (sps.profile_idc, sps.constraint_flags) = (profile, flags);
+            (sps.level_idc, sps.max_num_ref_frames) = (level, refs);
+            (sps.width_mbs, sps.height_mbs) = mbs;
+            sps.dpb_frames()
+        };
+        // 1080p at level 4: 32768 / 8160 = 4.
+        assert_eq!(frames(100, 0, 40, (120, 68), 4), 4);
+        // Level 1b by level_idc 9, or by level 11 with constraint_set3_flag in the baseline.
+        assert_eq!(frames(66, 0, 9, (11, 9), 1), 4);
+        assert_eq!(frames(66, 0x10, 11, (11, 9), 1), 4);
+        assert_eq!(frames(66, 0, 11, (11, 9), 1), 9);
+        // High with constraint_set3_flag: max_dec_frame_buffering is inferred 0 (E.2.1), so the
+        // floor of 1 applies.
+        assert_eq!(frames(100, 0x10, 11, (11, 9), 1), 1);
+        assert_eq!(frames(118, 0x10, 11, (11, 9), 1), 9);
+        // An unknown level allows the most frames.
+        assert_eq!(frames(66, 0, 99, (11, 9), 1), 16);
+        // Never below the reference frames, and at least 1.
+        assert_eq!(frames(66, 0, 10, (22, 18), 5), 5);
+        assert_eq!(frames(66, 0, 10, (22, 18), 0), 1);
     }
 }

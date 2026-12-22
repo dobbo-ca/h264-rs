@@ -28,9 +28,11 @@ the decoded pictures as raw yuv420p to stdout.
 
 ## The two oracles
 
-1. **ffmpeg** (installed from the Ubuntu archive in CI): `ffmpeg -i <bitstream> -f framemd5
+1. **ffmpeg** (installed from the Ubuntu archive in CI): `ffmpeg -flags unaligned -i <bitstream> -f framemd5
    -pix_fmt yuv420p -`. The md5 sequence must equal ours picture by picture. ffmpeg is a CI-only
-   oracle: it is never linked, vendored or shipped.
+   oracle: it is never linked, vendored or shipped. `-flags unaligned` makes ffmpeg apply the
+   frame cropping exactly as the SPS gives it; without it, ffmpeg drops a left crop that is not
+   aligned (seen on `CVFC1_Sony_C`, where our output matches the JVT reference yuv).
 2. **The JVT reference yuv** shipped in each zip: the md5 of the whole file must equal the md5 of
    our raw output. For the `CVSE*` streams the reference is the `-norpt` yuv, because the main yuv
    repeats fields and frames as the picture timing SEI asks. For `CVFC1_Sony_C` it is the cropped
