@@ -6,7 +6,7 @@ The crate is named `h264`. It is Apache-2.0, has no dependencies, denies `unsafe
 
 ```
 src/lib.rs        API, lint block (deny unsafe; deny unwrap/expect/panic/indexing outside tests)
-src/simd/         SIMD tier selection (performance.md section 4), the only place `unsafe` is allowed
+src/simd/         SIMD tier selection and kernels (performance.md section 4), the only place `unsafe` is allowed
 src/limits.rs     Limits                     src/ledger.rs  allocation budget
 src/error.rs      Error                      src/bits.rs    bit reader, ue/se (te is added with the macroblock layer)
 src/nal.rs        Annex B + length-prefixed split, unescape, 1-byte NAL header
