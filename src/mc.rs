@@ -9,6 +9,7 @@
 //! the residual on top with [`crate::transform::idct_add`], as for intra.
 
 use crate::frame::Frame;
+use crate::simd;
 use crate::weight::Weights;
 use std::array::from_fn;
 
@@ -55,14 +56,14 @@ impl<'a> Ref<'a> {
 
 /// A reference window: rows `stride` apart, from its top-left sample on.
 #[derive(Clone, Copy)]
-struct Win<'a> {
+pub(crate) struct Win<'a> {
     s: &'a [u8],
     stride: usize,
 }
 
 impl Win<'_> {
     /// `N` samples of row `y` from column `x`.
-    fn row<const N: usize>(self, x: usize, y: usize) -> [u8; N] {
+    pub(crate) fn row<const N: usize>(self, x: usize, y: usize) -> [u8; N] {
         let tail = self.s.get(y * self.stride + x..);
         let row = tail.and_then(<[u8]>::first_chunk);
         row.copied().unwrap_or([0; N])
@@ -242,6 +243,13 @@ fn interpolate(
     );
     let mut window = [0; WINDOW];
     let win = r.window(origin, (bw + extra, bh + extra), &mut window);
+    let done = match c {
+        0 => simd::mc::luma(buf, win, (bw, bh), frac),
+        _ => simd::mc::chroma(buf, win, (bw, bh), frac),
+    };
+    if done {
+        return true;
+    }
     match (c, bw) {
         (0, 16) => luma::<16>(buf, win, bh, frac),
         (0, 8) => luma::<8>(buf, win, bh, frac),
@@ -323,6 +331,13 @@ pub(crate) fn predict_bi(
         let plain = wp.is_none_or(|t| t == (5, [32, 32], [0, 0]));
         // Samples per row inside `dst`.
         let n = bw.min((16 * dst_width_mbs / sub).saturating_sub(px));
+        // The whole block in one kernel when all of its columns are inside `dst`.
+        if n == bw
+            && let Some(out) = out.get_mut(py * out_stride + px..)
+            && simd::mc::combine((out, out_stride), [&b0, &b1], (bw, bh), have, wp)
+        {
+            continue;
+        }
         for j in 0..bh {
             let at = (py + j) * out_stride + px;
             let row = j * bw..j * bw + n;
@@ -734,6 +749,139 @@ mod tests {
                             let want = expected(src, c, at, size, mv);
                             assert_eq!(got, want, "c {c} size {size:?} mv {mv:?}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reference windows of stride 21: noise, noise of 0 and 255, flat 0 and 255, and every
+    /// alignment of a 0 / 255 pattern that drives the 6-tap filter, once and twice, to its
+    /// largest and smallest values.
+    fn windows() -> Vec<[u8; WINDOW]> {
+        // 255 under the positive taps (1, 20, 20, 1), 0 under the two -5.
+        const PEAK: [bool; 6] = [true, false, true, true, false, true];
+        let mut state = 7u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut out = vec![[0; WINDOW], [255; WINDOW]];
+        for _ in 0..4 {
+            out.push(from_fn(|_| noise()));
+            out.push(from_fn(|_| if noise() < 128 { 0 } else { 255 }));
+        }
+        for sx in 0..6 {
+            for sy in 0..6 {
+                out.push(from_fn(|i| {
+                    let same = PEAK[(i % 21 + sx) % 6] == PEAK[(i / 21 + sy) % 6];
+                    if same { 255 } else { 0 }
+                }));
+            }
+        }
+        out
+    }
+
+    type Kernel = fn(&mut [u8; 256], Win<'_>, usize, (i32, i32));
+
+    /// The kernels of this CPU's tier against the scalar block functions: every width, height
+    /// and fraction.
+    #[test]
+    fn simd_interpolation_equals_scalar() {
+        let scalar_tier = simd::tier() == simd::Tier::Scalar;
+        let luma_fns: [(usize, Kernel); 3] = [(16, luma::<16>), (8, luma::<8>), (4, luma::<4>)];
+        let chroma_fns: [(usize, Kernel); 3] =
+            [(8, chroma::<8>), (4, chroma::<4>), (2, chroma::<2>)];
+        for data in windows() {
+            let win = Win {
+                s: &data,
+                stride: 21,
+            };
+            for bh in [2, 4, 8, 16] {
+                for (fns, fracs, is_luma) in [(luma_fns, 4, true), (chroma_fns, 8, false)] {
+                    for (bw, scalar) in fns {
+                        for frac in (0..fracs).flat_map(|x| (0..fracs).map(move |y| (x, y))) {
+                            let (mut want, mut got) = ([0; 256], [0; 256]);
+                            scalar(&mut want, win, bh, frac);
+                            let done = if is_luma {
+                                simd::mc::luma(&mut got, win, (bw, bh), frac)
+                            } else {
+                                simd::mc::chroma(&mut got, win, (bw, bh), frac)
+                            };
+                            let at = (is_luma, bw, bh, frac);
+                            assert_eq!(done, !scalar_tier && frac != (0, 0), "{at:?}");
+                            if done {
+                                assert_eq!(got, want, "{at:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The average and weighted kernels of this CPU's tier against `combine` per sample: every
+    /// block size and list use, extreme weights, offsets and samples, and a plane that ends
+    /// inside the last row.
+    #[test]
+    fn simd_combine_equals_scalar() {
+        const W: [i32; 8] = [-128, -1, 0, 1, 32, 64, 127, 128];
+        const O: [i32; 3] = [-128, 0, 127];
+        const SIZES: [(usize, usize); 12] = [
+            (16, 16),
+            (16, 8),
+            (8, 16),
+            (8, 8),
+            (8, 4),
+            (4, 8),
+            (4, 4),
+            (4, 2),
+            (2, 4),
+            (2, 2),
+            (16, 2),
+            (2, 16),
+        ];
+        const STRIDE: usize = 20;
+        let scalar_tier = simd::tier() == simd::Tier::Scalar;
+        let data = windows();
+        // Noise, noise of 0 and 255, and the two flat buffers.
+        let buf = |i: usize| -> [u8; 256] { from_fn(|k| data[i][k]) };
+        let pairs = [(2, 4), (3, 5), (1, 1), (0, 1)].map(|(a, b)| [buf(a), buf(b)]);
+        let mut weights = vec![None];
+        for log_wd in 0..8 {
+            for w0 in W {
+                for w1 in W {
+                    for o0 in O {
+                        for o1 in O {
+                            weights.push(Some((log_wd, [w0, w1], [o0, o1])));
+                        }
+                    }
+                }
+            }
+        }
+        for (bw, bh) in SIZES {
+            for have in [[true, false], [false, true], [true, true]] {
+                for (k, &wp) in weights.iter().enumerate() {
+                    let bufs = &pairs[k % pairs.len()];
+                    // The last row of a 16 wide block does not fit.
+                    let mut want = vec![9u8; STRIDE * bh - 5];
+                    let mut got = want.clone();
+                    for j in 0..bh {
+                        let Some(row) = want.get_mut(j * STRIDE..j * STRIDE + bw) else {
+                            continue;
+                        };
+                        for (i, s) in row.iter_mut().enumerate() {
+                            let p = [0, 1].map(|l| have[l].then(|| i32::from(bufs[l][j * bw + i])));
+                            *s = combine(p, wp) as u8;
+                        }
+                    }
+                    let [a, b] = bufs;
+                    let out = (&mut got[..], STRIDE);
+                    let done = simd::mc::combine(out, [a, b], (bw, bh), have, wp);
+                    let copy = wp.is_none() && have != [true, true];
+                    assert_eq!(done, !scalar_tier && !copy, "{bw}x{bh} {have:?} {wp:?}");
+                    if done {
+                        assert_eq!(got, want, "{bw}x{bh} {have:?} {wp:?}");
                     }
                 }
             }
