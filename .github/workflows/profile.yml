@@ -1,0 +1,49 @@
+name: profile
+on:
+  workflow_dispatch: {}
+  pull_request:
+    paths: ['tests/profile/**', '.github/workflows/profile.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # Not a check: where the oracle spends its time (tests/profile/profile.sh), in the job summary.
+  profile:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - name: Install ffmpeg, GNU time and perf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg time binutils libc6-dbg
+          sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" ||
+            sudo apt-get install -y --no-install-recommends linux-tools-generic
+          echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build the oracle with line info
+        env: { CARGO_PROFILE_RELEASE_DEBUG: 'true' }
+        run: cargo build --locked --release --example oracle
+      # The clips and perf.data are never cached or uploaded (docs/parity.md).
+      - name: Profile
+        env:
+          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
+          PROFILE_OUT: ${{ github.workspace }}/profile-${{ runner.arch }}.txt
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          sh tests/profile/profile.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: success() || failure()
+        with:
+          name: profile-${{ runner.arch }}
+          path: profile-${{ runner.arch }}.txt
