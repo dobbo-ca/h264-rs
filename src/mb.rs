@@ -1517,12 +1517,24 @@ mod tests {
         e.decision(11, false);
         bins(&mut e, &[(14, false), (15, false), (16, false)]); // P_L0_16x16
         // mvd_l0 x = 4: TU prefix 1111 0, then the sign; y = 0.
-        bins(&mut e, &[(40, true), (43, true), (44, true), (45, true), (46, false)]);
+        bins(
+            &mut e,
+            &[(40, true), (43, true), (44, true), (45, true), (46, false)],
+        );
         e.bypass(false);
         e.decision(47, false);
         // coded_block_pattern 0: luma bins (inc 1, 1, 3, 3 next to a skipped left macroblock),
         // chroma bin 0.
-        bins(&mut e, &[(74, false), (74, false), (76, false), (76, false), (77, false)]);
+        bins(
+            &mut e,
+            &[
+                (74, false),
+                (74, false),
+                (76, false),
+                (76, false),
+                (77, false),
+            ],
+        );
         e.terminate(true);
         let bytes = e.finish();
         let mut cur = frame(2, 1);

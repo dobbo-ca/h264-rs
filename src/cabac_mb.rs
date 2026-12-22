@@ -178,7 +178,9 @@ fn ref_idx_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize)) -> usize {
 
 /// condTermFlagN of ref_idx_l0 for the 8x8 quadrant `q` of `m`.
 fn ref_flag(m: Option<&MbInfo>, q: usize) -> usize {
-    cond(m, |m| m.kind == MbKind::Inter && !m.skip && m.ref_idx.get(q).is_some_and(|&r| r > 0))
+    cond(m, |m| {
+        m.kind == MbKind::Inter && !m.skip && m.ref_idx.get(q).is_some_and(|&r| r > 0)
+    })
 }
 
 /// ref_idx_l0 of the partition whose upper-left luma sample is `(x, y)` inside the macroblock
@@ -356,7 +358,9 @@ fn cbp_luma_inc(nb: Nb<'_>, luma: u8, b: usize) -> usize {
 
 /// condTermFlagN of a luma bin for the 8x8 block `blk` of the neighbouring macroblock `m`.
 fn cbp_outside(m: Option<&MbInfo>, blk: usize) -> usize {
-    cond(m, |m| m.kind != MbKind::Pcm && (m.skip || (m.cbp >> blk) & 1 == 0))
+    cond(m, |m| {
+        m.kind != MbKind::Pcm && (m.skip || (m.cbp >> blk) & 1 == 0)
+    })
 }
 
 /// ctxIdxInc of chroma bin 0 or 1 of coded_block_pattern (9.3.3.1.1.4, ctxIdxOffset 77),
@@ -369,7 +373,9 @@ fn cbp_chroma_inc(nb: Nb<'_>, bin1: bool) -> usize {
 
 /// condTermFlagN of a chroma bin: I_PCM, or not P_Skip with CodedBlockPatternChroma >= `need`.
 fn cbp_chroma_flag(m: Option<&MbInfo>, need: u8) -> usize {
-    cond(m, |m| m.kind == MbKind::Pcm || (!m.skip && m.cbp >> 4 >= need))
+    cond(m, |m| {
+        m.kind == MbKind::Pcm || (!m.skip && m.cbp >> 4 >= need)
+    })
 }
 
 /// coded_block_pattern of a macroblock that is not I_16x16: CodedBlockPatternLuma |
@@ -822,7 +828,12 @@ mod tests {
             assert_eq!(run(Some(0), true, put, rem_intra4x4_pred_mode).unwrap(), v);
         }
         for f in [false, true] {
-            let got = run(None, true, |e| e.decision(68, f), prev_intra4x4_pred_mode_flag);
+            let got = run(
+                None,
+                true,
+                |e| e.decision(68, f),
+                prev_intra4x4_pred_mode_flag,
+            );
             assert_eq!(got.unwrap(), f);
         }
         for v in 0..4u8 {
@@ -835,7 +846,9 @@ mod tests {
                     e.decision(67, v > 2);
                 }
             };
-            let got = run(None, true, put, |c| intra_chroma_pred_mode(c, Nb::default()));
+            let got = run(None, true, put, |c| {
+                intra_chroma_pred_mode(c, Nb::default())
+            });
             assert_eq!(got.unwrap(), v);
         }
         let got = run(
@@ -855,7 +868,11 @@ mod tests {
                 // prior bin of that 8x8 block was 0.
                 let bit = |b: usize| (v >> b) & 1 == 1;
                 for b in 0..4usize {
-                    let a = if b % 2 == 1 { usize::from(!bit(b - 1)) } else { 0 };
+                    let a = if b % 2 == 1 {
+                        usize::from(!bit(b - 1))
+                    } else {
+                        0
+                    };
                     let up = if b >= 2 { usize::from(!bit(b - 2)) } else { 0 };
                     e.decision(73 + a + 2 * up, bit(b));
                 }
@@ -865,7 +882,9 @@ mod tests {
                     e.decision(77 + 4, chroma > 1);
                 }
             };
-            let got = run(Some(1), true, put, |c| coded_block_pattern(c, Nb::default()));
+            let got = run(Some(1), true, put, |c| {
+                coded_block_pattern(c, Nb::default())
+            });
             assert_eq!(got.unwrap(), v);
         }
     }
@@ -1006,7 +1025,10 @@ mod tests {
         let mut skip = mb(MbKind::Inter);
         skip.skip = true;
         cur.kind = MbKind::Inter;
-        assert_eq!(cbf_inc(nbs(Some(&pcm), Some(&skip)), &cur, Block::Luma4x4(0)), 1);
+        assert_eq!(
+            cbf_inc(nbs(Some(&pcm), Some(&skip)), &cur, Block::Luma4x4(0)),
+            1
+        );
         // DC blocks: MB-level bits 24 / 25 / 26.
         up.cbf = (1 << 24) | (1 << 26);
         let nb = nbs(Some(&up), Some(&up));
@@ -1147,7 +1169,7 @@ mod tests {
                 e.decision(105 + 44 + 1, false);
                 e.decision(105 + 44 + 2, true);
                 e.decision(166 + 44 + 2, true);
-                e.decision(227 + 30, true);
+                e.decision(227 + 30 + 1, true); // ctxIdxInc 1: no level decoded yet
                 for _ in 0..13 {
                     e.decision(227 + 30 + 5, true);
                 }
@@ -1163,7 +1185,13 @@ mod tests {
 
     #[test]
     fn garbage_never_panics() {
-        let bufs: [&[u8]; 5] = [&[0xFF; 64], &[0xFE; 64], &[0x00; 64], &[0x55; 64], &[0xA7; 3]];
+        let bufs: [&[u8]; 5] = [
+            &[0xFF; 64],
+            &[0xFE; 64],
+            &[0x00; 64],
+            &[0x55; 64],
+            &[0xA7; 3],
+        ];
         let cur = mb(MbKind::I4x4);
         let mut up = mb(MbKind::Inter);
         up.ref_idx = [3; 4];
@@ -1171,7 +1199,9 @@ mod tests {
         let nb = nbs(Some(&up), Some(&up));
         for buf in bufs {
             for idc in [None, Some(0), Some(2)] {
-                let Ok(mut c) = Cabac::new(BitReader::new(buf), 51, idc) else { continue };
+                let Ok(mut c) = Cabac::new(BitReader::new(buf), 51, idc) else {
+                    continue;
+                };
                 let mut coeff = [0i32; 16];
                 for _ in 0..8 {
                     let _ = mb_skip_flag(&mut c, nb);
