@@ -81,3 +81,27 @@ prediction, long-term and MMCO use later in a stream came from the spec or readm
 trace for the HHI `HCBP`/`HCMP`/`HCHP` streams, `cabac_mot_frm0_full`, `cavlc_mot_frm0_full_B` or
 the Sharp/VTC streams, so their frame/field status is spec plus readme. The Hi422 file-to-test-ID
 mapping is uncertain. Nothing was decoded or md5-checked during recon.
+
+# Phone clips
+
+The CI job `corpus` (`.github/workflows/corpus.yml`) runs the decoder on 12 openly licensed H.264
+camera clips (Main 720p and High 1080p). It runs on pull requests that touch `src/`, `examples/`,
+`tests/phone/` or the workflow, on pushes to `main` and on manual dispatch.
+
+- `tests/phone/corpus.toml`: one `[[clip]]` per clip: `id`, `url`, `size`, `sha256`, `licence`,
+  and `author` for the CC-BY clips (attribution in `NOTICE`).
+- `tests/phone/run.sh`: per clip, one at a time: download, check size and sha256, extract the Annex
+  B stream with ffmpeg, delete the original, compare the md5 column of `oracle` with ffmpeg's
+  `framemd5`, delete the stream. ffmpeg runs with `-fps_mode passthrough`, so it neither drops nor
+  duplicates frames, and keeps a full range stream full range. It writes a table to the step
+  summary and fails if any clip fails.
+- `tests/phone/speed.sh`: report only. Three inputs: the 1080p stream of one clip; a 4K
+  (3840x2160, level 5.1) High stream encoded from it in CI with libx264; and a 4096x2304 level
+  5.2 stream with 5 reference frames, the largest DPB those levels allow. For each it reports the
+  frames per second of `oracle --frames` and of single thread ffmpeg (wall time, best of 3), the
+  CPU model, `peak_alloc` of `oracle --peak` and the max RSS. The 4K streams must also be bit
+  exact with ffmpeg. It fails on a mismatch or a decode error, never on speed.
+
+Most of the clips carry location metadata. So the job does not cache or upload any media, the
+scripts print only clip ids, counts and md5s (and, for speed, the measured numbers), and each
+original is deleted as soon as its stream is extracted.

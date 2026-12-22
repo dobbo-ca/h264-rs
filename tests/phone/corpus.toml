@@ -1,0 +1,92 @@
+# Openly licensed H.264 camera clips (docs/parity.md). fetch.sh downloads them in CI only and checks
+# size and sha256; they are never committed, cached or uploaded. author is given for CC-BY clips
+# (see NOTICE).
+
+[[clip]]
+id = "hnc-trung-than-lang"
+url = "https://archive.org/download/trung-than-lang/Tr%E1%BB%A9ng%20Th%E1%BA%B1n%20L%E1%BA%B1ng.MOV"
+size = 58374020
+sha256 = "aa1ddea1fa8d3967a03de1194a12903588410bde07c217b1e03768e32dbed7a3"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "hnc-agribank-chau-thanh"
+url = "https://archive.org/download/phong-tiep-khach-trong-agribank-chau-thanh/Ph%C3%B2ng%20Ti%E1%BA%BFp%20Kh%C3%A1ch%20Trong%20Agribank%20-%20Ch%C3%A2u%20Th%C3%A0nh.MOV"
+size = 70491885
+sha256 = "b52a6927b32218a6e182e009fa859cd66ebcaf899d3edc10d4a1baa5c1c47fcd"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "hnc-tiem-sua-may-tinh"
+url = "https://archive.org/download/tiem-sua-may-vi-tinh-cua-thanh_2026-04-26/20260426_0857.MOV"
+size = 97419224
+sha256 = "d42a3a7ebeb8efdbce7b9a240f7a3fcff01a4545f0151c19f1eee2aaca27b2a0"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "hnc-20260626-1000"
+url = "https://archive.org/download/20260627-0925/20260626_1000.MOV"
+size = 29287355
+sha256 = "924684406cda4e29bb554d68d76704437ee0237371ac9b01e629f51ee3a0fcf7"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "hnc-xe-dien-vinfast"
+url = "https://archive.org/download/xe-dien-vinfast-mau-xam/20261030_1016.MOV"
+size = 96698041
+sha256 = "db712ae0be5674be986e3d5ea48e22011673ec5f007e95f55ae1a5a24e2eb4bd"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "hnc-mat-trang-luoi-liem"
+url = "https://archive.org/download/mat-trang-luoi-liem-sang-2026.11.06/20261107_0504.MOV"
+size = 37944021
+sha256 = "73ae2feccbe60d6ccd55042393ac87d602d51debdd9e3cf984633778dfb31c8c"
+licence = "CC0-1.0"
+
+[[clip]]
+id = "dg-wave-play"
+url = "https://archive.org/download/Flickr-6849342199/Wave_Play-6849342199.mov"
+size = 23284111
+sha256 = "605fde177da9d529b8d11060a48ee8c28a55df8c40a3dd0943030f6b828032e4"
+licence = "CC-BY-2.0"
+author = "Damian Gadal"
+
+[[clip]]
+id = "dg-little-ripples"
+url = "https://archive.org/download/Flickr-6567341987/Little_Ripples-6567341987.mov"
+size = 22640422
+sha256 = "3d565e8c8e65be4d82439a82982379d9e84c528e6505da4ca748bc9337d4c531"
+licence = "CC-BY-2.0"
+author = "Damian Gadal"
+
+[[clip]]
+id = "dg-sunset-surfing"
+url = "https://archive.org/download/Flickr-6814919395/Sunset_Surfing-6814919395.mov"
+size = 21705662
+sha256 = "5932e6c47b160c7ec689a1dbe6eddd4c68c0168fb5102375aed4c30afcee1210"
+licence = "CC-BY-2.0"
+author = "Damian Gadal"
+
+[[clip]]
+id = "dg-rain-comes-soon"
+url = "https://archive.org/download/Flickr-6746001199/Rain_comes_soon-6746001199.mov"
+size = 20930423
+sha256 = "768bd5790a181e9b5968508b583eeea96008c1756a37a3af89a51e1f553847c2"
+licence = "CC-BY-2.0"
+author = "Damian Gadal"
+
+[[clip]]
+id = "dg-stormy-sunset"
+url = "https://archive.org/download/Flickr-6936917059/Stormy_Sunset-6936917059.mov"
+size = 21453360
+sha256 = "3ddbc3e31a30379a41f747a8634906bceeee78ea7939ceb1e1264920d48fb357"
+licence = "CC-BY-2.0"
+author = "Damian Gadal"
+
+[[clip]]
+id = "img-4809"
+url = "https://archive.org/download/img-4809_202609/IMG_4809.mov"
+size = 52077145
+sha256 = "ef4d0537e81fbf7c3e1f52160d0d4931128cdd9cfcd3e624d53b7f1a78d7d13a"
+licence = "CC0-1.0"
