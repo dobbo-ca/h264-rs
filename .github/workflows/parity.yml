@@ -14,7 +14,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   parity:
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: parity, runner: ubuntu-24.04 }
+          - { name: parity-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,7 +79,7 @@ jobs:
       - if: always() && steps.o.outputs.have == 'yes'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: parity-report
+          name: parity-report-${{ runner.arch }}
           path: report
           if-no-files-found: ignore
       - if: steps.o.outputs.have == 'yes'

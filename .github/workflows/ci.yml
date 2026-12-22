@@ -7,7 +7,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: test, runner: ubuntu-24.04, simd: avx2 }
+          - { name: test-arm64, runner: ubuntu-24.04-arm, simd: neon }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the toolchain from rust-toolchain.toml
@@ -17,10 +24,15 @@ jobs:
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: target
-          key: target-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo fmt --check
       # fmt, clippy and test all run, so one CI run shows every failure.
       - if: success() || failure()
         run: cargo clippy --locked --all-targets -- -D warnings
       - if: success() || failure()
+        env: { H264_EXPECT_SIMD: "${{ matrix.simd }}" }
+        run: cargo test --locked
+      # The scalar tier, which a CPU without the SIMD one runs.
+      - if: success() || failure()
+        env: { H264_SIMD: scalar, H264_EXPECT_SIMD: scalar }
         run: cargo test --locked

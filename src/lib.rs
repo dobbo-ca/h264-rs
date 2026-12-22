@@ -51,7 +51,11 @@
 //! assert_eq!(r.unwrap_err(), Error::AllocLimit);
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(
+    unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks
+)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -92,6 +96,12 @@ mod nal;
 mod poc;
 mod ps;
 mod reflist;
+#[allow(unsafe_code)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no kernel dispatches on the tier yet")
+)]
+mod simd;
 mod slice;
 mod transform;
 mod weight;

@@ -1,7 +1,9 @@
 # h264
 
 A pure-Rust H.264 (AVC) decoder with strict resource limits. It is written from the ITU-T H.264
-Recommendation, has no dependencies and forbids `unsafe` code.
+Recommendation, has no dependencies and denies `unsafe` code everywhere but its SIMD module
+(`src/simd/`), which has no kernels yet. `H264_SIMD=scalar|avx2|neon` forces a SIMD tier; a tier
+the CPU does not have selects the best one it has.
 
 Status: milestone 1 is complete (`docs/m1-report.md`). I, P and B slices are decoded in
 CAVLC and CABAC (Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and the P macroblock types, the

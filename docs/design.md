@@ -1,11 +1,12 @@
 # h264: Milestone 1 plan
 
-The crate is named `h264`. It is Apache-2.0, has no dependencies, forbids `unsafe` code, and is written from the ITU-T H.264 Recommendation. The repository takes squash merges only.
+The crate is named `h264`. It is Apache-2.0, has no dependencies, denies `unsafe` code outside `src/simd/`, and is written from the ITU-T H.264 Recommendation. The repository takes squash merges only.
 
 ## 1. Crate layout
 
 ```
-src/lib.rs        API, lint block (forbid unsafe; deny unwrap/expect/panic/indexing outside tests)
+src/lib.rs        API, lint block (deny unsafe; deny unwrap/expect/panic/indexing outside tests)
+src/simd/         SIMD tier selection (performance.md section 4), the only place `unsafe` is allowed
 src/limits.rs     Limits                     src/ledger.rs  allocation budget
 src/error.rs      Error                      src/bits.rs    bit reader, ue/se (te is added with the macroblock layer)
 src/nal.rs        Annex B + length-prefixed split, unescape, 1-byte NAL header
