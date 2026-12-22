@@ -375,7 +375,7 @@ pub(crate) fn deblock_frame(f: &mut Frame) {
         let coded = coded_mask(cur);
         // Per direction and luma edge: the p macroblock and the bS of its four segments,
         // computed once and shared by all three planes.
-        let mut edges: [[Option<(&MbInfo, [u8; 4])>; 4]; 2] = [[None; 4]; 2];
+        let mut edges = [[None; 4]; 2];
         let sides = [(true, left), (false, top)];
         for ((vertical, side), row) in sides.into_iter().zip(edges.iter_mut()) {
             for (n, slot) in row.iter_mut().enumerate() {
@@ -924,9 +924,8 @@ mod tests {
                 {
                     let extra: &[[u8; 4]] = if chroma { &CHROMA_BS } else { &[] };
                     for &bs in LUMA_BS.iter().chain(extra) {
-                        let mut plane: Vec<u8> = (0..STRIDE * STRIDE)
-                            .map(|_| rng.below(256) as u8)
-                            .collect();
+                        let mut plane: Vec<u8> =
+                            (0..STRIDE * STRIDE).map(|_| rng.below(256) as u8).collect();
                         let step = if vertical { 1 } else { STRIDE };
                         for i in 0..16 {
                             let (x, y) = if vertical { (8, 8 + i) } else { (8 + i, 8) };
