@@ -5,6 +5,7 @@
 //! unknown value, selects the best detected tier: a forced tier can never execute instructions the
 //! CPU lacks. CI sets `H264_EXPECT_SIMD` so that its tests fail if a host misses the expected tier.
 
+pub(crate) mod deblock;
 pub(crate) mod mc;
 
 use std::sync::OnceLock;

@@ -124,6 +124,10 @@ only 4 to 6 ms on x86_64 beyond good scalar code, while ffmpeg gains about 2x fr
 either SIMD is worth more or the scalar estimate is too optimistic; step 5 tells which. A kernel
 that shows no gain over the scalar code is not merged.
 
+**Step 9 result:** AVX2 and NEON inverse transform kernels gave no gain above run noise (1080p, one
+thread, same host: x86_64 35.4 -> 35.7 fps, arm64 45.1 -> 45.3), so they are not merged. Step 8
+gave x86_64 33.6 -> 40.1 and arm64 35.4 -> 39.3.
+
 - **0.** Hosted CPUs vary: this clip gave 13.2 fps here, 14.0 and 15.7 in `benchmarks.md`. A step
   worth a few percent can only be judged against its base in the same run.
 - **1.** One `fetch` function returns `(slice, stride)` for the `(w+5) x (h+5)` window: the plane
