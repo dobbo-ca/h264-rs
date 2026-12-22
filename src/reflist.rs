@@ -468,8 +468,16 @@ mod tests {
         let (mut d, mut out) = dpb_pocs(&[2]);
         d.frame_num_gap(4, 4, 8, &mut out).unwrap();
         let h = b_header(4, [4, 4], [vec![], vec![]]);
-        let [l0, l1] = b_pocs(&d, &h, 4);
-        assert_eq!(l0, [Some(2), Some(0), None, None]);
-        assert_eq!(l1, [Some(0), Some(2), None, None]);
+        let rbsp = sps_rbsp(66, 0, (1, 1), true, None, |_| {});
+        let lsb = ps::parse_sps(&rbsp, &Limits::default()).unwrap();
+        let [l0, l1] = b_lists(&d, &h, &lsb, 4).unwrap();
+        assert_eq!(pocs(&l0), [Some(2), Some(0), None, None]);
+        assert_eq!(pocs(&l1), [Some(0), Some(2), None, None]);
+        // pic_order_cnt_type 2: the gap frames have no inferred POC.
+        let err = b_lists(&d, &h, &sps(), 4).unwrap_err();
+        assert_eq!(
+            err,
+            Error::Unsupported("B slice after a frame_num gap with pic_order_cnt_type 1 or 2")
+        );
     }
 }
