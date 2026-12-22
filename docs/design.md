@@ -58,7 +58,7 @@ Of the 242 JVT conformance streams, 100 are progressive 8-bit 4:2:0 (from the H.
   2. `ffmpeg -i s.264 -f framemd5 -pix_fmt yuv420p -` writes the reference (ffmpeg pinned by apt version, printed in the report).
   3. The md5 of our concatenated output must equal the md5 of the JVT reference yuv from the zip.
   The report is a markdown table in the step summary plus an artifact. The job fails only on streams in a passed gate (regression) or the current gate set.
-- `fuzz.yml`: weekly and on dispatch, cargo-fuzz on nightly, targets `annexb` and `decode` (added in M1f; the target is built from M1a).
+- `fuzz.yml`: weekly and on dispatch, cargo-fuzz on nightly, targets `annexb`, `nal` and `tiers` (SIMD against scalar).
 - Only public conformance streams run in CI. Any other test clip runs there only if it is synthetic or openly licensed.
 
 ## 4. Risks

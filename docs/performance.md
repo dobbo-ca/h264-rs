@@ -1,6 +1,6 @@
 # Performance plan
 
-Status: plan. The speed work is accepted in review; none of it is implemented yet.
+Status: steps 1-8 are merged; see the result at the end of section 3. The text below is the plan.
 
 **In short.** At one thread, 1080p30 is realistic: about 33 to 42 frames/s on the x86_64 runner and
 46 to 55 on the arm64 runner after scalar and SIMD work. On x86_64 the low end has little margin,
