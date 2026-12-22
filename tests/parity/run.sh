@@ -37,7 +37,7 @@ while IFS=$tab read -r path gate bit yuv note; do
   "$H264_ORACLE" --raw "$b" > "$w/ours.yuv" < /dev/null 2> /dev/null; rc2=$?
   cut -d, -f6 "$w/ours.framemd5" | tr -d ' ' > "$w/ours.md5s"
   # ffmpeg.
-  ffmpeg -nostdin -v error -i "$b" -f framemd5 -pix_fmt yuv420p - 2> /dev/null | grep -v '^#' | cut -d, -f6 | tr -d ' ' > "$w/ff.md5s"
+  ffmpeg -nostdin -v error -flags unaligned -i "$b" -f framemd5 -pix_fmt yuv420p - 2> /dev/null | grep -v '^#' | cut -d, -f6 | tr -d ' ' > "$w/ff.md5s"
   if [ "$rc1" = 0 ] && [ -s "$w/ff.md5s" ] && cmp -s "$w/ours.md5s" "$w/ff.md5s"; then
     ffr=ok
   else
