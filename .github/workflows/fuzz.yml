@@ -14,12 +14,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   fuzz:
-    runs-on: ubuntu-24.04
+    name: fuzz (${{ matrix.target }}${{ matrix.runner == 'ubuntu-24.04-arm' && ', arm64' || '' }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target: [annexb, nal]
+        target: [annexb, nal, tiers]
+        runner: [ubuntu-24.04]
+        # The NEON kernels only run on arm64.
+        include:
+          - { target: tiers, runner: ubuntu-24.04-arm }
     env:
       TARGET: ${{ matrix.target }}
       SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
@@ -36,14 +41,14 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-v1
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
       - if: steps.tool.outputs.cache-hit != 'true'
         run: cargo +nightly install cargo-fuzz --locked
       - if: steps.tool.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-v1
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
       # Seeds: the bitstreams of the m1a conformance streams.
       - id: seeds
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -74,6 +79,6 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: crashers-${{ matrix.target }}
+          name: crashers-${{ matrix.target }}-${{ runner.arch }}
           path: tests/fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore

@@ -1,6 +1,6 @@
 # Performance plan
 
-Status: plan. The speed work is accepted in review; none of it is implemented yet.
+Status: steps 1-8 are merged; see the result at the end of section 3. The text below is the plan.
 
 **In short.** At one thread, 1080p30 is realistic: about 33 to 42 frames/s on the x86_64 runner and
 46 to 55 on the arm64 runner after scalar and SIMD work. On x86_64 the low end has little margin,
@@ -118,6 +118,10 @@ under `tests/profile`). The fps columns are cumulative estimates.
 | 10 | Row-local reconstruction and deblocking, no threads; prepares 11 and 12 | same | same |
 | 11 | Deblocking thread | 39-48 max | 55-65 max |
 | 12 | Parse thread | 74-82 max | 100-117 max |
+
+**Result:** after steps 1-8, measured on main, one thread: 1080p x86_64 (EPYC 9V74) 46.2 fps, arm64
+(Neoverse-N2) 45.6 fps; 4K 15.6 / 15.4 fps. The 1080p30 target is met, so steps 10-12 (threads) are
+not started.
 
 **Decision points:** after 5 and after 9, profile again and replace these estimates. They give SIMD
 only 4 to 6 ms on x86_64 beyond good scalar code, while ffmpeg gains about 2x from SIMD there. So

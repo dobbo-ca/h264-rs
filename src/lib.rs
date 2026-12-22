@@ -108,6 +108,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use error::Error;
 pub use limits::Limits;
 
+/// For the `tiers` fuzz target: true makes every decode in this process use the scalar code.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_force_scalar(on: bool) {
+    simd::FORCE_SCALAR.store(on, Ordering::Relaxed);
+}
+
 use error::Result;
 use ledger::Ledger;
 

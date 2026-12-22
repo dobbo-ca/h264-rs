@@ -9,6 +9,12 @@ pub(crate) mod deblock;
 pub(crate) mod mc;
 
 use std::sync::OnceLock;
+#[cfg(fuzzing)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the `tiers` fuzz target to decode with the scalar code in the same process.
+#[cfg(fuzzing)]
+pub(crate) static FORCE_SCALAR: AtomicBool = AtomicBool::new(false);
 
 /// A SIMD tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,10 @@ fn select(forced: Option<&str>) -> Tier {
 
 /// The tier of this process, detected once.
 pub(crate) fn tier() -> Tier {
+    #[cfg(fuzzing)]
+    if FORCE_SCALAR.load(Ordering::Relaxed) {
+        return Tier::Scalar;
+    }
     static TIER: OnceLock<Tier> = OnceLock::new();
     *TIER.get_or_init(|| select(std::env::var("H264_SIMD").ok().as_deref()))
 }
