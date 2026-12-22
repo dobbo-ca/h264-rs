@@ -62,8 +62,8 @@ struct Thresh {
 /// 8.7.2.1 for frame macroblocks: `p` and `q` hold the two sides of the edge (the same record
 /// for an internal edge), `blk_p` and `blk_q` the luma4x4BlkIdx of the blocks holding p0 and
 /// q0. Intra: 4 on a macroblock edge, else 3; 2 when either block has `total_coeff` > 0;
-/// 1 for different reference pictures or a motion vector component differing by 4 or more
-/// quarter samples (P slices: one vector each, so the number of vectors never differs).
+/// 1 when the number of motion vectors or the set of reference pictures differs, or the
+/// vectors differ by 4 or more quarter samples as the four bS 1 rules of 8.7.2.1 say.
 fn boundary_strength(p: &MbInfo, q: &MbInfo, mb_edge: bool, blk_p: usize, blk_q: usize) -> u8 {
     if p.kind.is_intra() || q.kind.is_intra() {
         return if mb_edge { 4 } else { 3 };
@@ -72,14 +72,56 @@ fn boundary_strength(p: &MbInfo, q: &MbInfo, mb_edge: bool, blk_p: usize, blk_q:
     if coded(p, blk_p) || coded(q, blk_q) {
         return 2;
     }
-    let (Some(mp), Some(mq)) = (p.mv.get(blk_p), q.mv.get(blk_q)) else {
-        return 0;
+    u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q)))
+}
+
+/// One used motion vector: the id of its reference picture and the vector.
+type Mv = (u8, [i16; 2]);
+
+/// The motion vectors predicting the 4x4 block `blk` of an inter macroblock: list 0 first,
+/// then list 1, only the lists with predFlagLX 1 (`ref_idx_lx` >= 0).
+fn motion(m: &MbInfo, blk: usize) -> [Option<Mv>; 2] {
+    let used = |list: usize| {
+        let q = blk / 4;
+        if *m.ref_idx_lx(list).get(q)? < 0 {
+            return None;
+        }
+        Some((*m.ref_id_lx(list).get(q)?, *m.mv_lx(list).get(blk)?))
     };
-    let far = mp
-        .iter()
-        .zip(mq)
-        .any(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() >= 4);
-    u8::from(far || p.ref_id.get(blk_p / 4) != q.ref_id.get(blk_q / 4))
+    match (used(0), used(1)) {
+        (Some(a), Some(b)) => [Some(a), Some(b)],
+        (Some(a), None) | (None, Some(a)) => [Some(a), None],
+        (None, None) => [None, None],
+    }
+}
+
+/// The bS 1 motion rules of 8.7.2.1 (mixedModeEdgeFlag 0): the pictures are compared as a
+/// multiset, without regard to the list or the index (NOTE 1).
+fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2]) -> bool {
+    let far = |a: [i16; 2], b: [i16; 2]| {
+        (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
+            || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+    };
+    match (p, q) {
+        ([None, None], [None, None]) => false,
+        ([Some(a), None], [Some(b), None]) => a.0 != b.0 || far(a.1, b.1),
+        ([Some(a0), Some(a1)], [Some(b0), Some(b1)]) => {
+            if a0.0 != a1.0 {
+                if a0.0 == b0.0 && a1.0 == b1.0 {
+                    far(a0.1, b0.1) || far(a1.1, b1.1)
+                } else if a0.0 == b1.0 && a1.0 == b0.0 {
+                    far(a0.1, b1.1) || far(a1.1, b0.1)
+                } else {
+                    true
+                }
+            } else if b0.0 == a0.0 && b1.0 == a0.0 {
+                (far(a0.1, b0.1) || far(a1.1, b1.1)) && (far(a0.1, b1.1) || far(a1.1, b0.1))
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
 }
 
 /// The bS of each 4-sample segment of luma edge `n` (0..4), vertical or horizontal, of `q`;
@@ -228,7 +270,9 @@ fn filter_edge(plane: &mut [u8], stride: usize, x: usize, y: usize, e: &Edge) {
 ///   differs; internal edges are filtered unless `filter_idc` is 1.
 /// - bS (8.7.2.1, frames): 4 on a macroblock edge when either side is intra, 3 on an internal
 ///   edge of an intra macroblock; for inter macroblocks 2 when either 4x4 block has
-///   `total_coeff` > 0, else 1 on different reference pictures or a motion difference >= 4.
+///   `total_coeff` > 0, else 1 when the number of vectors or the set of reference pictures
+///   (`ref_id` / `ref_id_l1` of the lists with `ref_idx` >= 0, list and index ignored) differs
+///   or the vectors differ by >= 4 as the four rules of 8.7.2.1 say.
 /// - filterOffsetA/B: `filter_offset_a`/`filter_offset_b` of the macroblock containing q0
 ///   (the current one). qPp/qPq: `qp_y` for luma, `qp_c[0]`/`qp_c[1]` for Cb/Cr, of the
 ///   macroblock on each side (I_PCM already stored as described there).
@@ -469,5 +513,93 @@ mod tests {
         assert_eq!(edge_bs(&i, &p, true, 0), [4; 4]);
         assert_eq!(edge_bs(&p, &i, false, 0), [4; 4]);
         assert_eq!(edge_bs(&i, &i, true, 2), [3; 4]);
+    }
+
+    /// A B macroblock using both lists for every quadrant: `(picture id, vector)` per list.
+    fn bi((id0, mv0): (u8, [i16; 2]), (id1, mv1): (u8, [i16; 2])) -> MbInfo {
+        MbInfo {
+            kind: MbKind::Inter,
+            mv: [mv0; 16],
+            ref_idx: [0; 4],
+            ref_id: [id0; 4],
+            mv_l1: [mv1; 16],
+            ref_idx_l1: [0; 4],
+            ref_id_l1: [id1; 4],
+            ..MbInfo::default()
+        }
+    }
+
+    /// A B macroblock using only list 1.
+    fn l1_only(id: u8, mv: [i16; 2]) -> MbInfo {
+        MbInfo {
+            kind: MbKind::Inter,
+            ref_idx: [-1; 4],
+            mv_l1: [mv; 16],
+            ref_idx_l1: [0; 4],
+            ref_id_l1: [id; 4],
+            ..MbInfo::default()
+        }
+    }
+
+    fn bs0(p: &MbInfo, q: &MbInfo) -> [u8; 4] {
+        edge_bs(p, q, true, 0)
+    }
+
+    #[test]
+    fn bi_prediction_ignores_which_list_holds_which_picture() {
+        let (a, b) = ((3, [0, 0]), (4, [9, -9]));
+        // The same two pictures with the same vectors, the lists swapped.
+        assert_eq!(bs0(&bi(a, b), &bi(b, a)), [0; 4]);
+        // A vector of one picture differs by 4.
+        assert_eq!(bs0(&bi(a, b), &bi(b, (3, [4, 0]))), [1; 4]);
+        assert_eq!(bs0(&bi(a, b), &bi(b, (3, [3, -3]))), [0; 4]);
+        // A different picture.
+        assert_eq!(bs0(&bi(a, b), &bi(a, (5, [9, -9]))), [1; 4]);
+    }
+
+    #[test]
+    fn a_different_number_of_vectors_gives_bs_1() {
+        let (a, b) = ((3, [0, 0]), (4, [0, 0]));
+        assert_eq!(bs0(&bi(a, b), &l1_only(4, [0, 0])), [1; 4]);
+        assert_eq!(bs0(&l1_only(4, [0, 0]), &bi(a, b)), [1; 4]);
+        assert_eq!(bs0(&bi(a, a), &l1_only(3, [0, 0])), [1; 4]);
+    }
+
+    #[test]
+    fn one_vector_each_ignores_the_list() {
+        // A P macroblock (list 0, picture 3) beside a B macroblock using list 1 only.
+        let p = inter([2, 2], 3);
+        assert_eq!(bs0(&p, &l1_only(3, [2, 2])), [0; 4]);
+        assert_eq!(bs0(&p, &l1_only(3, [6, 2])), [1; 4]);
+        assert_eq!(bs0(&p, &l1_only(4, [2, 2])), [1; 4]);
+    }
+
+    #[test]
+    fn the_same_picture_twice_needs_both_conditions() {
+        let id = 7;
+        let m = |v0, v1| bi((id, v0), (id, v1));
+        let (z, e) = ([0, 0], [8, 0]);
+        // Only the list 0 / list 0, list 1 / list 1 pairing differs.
+        assert_eq!(bs0(&m(z, e), &m(e, z)), [0; 4]);
+        // Only the crossed pairing differs.
+        assert_eq!(bs0(&m(z, e), &m(z, e)), [0; 4]);
+        // Both differ.
+        assert_eq!(bs0(&m(z, z), &m(e, e)), [1; 4]);
+    }
+
+    #[test]
+    fn two_different_pictures_are_paired_by_picture() {
+        let (z, e) = ([0, 0], [8, 0]);
+        // Picture 3 moves by 8 between the two sides although list 0 vs list 0 matches.
+        assert_eq!(bs0(&bi((3, z), (4, z)), &bi((3, e), (4, z))), [1; 4]);
+        assert_eq!(bs0(&bi((3, z), (4, z)), &bi((4, z), (3, e))), [1; 4]);
+        assert_eq!(bs0(&bi((3, z), (4, e)), &bi((4, e), (3, z))), [0; 4]);
+    }
+
+    #[test]
+    fn coefficients_beat_bi_prediction_motion() {
+        let mut q = bi((3, [0, 0]), (4, [0, 0]));
+        q.total_coeff[0] = 1;
+        assert_eq!(bs0(&bi((3, [0, 0]), (4, [0, 0])), &q), [2, 0, 0, 0]);
     }
 }

@@ -3,9 +3,9 @@
 //! picture deblocking (8.7), cropping and output.
 //!
 //! Per picture (C.4.1): frame_num gap (8.2.5.2), POC, [`Dpb::take_frame`]; per P slice
-//! `reflist::p_list` and slice decoding; at the end of the picture deblocking, then
-//! [`Dpb::finish_picture`] (marking, storage and bumping into `out`, so pictures leave in
-//! output order).
+//! `reflist::p_list`, per B slice `reflist::b_lists`, and slice decoding; at the end of the
+//! picture deblocking, then [`Dpb::finish_picture`] (marking, storage and bumping into `out`,
+//! so pictures leave in output order).
 
 use crate::bits::BitReader;
 use crate::dpb::{Decoded, Dpb, OutQueue};
@@ -59,6 +59,7 @@ struct Current {
     /// Sps::crop.
     crop: [u32; 4],
     scale: LevelScale,
+    /// PicOrderCnt as decoded (before an mmco5 reset, which the DPB applies when storing).
     poc: i32,
     /// Slices decoded so far; the number of the next one.
     slices: u32,
@@ -187,21 +188,19 @@ impl Decoder {
         if pps.transform_8x8_mode {
             return Err(Error::Unsupported("transform_8x8_mode_flag"));
         }
-        match h.slice_type {
-            SliceType::B => return Err(Error::Unsupported("B slices")),
-            SliceType::P if pps.weighted_pred => {
-                return Err(Error::Unsupported("weighted prediction"));
-            }
-            _ => {}
-        }
         if new_pic {
             self.start_picture(&h, id, nal.ref_idc)?;
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
-        let refs = match h.slice_type {
-            SliceType::P => reflist::p_list(&self.dpb, &h, sps)?,
-            _ => Vec::new(),
+        let (refs, refs_l1) = match h.slice_type {
+            SliceType::P => (reflist::p_list(&self.dpb, &h, sps)?, Vec::new()),
+            SliceType::B => {
+                let poc = self.cur.as_ref().map_or(0, |c| c.poc);
+                let [l0, l1] = reflist::b_lists(&self.dpb, &h, sps, poc)?;
+                (l0, l1)
+            }
+            SliceType::I => (Vec::new(), Vec::new()),
         };
         let Some(cur) = self.cur.as_mut() else {
             return Err(Error::InvalidData("slice without a picture"));
@@ -214,6 +213,9 @@ impl Decoder {
             slice_num: cur.slices,
             scale: &cur.scale,
             refs: &refs,
+            refs_l1: &refs_l1,
+            poc: cur.poc,
+            direct_8x8_inference: sps.direct_8x8_inference,
         };
         mb::decode_slice(&mut r, &ctx, &mut cur.frame)?;
         cur.slices = cur.slices.saturating_add(1);
@@ -305,14 +307,23 @@ mod tests {
     /// SPS and PPS of a one-macroblock stream: POC type 0 with a 6-bit lsb, 4-bit frame_num,
     /// 2 reference frames, 3 default list 0 entries.
     fn param_sets(weighted: bool) -> [Vec<u8>; 2] {
+        param_sets_for(66, (1, 1), weighted)
+    }
+
+    fn param_sets_for(profile: u32, size_mbs: (u32, u32), weighted: bool) -> [Vec<u8>; 2] {
         [
-            nal_unit(0x67, &sps_rbsp(66, 0, (1, 1), true, None, |_| {})),
+            nal_unit(0x67, &sps_rbsp(profile, 0, size_mbs, true, None, |_| {})),
             nal_unit(0x68, &pps_rbsp((0, 3), false, 0, weighted, |_| {})),
         ]
     }
 
     /// An IDR picture of one I_16x16 DC macroblock without coefficients.
     fn idr(idr_pic_id: u32) -> Vec<u8> {
+        idr_mbs(idr_pic_id, 1)
+    }
+
+    /// An IDR slice of `n` such macroblocks.
+    fn idr_mbs(idr_pic_id: u32, n: u32) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.ue(0); // first_mb_in_slice
         w.ue(7); // slice_type: I
@@ -324,11 +335,18 @@ mod tests {
         w.flag(false); // long_term_reference_flag
         w.se(0); // slice_qp_delta
         w.ue(1); // disable_deblocking_filter_idc
+        for _ in 0..n {
+            i16_mb(&mut w);
+        }
+        nal_unit(0x65, &w.finish())
+    }
+
+    /// One I_16x16 DC macroblock without coefficients.
+    fn i16_mb(w: &mut BitWriter) {
         w.ue(3); // mb_type I_16x16_2_0_0
         w.ue(0); // intra_chroma_pred_mode
         w.se(0); // mb_qp_delta
         w.flag(true); // coeff_token of the DC levels: no coefficients
-        nal_unit(0x65, &w.finish())
     }
 
     /// A P picture of one macroblock: `skip_run` P_Skip macroblocks (1 is the picture, more is
@@ -405,17 +423,148 @@ mod tests {
     }
 
     #[test]
-    fn weighted_prediction_is_unsupported() {
+    fn a_weighted_p_slice_decodes() {
         let [sps, pps] = param_sets(true);
         let nals = [sps, pps, idr(1), p_pic(1, 2, 2, 1, true)];
         let mut dec = api();
-        let r = push_all(&mut dec, &nals);
-        assert_eq!(
-            r.last(),
-            Some(&Err(Error::Unsupported("weighted prediction")))
-        );
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
         dec.flush().unwrap();
-        assert_eq!(drain(&mut dec), [0]);
+        assert_eq!(drain(&mut dec), [0, 2]);
+    }
+
+    /// A B picture of one macroblock, a single B_Skip (`mmco5`: adaptive marking with
+    /// memory_management_control_operation 5; needs `ref_idc` > 0).
+    fn b_pic(frame_num: u32, lsb: u32, ref_idc: u8, spatial: bool, mmco5: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(6); // slice_type: B
+        w.ue(0);
+        w.u(4, frame_num);
+        w.u(6, lsb);
+        w.flag(spatial); // direct_spatial_mv_pred_flag
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.flag(false); // ref_pic_list_modification_flag_l1
+        if ref_idc != 0 {
+            w.flag(mmco5); // adaptive_ref_pic_marking_mode_flag
+            if mmco5 {
+                w.ue(5);
+                w.ue(0);
+            }
+        }
+        w.se(0);
+        w.ue(1);
+        w.ue(1); // mb_skip_run
+        nal_unit((ref_idc << 5) | 1, &w.finish())
+    }
+
+    #[test]
+    fn b_skip_pictures_leave_in_poc_order() {
+        for spatial in [false, true] {
+            let [sps, pps] = param_sets_for(77, (1, 1), false);
+            let nals = [
+                sps,
+                pps,
+                idr(1),
+                p_pic(1, 8, 2, 1, false),
+                b_pic(2, 4, 0, spatial, false),
+                b_pic(2, 2, 0, spatial, false),
+            ];
+            let mut dec = api();
+            assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+            dec.flush().unwrap();
+            assert_eq!(drain(&mut dec), [0, 2, 4, 8]);
+        }
+    }
+
+    /// A slice of the 3-macroblock non-IDR picture (frame_num 1, POC 4): I (type 7), P (5) or
+    /// B (6, spatial direct) at `first_mb`, one macroblock each.
+    fn mixed_slice(slice_type: u32, first_mb: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(first_mb);
+        w.ue(slice_type);
+        w.ue(0);
+        w.u(4, 1);
+        w.u(6, 4);
+        if slice_type == 6 {
+            w.flag(true); // direct_spatial_mv_pred_flag
+        }
+        if slice_type != 7 {
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+        }
+        if slice_type == 6 {
+            w.flag(false); // ref_pic_list_modification_flag_l1
+        }
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        w.se(0);
+        w.ue(1);
+        if slice_type == 7 {
+            i16_mb(&mut w);
+        } else {
+            w.ue(1); // mb_skip_run
+        }
+        nal_unit(0x41, &w.finish())
+    }
+
+    #[test]
+    fn a_picture_may_hold_i_p_and_b_slices() {
+        let [sps, pps] = param_sets_for(77, (3, 1), false);
+        let nals = [
+            sps,
+            pps,
+            idr_mbs(1, 3),
+            mixed_slice(7, 0),
+            mixed_slice(5, 1),
+            mixed_slice(6, 2),
+        ];
+        let mut dec = api();
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0, 4]);
+    }
+
+    #[test]
+    fn extended_profile_decodes_main_syntax_and_rejects_the_rest() {
+        let [sps, pps] = param_sets_for(88, (1, 1), false);
+        let mut sp = BitWriter::default();
+        sp.ue(0);
+        sp.ue(8); // slice_type: SP
+        let nals = [
+            sps,
+            pps,
+            idr(1),
+            p_pic(1, 8, 2, 1, false),
+            b_pic(2, 4, 0, false, false),
+            nal_unit(0x42, &[0x80]), // slice data partition A
+            nal_unit(0x09, &[0xF0]), // access unit delimiter: ends the B picture
+            nal_unit(0x41, &sp.finish()),
+            idr(2),
+        ];
+        let mut dec = api();
+        let r = push_all(&mut dec, &nals);
+        assert_eq!(r.get(5), Some(&Err(Error::Unsupported("data partitioning"))));
+        assert_eq!(r.get(7), Some(&Err(Error::Unsupported("SP/SI slice"))));
+        assert_eq!(r.iter().filter(|r| r.is_err()).count(), 2);
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0, 4, 8, 0]);
+    }
+
+    #[test]
+    fn an_mmco5_b_reference_picture_is_decoded_and_decoding_goes_on() {
+        let [sps, pps] = param_sets_for(77, (1, 1), false);
+        let nals = [
+            sps,
+            pps,
+            idr(1),
+            p_pic(1, 8, 2, 1, false),
+            b_pic(2, 4, 2, false, true),
+            p_pic(1, 2, 2, 1, false),
+        ];
+        let mut dec = api();
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec).len(), 4);
     }
 
     #[test]

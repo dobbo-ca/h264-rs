@@ -55,9 +55,9 @@ pub(crate) enum MbKind {
     I16x16,
     /// I_PCM.
     Pcm,
-    /// An Inter macroblock of a P slice: P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8,
-    /// P_8x8ref0 or P_Skip. Its motion is in [`MbInfo::mv`], [`MbInfo::ref_idx`] and
-    /// [`MbInfo::ref_id`].
+    /// An Inter macroblock: P_L0_16x16, P_L0_L0_16x8, P_L0_L0_8x16, P_8x8, P_8x8ref0, P_Skip,
+    /// or a B macroblock type 0..=22 of Table 7-14 or B_Skip. Its motion is in [`MbInfo::mv`],
+    /// [`MbInfo::ref_idx`], [`MbInfo::ref_id`] and the `_l1` fields.
     Inter,
 }
 
@@ -71,7 +71,7 @@ impl MbKind {
 /// What later macroblocks and the deblocking filter need from a decoded macroblock. mb.rs
 /// writes the whole record once the macroblock is decoded; until then it is the Default
 /// (`kind` NotDecoded).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MbInfo {
     pub kind: MbKind,
     /// Number of the slice in its picture, 0, 1, ... in decoding order. Two macroblocks are in
@@ -103,22 +103,26 @@ pub(crate) struct MbInfo {
     pub filter_offset_b: i8,
     /// mvL0 of each 4x4 luma block by luma4x4BlkIdx, `[horizontal, vertical]` in quarter luma
     /// samples (8.4.1; the chroma vector of 8.4.1.4 is the same value in eighth chroma
-    /// samples). Meaningful only when `kind` is Inter; all zero otherwise.
+    /// samples). Meaningful only when `kind` is Inter (all zero otherwise); 0 where `ref_idx`
+    /// is -1.
     pub mv: [[i16; 2]; 16],
-    /// refIdxL0 of each 8x8 quadrant (mbPartIdx of P_8x8 = luma4x4BlkIdx / 4), 0..=15.
-    /// Meaningful only when `kind` is Inter: 8.4.1.3.2 treats an intra or unavailable
-    /// neighbour as refIdxL0 -1 itself, without reading this.
+    /// refIdxL0 of each 8x8 quadrant (mbPartIdx of P_8x8 = luma4x4BlkIdx / 4), 0..=15, or -1
+    /// in a B macroblock quadrant that does not use list 0. Meaningful only when `kind` is
+    /// Inter: 8.4.1.3.2 treats an intra or unavailable neighbour as refIdxL0 -1 itself, without
+    /// reading this.
     pub ref_idx: [i8; 4],
     /// [`RefPic::id`] of the reference picture of each 8x8 quadrant, for the "different
     /// reference pictures" rule of the bS (8.7.2.1), which `ref_idx` cannot answer across
-    /// slices whose lists differ. Meaningful only when `kind` is Inter.
+    /// slices whose lists differ, and for MapColToList0 when this frame is a later picture's
+    /// colPic (8.4.1.2.3: RefPicList0 shall contain refPicCol, so that picture stayed in the
+    /// DPB and its slot was not reused). Meaningful only where `ref_idx[q] >= 0`.
     pub ref_id: [u8; 4],
     /// The rest is the CABAC neighbour state (9.3.3.1.1), written by mb.rs for every macroblock
     /// of a CABAC slice (a CAVLC slice may leave it at the Default: its neighbours in other
     /// slices are never available). The storage conventions below make the I_PCM and P_Skip
     /// special cases of the ctxIdxInc rules fall out of plain reads; cabac_mb.rs relies on them.
     ///
-    /// mb_skip_flag: the macroblock is P_Skip (kind Inter).
+    /// mb_skip_flag: the macroblock is P_Skip or B_Skip (kind Inter).
     pub skip: bool,
     /// coded_block_pattern: CodedBlockPatternLuma | CodedBlockPatternChroma << 4 (7-38). For
     /// I_16x16 derived from mb_type (Table 7-11): luma 0 or 15, chroma 0..=2. I_PCM: 47 (all
@@ -134,11 +138,96 @@ pub(crate) struct MbInfo {
     pub cbf: u32,
     /// Abs(mvd_l0) by luma4x4BlkIdx, `[horizontal, vertical]`, saturated to 255 (9.3.3.1.1.7
     /// compares only with 2 and 32). Every 4x4 block of a partition holds that partition's mvd;
-    /// 0 for intra macroblocks and P_Skip.
+    /// 0 for intra macroblocks, P_Skip, B_Skip, direct quadrants and partitions without list 0
+    /// (so predModeEqualFlagN 0 of 9.3.3.1.1.7 is a plain read).
     pub mvd: [[u8; 2]; 16],
+    /// mvL1 by luma4x4BlkIdx, as `mv` for list 1: 0 where `ref_idx_l1` is -1.
+    pub mv_l1: [[i16; 2]; 16],
+    /// refIdxL1 of each 8x8 quadrant, -1 when the quadrant does not use list 1 (predFlagL1 0).
+    /// -1 is the Default, so P and intra macroblocks never write it. predFlagLX of quadrant q
+    /// (8.4.1, Table 8-9) is `kind == Inter && ref_idx_lX[q] >= 0`; a B macroblock stores -1
+    /// in `ref_idx` too for a quadrant without list 0.
+    pub ref_idx_l1: [i8; 4],
+    /// [`RefPic::id`] of the list 1 reference of each quadrant; meaningful where
+    /// `ref_idx_l1[q] >= 0`.
+    pub ref_id_l1: [u8; 4],
+    /// Abs(mvd_l1) by luma4x4BlkIdx, as `mvd` for list 1.
+    pub mvd_l1: [[u8; 2]; 16],
+    /// Bit q set when 8x8 quadrant q was predicted in direct mode (8.4.1.2): all four for B_Skip
+    /// and B_Direct_16x16, the B_Direct_8x8 sub-macroblocks of B_8x8. The quadrant's
+    /// `ref_idx*`, `ref_id*` and `mv*` hold the derived motion; for the CABAC ref_idx context
+    /// (9.3.3.1.1.6) a set bit is predModeEqualFlagN 0.
+    pub direct: u8,
+    /// mb_type is B_Skip or B_Direct_16x16 (condTermFlagN 0 of the B slice mb_type context,
+    /// 9.3.3.1.1.3, ctxIdxOffset 27). B_Skip also sets `skip`.
+    pub direct_mb: bool,
 }
 
-/// One entry of RefPicList0 as the macroblock layer sees it (8.4.2.1).
+impl Default for MbInfo {
+    fn default() -> Self {
+        Self {
+            kind: MbKind::NotDecoded,
+            slice: 0,
+            qp_y: 0,
+            qp_c: [0; 2],
+            intra4x4_modes: [0; 16],
+            total_coeff: [0; 24],
+            filter_idc: 0,
+            filter_offset_a: 0,
+            filter_offset_b: 0,
+            mv: [[0; 2]; 16],
+            ref_idx: [0; 4],
+            ref_id: [0; 4],
+            skip: false,
+            cbp: 0,
+            chroma_pred_mode: 0,
+            cbf: 0,
+            mvd: [[0; 2]; 16],
+            mv_l1: [[0; 2]; 16],
+            ref_idx_l1: [-1; 4],
+            ref_id_l1: [0; 4],
+            mvd_l1: [[0; 2]; 16],
+            direct: 0,
+            direct_mb: false,
+        }
+    }
+}
+
+impl MbInfo {
+    /// mvLX by luma4x4BlkIdx: `mv` for `list` 0, `mv_l1` otherwise.
+    pub(crate) fn mv_lx(&self, list: usize) -> &[[i16; 2]; 16] {
+        match list {
+            0 => &self.mv,
+            _ => &self.mv_l1,
+        }
+    }
+
+    /// refIdxLX by 8x8 quadrant: `ref_idx` for `list` 0, `ref_idx_l1` otherwise.
+    pub(crate) fn ref_idx_lx(&self, list: usize) -> &[i8; 4] {
+        match list {
+            0 => &self.ref_idx,
+            _ => &self.ref_idx_l1,
+        }
+    }
+
+    /// [`RefPic::id`] of list `list` by 8x8 quadrant.
+    pub(crate) fn ref_id_lx(&self, list: usize) -> &[u8; 4] {
+        match list {
+            0 => &self.ref_id,
+            _ => &self.ref_id_l1,
+        }
+    }
+
+    /// Abs(mvd_lX) by luma4x4BlkIdx.
+    pub(crate) fn mvd_lx(&self, list: usize) -> &[[u8; 2]; 16] {
+        match list {
+            0 => &self.mvd,
+            _ => &self.mvd_l1,
+        }
+    }
+}
+
+/// One entry of RefPicList0 or RefPicList1 as the macroblock layer sees it (8.4.2.1).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefPic<'a> {
     /// The pool slot of the picture in the DPB: equal ids are the same picture. Unique among
@@ -148,6 +237,13 @@ pub(crate) struct RefPic<'a> {
     /// The decoded and deblocked frame. Its size equals the current frame's (reflist.rs
     /// checks this when it builds the list).
     pub frame: &'a Frame,
+    /// PicOrderCnt of the frame as the DPB holds it now (`dpb::Entry::poc`: 0 after its own
+    /// mmco5), for DiffPicOrderCnt in temporal direct (8-201, 8-202) and implicit weights
+    /// (8.4.3).
+    pub poc: i32,
+    /// Marked "used for long-term reference" now (colZeroFlag of 8.4.1.2.2, the long-term
+    /// rules of 8.4.1.2.3 and 8.4.3).
+    pub long_term: bool,
 }
 
 /// A decoded picture or the picture under construction, before cropping.

@@ -1,6 +1,7 @@
-//! Reference picture list 0 of a P slice in a frame (8.2.4): picture numbers (8.2.4.1),
-//! initialisation (8.2.4.2.1: short-term frames by descending PicNum, then long-term frames by
-//! ascending LongTermPicNum) and modification (8.2.4.3.1 short-term, 8.2.4.3.2 long-term).
+//! Reference picture lists of P and B slices in a frame (8.2.4): picture numbers (8.2.4.1),
+//! initialisation (8.2.4.2.1 for P: short-term frames by descending PicNum, then long-term frames
+//! by ascending LongTermPicNum; 8.2.4.2.3 for B: by POC) and modification (8.2.4.3.1
+//! short-term, 8.2.4.3.2 long-term).
 
 use crate::dpb::{Dpb, Entry, Marking};
 use crate::error::{Error, Result};
@@ -56,7 +57,6 @@ pub(crate) fn p_list<'a>(
     h: &SliceHeader,
     sps: &Sps,
 ) -> Result<Vec<Option<RefPic<'a>>>> {
-    let n = h.num_ref_idx_active[0] as usize;
     let cur = i64::from(h.frame_num);
     let max = 1i64 << sps.log2_max_frame_num.min(16);
     let entries = dpb.entries();
@@ -72,15 +72,41 @@ pub(crate) fn p_list<'a>(
         .filter_map(|e| Some((long_term_pic_num(Some(e))?, e)))
         .collect();
     longs.sort_by_key(|&(num, _)| num);
+    let init = shorts
+        .iter()
+        .map(|&(_, e)| e)
+        .chain(longs.iter().map(|&(_, e)| e));
+    finish(dpb, h, sps, init.collect(), 0)
+}
+
+/// Truncates or pads the initial list `init` of list `x` to `h.num_ref_idx_active[x]` entries
+/// (8.2.4.2), applies `h.ref_pic_list_modification[x]` (8.2.4.3, picNumPred starting at
+/// CurrPicNum) and resolves the entries to frames.
+fn finish<'a>(
+    dpb: &'a Dpb,
+    h: &SliceHeader,
+    sps: &Sps,
+    init: Vec<&'a Entry>,
+    x: usize,
+) -> Result<Vec<Option<RefPic<'a>>>> {
+    let (Some(&n), Some(mods)) = (
+        h.num_ref_idx_active.get(x),
+        h.ref_pic_list_modification.get(x),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let n = n as usize;
+    let cur = i64::from(h.frame_num);
+    let max = 1i64 << sps.log2_max_frame_num.min(16);
+    let entries = dpb.entries();
     let mut list: Vec<Option<&Entry>> = Vec::with_capacity(n + 1);
-    list.extend(shorts.iter().map(|&(_, e)| Some(e)));
-    list.extend(longs.iter().map(|&(_, e)| Some(e)));
+    list.extend(init.into_iter().map(Some));
     list.truncate(n);
     list.resize(n, None);
 
     // 8.2.4.3.
     let mut pred = cur;
-    for (ref_idx, op) in h.ref_pic_list_modification[0].iter().enumerate() {
+    for (ref_idx, op) in mods.iter().enumerate() {
         let key = match *op {
             RefMod::Sub(d) | RefMod::Add(d) => {
                 // 8-34 and 8-35.
@@ -122,7 +148,7 @@ pub(crate) fn p_list<'a>(
 
     list.into_iter()
         .map(|e| {
-            let Some(id) = e.and_then(|e| e.slot) else {
+            let Some((id, e)) = e.and_then(|e| e.slot.map(|id| (id, e))) else {
                 return Ok(None);
             };
             let frame = dpb
@@ -133,9 +159,71 @@ pub(crate) fn p_list<'a>(
             {
                 return Err(Error::InvalidData("reference picture size"));
             }
-            Ok(Some(RefPic { id, frame }))
+            Ok(Some(RefPic {
+                id,
+                frame,
+                poc: e.poc,
+                long_term: matches!(e.marking, Marking::Long(_)),
+            }))
         })
         .collect()
+}
+
+/// RefPicList0 and RefPicList1 of the B slice with header `h` under `sps`, in the frame whose
+/// PicOrderCnt is `poc` (the current picture's, before any mmco5 reset): exactly
+/// `h.num_ref_idx_active[0]` and `[1]` entries.
+///
+/// - Init (8.2.4.2.3): short-term frames by POC, list 0 those below `poc` descending then the
+///   rest ascending, list 1 those above `poc` ascending then the rest descending; then the
+///   long-term frames by ascending LongTermPicNum in both. "Non-existing" frames are left out.
+///   When the full list 1 has more than one entry and equals list 0, its first two entries are
+///   swapped. Then truncate / pad with None (8.2.4.2).
+/// - Modification (8.2.4.3): `h.ref_pic_list_modification[X]` on list X exactly as for P, with
+///   picNumPred starting at CurrPicNum for each list.
+/// - [`RefPic`] carries the entry's POC and whether it is long-term. Errors as [`p_list`].
+pub(crate) fn b_lists<'a>(
+    dpb: &'a Dpb,
+    h: &SliceHeader,
+    sps: &Sps,
+    poc: i32,
+) -> Result<[Vec<Option<RefPic<'a>>>; 2]> {
+    let entries = dpb.entries();
+    let mut shorts: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| e.marking == Marking::Short && e.slot.is_some())
+        .collect();
+    shorts.sort_by_key(|e| e.poc);
+    let mut longs: Vec<(u32, &Entry)> = entries
+        .iter()
+        .filter(|e| e.slot.is_some())
+        .filter_map(|e| Some((long_term_pic_num(Some(e))?, e)))
+        .collect();
+    longs.sort_by_key(|&(num, _)| num);
+    let longs = longs.into_iter().map(|(_, e)| e);
+
+    // List 0: POC < poc descending, then the rest ascending.
+    let below = shorts.partition_point(|e| e.poc < poc);
+    let (lo, hi) = shorts.split_at(below);
+    let l0: Vec<&Entry> = lo
+        .iter()
+        .rev()
+        .chain(hi)
+        .copied()
+        .chain(longs.clone())
+        .collect();
+    // List 1: POC > poc ascending, then the rest descending.
+    let above = shorts.partition_point(|e| e.poc <= poc);
+    let (lo, hi) = shorts.split_at(above);
+    let mut l1: Vec<&Entry> = hi
+        .iter()
+        .chain(lo.iter().rev())
+        .copied()
+        .chain(longs)
+        .collect();
+    if l1.len() > 1 && l1.iter().map(|e| e.slot).eq(l0.iter().map(|e| e.slot)) {
+        l1.swap(0, 1);
+    }
+    Ok([finish(dpb, h, sps, l0, 0)?, finish(dpb, h, sps, l1, 1)?])
 }
 
 #[cfg(test)]
@@ -262,5 +350,115 @@ mod tests {
         let other = ps::parse_sps(&rbsp, &Limits::default()).unwrap();
         let err = p_list(&d, &p_header(2, 1, vec![]), &other).unwrap_err();
         assert_eq!(err, Error::InvalidData("reference picture size"));
+    }
+
+    /// A B slice header for `frame_num` with `n` active references per list and modifications.
+    fn b_header(frame_num: u32, n: [u32; 2], mods: [Vec<RefMod>; 2]) -> SliceHeader {
+        let mut h = header(false, frame_num, 0);
+        h.slice_type = SliceType::B;
+        h.num_ref_idx_active = n;
+        h.ref_pic_list_modification = mods;
+        h
+    }
+
+    /// The POC of each list entry, None for "no reference picture".
+    fn pocs(list: &[Option<RefPic<'_>>]) -> Vec<Option<i32>> {
+        list.iter().map(|r| r.as_ref().map(|r| r.poc)).collect()
+    }
+
+    /// IDR (POC 0, frame_num 0), then one reference picture per POC of `pocs`, frame_num 1...
+    fn dpb_pocs(pocs: &[i32]) -> (Dpb, OutQueue) {
+        let mut d = new_dpb();
+        let mut out = OutQueue::new();
+        put(&mut d, &mut out, 0, 0, idr(false), (8, 8)).unwrap();
+        for (i, &p) in pocs.iter().enumerate() {
+            let marking = Some(RefMarking::SlidingWindow);
+            put(&mut d, &mut out, p, i as u32 + 1, marking, (8, 8)).unwrap();
+        }
+        (d, out)
+    }
+
+    fn b_pocs(d: &Dpb, h: &SliceHeader, poc: i32) -> [Vec<Option<i32>>; 2] {
+        let [l0, l1] = b_lists(d, h, &sps(), poc).unwrap();
+        [pocs(&l0), pocs(&l1)]
+    }
+
+    #[test]
+    fn b_lists_order_short_term_frames_by_poc() {
+        let (d, _out) = dpb_pocs(&[8, 16]);
+        let h = b_header(3, [3, 3], [vec![], vec![]]);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!(l0, [Some(0), Some(8), Some(16)]);
+        assert_eq!(l1, [Some(8), Some(16), Some(0)]);
+        // POCs 0 and 8 below 10 descending, then 16.
+        let [l0, l1] = b_pocs(&d, &h, 10);
+        assert_eq!(l0, [Some(8), Some(0), Some(16)]);
+        assert_eq!(l1, [Some(16), Some(8), Some(0)]);
+    }
+
+    #[test]
+    fn b_lists_put_long_term_frames_last_in_both() {
+        let (mut d, mut out) = dpb_pocs(&[8, 16]);
+        // picNumX = 3 - (2 + 1) = 0: the IDR frame becomes long-term index 0.
+        let ops = vec![
+            Mmco::MaxLongIdx { plus1: 1 },
+            Mmco::ShortToLong {
+                diff_minus1: 2,
+                long_term_frame_idx: 0,
+            },
+        ];
+        put(&mut d, &mut out, 12, 3, Some(RefMarking::Adaptive(ops)), (8, 8)).unwrap();
+        let h = b_header(4, [4, 4], [vec![], vec![]]);
+        let [l0, l1] = b_lists(&d, &h, &sps(), 10).unwrap();
+        assert_eq!(pocs(&l0), [Some(8), Some(12), Some(16), Some(0)]);
+        assert_eq!(pocs(&l1), [Some(12), Some(16), Some(8), Some(0)]);
+        let flags: Vec<bool> = l0.iter().flatten().map(|r| r.long_term).collect();
+        assert_eq!(flags, [false, false, false, true]);
+    }
+
+    #[test]
+    fn b_list_1_swaps_its_first_two_entries_when_equal_to_list_0() {
+        // Both references before the current picture: both initial lists are [2, 0].
+        let (d, _out) = dpb_pocs(&[2]);
+        let h = b_header(2, [2, 2], [vec![], vec![]]);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!(l0, [Some(2), Some(0)]);
+        assert_eq!(l1, [Some(0), Some(2)]);
+        // The swap precedes the truncation.
+        let h = b_header(2, [1, 1], [vec![], vec![]]);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!((l0, l1), (vec![Some(2)], vec![Some(0)]));
+        // One entry: no swap; padded with None.
+        let (d, _out) = dpb_pocs(&[]);
+        let h = b_header(1, [2, 2], [vec![], vec![]]);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!(l0, [Some(0), None]);
+        assert_eq!(l1, [Some(0), None]);
+    }
+
+    #[test]
+    fn b_list_modification_restarts_pic_num_pred_for_each_list() {
+        let (d, _out) = dpb_pocs(&[8, 16]);
+        // CurrPicNum 3: Sub(1) names PicNum 1 (POC 8) in list 0, Sub(0) PicNum 2 (POC 16) in
+        // list 1.
+        let mods = [vec![RefMod::Sub(1)], vec![RefMod::Sub(0)]];
+        let h = b_header(3, [3, 3], mods);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!(l0, [Some(8), Some(0), Some(16)]);
+        assert_eq!(l1, [Some(16), Some(8), Some(0)]);
+        let mods = [vec![], vec![RefMod::Long(0)]];
+        let h = b_header(3, [3, 3], mods);
+        let err = b_lists(&d, &h, &sps(), 4).unwrap_err();
+        assert_eq!(err, Error::InvalidData("ref_pic_list_modification"));
+    }
+
+    #[test]
+    fn b_lists_leave_out_non_existing_frames() {
+        let (mut d, mut out) = dpb_pocs(&[2]);
+        d.frame_num_gap(4, 4, 8, &mut out).unwrap();
+        let h = b_header(4, [4, 4], [vec![], vec![]]);
+        let [l0, l1] = b_pocs(&d, &h, 4);
+        assert_eq!(l0, [Some(2), Some(0), None, None]);
+        assert_eq!(l1, [Some(0), Some(2), None, None]);
     }
 }

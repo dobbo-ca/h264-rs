@@ -1,4 +1,4 @@
-//! The CABAC syntax elements of I and P slices (frame macroblocks, 4:2:0, 4x4 transform): their
+//! The CABAC syntax elements of I, P and B slices (frame macroblocks, 4:2:0, 4x4 transform): their
 //! binarization (9.3.2), ctxIdx derivation (9.3.3.1) including the ctxIdxInc rules that read the
 //! neighbouring macroblocks (9.3.3.1.1), and residual_block_cabac (7.3.5.3.3, 9.3.3.1.3). mb.rs
 //! owns the syntax order of 7.3.4 / 7.3.5 and the state it stores in [`MbInfo`]; this file
@@ -7,7 +7,8 @@
 //! Neighbour data comes in per call: [`Nb`] (mbAddrA / mbAddrB) and, for the rules that look
 //! at blocks or partitions inside the current macroblock, `cur`, the current macroblock's
 //! record as far as mb.rs has filled it. The [`MbInfo`] storage conventions (I_PCM: cbp 47 and
-//! every cbf bit set; P_Skip: skip, cbp 0, cbf 0, mvd 0) are relied on.
+//! every cbf bit set; P_Skip and B_Skip: skip, cbp 0, cbf 0, mvd 0; direct quadrants: mvd 0) are
+//! relied on.
 
 use crate::cabac::Cabac;
 use crate::error::{Error, Result};
@@ -160,76 +161,179 @@ pub(crate) fn sub_mb_type_p(c: &mut Cabac<'_>) -> Result<u32> {
     Ok(if c.decision(23)? { 2 } else { 3 })
 }
 
-/// ctxIdxInc of bin 0 of ref_idx_l0 (9.3.3.1.1.6) for the partition at `(x, y)`: the partitions
+/// mb_skip_flag of a B slice: ctxIdx 24 + ctxIdxInc, the same neighbour rule as P (9.3.3.1.1.1:
+/// condTermFlagN = mbAddrN available and not P_Skip / B_Skip, i.e. `!skip`).
+pub(crate) fn mb_skip_flag_b(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<bool> {
+    c.decision(24 + mb_skip_inc(nb))
+}
+
+/// The suffix of an intra mb_type in a B slice (ctxIdxOffset 32), as [`P_SLICE_CTX`].
+const B_SLICE_CTX: [usize; 7] = [33, 34, 34, 35, 35, 35, 35];
+
+/// mb_type of a B slice in the numbering of Table 7-14: 0..=22, or 23 + the Table 7-11 value of
+/// an intra macroblock (23..=48, 48 = I_PCM). Prefix Table 9-37 (B rows) at ctxIdxOffset 27:
+/// bin 0 27 + ctxIdxInc (9.3.3.1.1.3: condTermFlagN = mbAddrN available and not B_Skip /
+/// B_Direct_16x16, i.e. `!direct_mb`), bin 1 27 + 3, bin 2 27 + (b1 != 0 ? 4 : 5) (Table
+/// 9-41), bins 3.. 27 + 5. Intra suffix (prefix 111101) Table 9-36 at ctxIdxOffset 32: bin 0 32,
+/// bin 1 DecodeTerminate (I_PCM), bins 2.. 33, 34, 32 + (b3 != 0 ? 2 : 3), 35, 35 (Tables 9-39,
+/// 9-41).
+pub(crate) fn mb_type_b(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<u32> {
+    if !c.decision(27 + cond(nb.a, |m| !m.direct_mb) + cond(nb.b, |m| !m.direct_mb))? {
+        return Ok(0);
+    }
+    if !c.decision(30)? {
+        return Ok(1 + u32::from(c.decision(32)?));
+    }
+    let b2 = c.decision(31)?;
+    let b3 = c.decision(32)?;
+    let b4 = c.decision(32)?;
+    let b5 = c.decision(32)?;
+    let v = 4 * u32::from(b3) + 2 * u32::from(b4) + u32::from(b5);
+    if !b2 {
+        return Ok(3 + v);
+    }
+    match v {
+        // Prefix 111101: the intra suffix.
+        5 => {
+            if !c.decision(32)? {
+                return Ok(23);
+            }
+            if c.terminate()? {
+                return Ok(48);
+            }
+            Ok(23 + mb_type_i16(c, B_SLICE_CTX)?)
+        }
+        6 => Ok(11),
+        7 => Ok(22),
+        _ => Ok(12 + 2 * v + u32::from(c.decision(32)?)),
+    }
+}
+
+/// sub_mb_type of a B slice: 0..=12 (Table 7-18), binarization Table 9-38 (B rows),
+/// ctxIdxOffset 36: bin 0 36, bin 1 37, bin 2 36 + (b1 != 0 ? 2 : 3), bins 3.. 39.
+pub(crate) fn sub_mb_type_b(c: &mut Cabac<'_>) -> Result<u32> {
+    if !c.decision(36)? {
+        return Ok(0);
+    }
+    if !c.decision(37)? {
+        return Ok(1 + u32::from(c.decision(39)?));
+    }
+    if !c.decision(38)? {
+        let b3 = u32::from(c.decision(39)?);
+        return Ok(3 + 2 * b3 + u32::from(c.decision(39)?));
+    }
+    if c.decision(39)? {
+        return Ok(11 + u32::from(c.decision(39)?));
+    }
+    let b4 = u32::from(c.decision(39)?);
+    Ok(7 + 2 * b4 + u32::from(c.decision(39)?))
+}
+
+/// ctxIdxInc of bin 0 of ref_idx_lX (9.3.3.1.1.6) for the partition at `(x, y)`: the partitions
 /// covering `(x - 1, y)` and `(x, y - 1)`, as 8x8 quadrants of `cur` or `nb`.
-fn ref_idx_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize)) -> usize {
+fn ref_idx_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize), list: usize) -> usize {
     let a = if x == 0 {
-        ref_flag(nb.a, 2 * (y / 8) + 1)
+        ref_flag(nb.a, 2 * (y / 8) + 1, list)
     } else {
-        ref_flag(Some(cur), 2 * (y / 8) + (x - 1) / 8)
+        ref_flag(Some(cur), 2 * (y / 8) + (x - 1) / 8, list)
     };
     let b = if y == 0 {
-        ref_flag(nb.b, 2 + x / 8)
+        ref_flag(nb.b, 2 + x / 8, list)
     } else {
-        ref_flag(Some(cur), 2 * ((y - 1) / 8) + x / 8)
+        ref_flag(Some(cur), 2 * ((y - 1) / 8) + x / 8, list)
     };
     a + 2 * b
 }
 
-/// condTermFlagN of ref_idx_l0 for the 8x8 quadrant `q` of `m`.
-fn ref_flag(m: Option<&MbInfo>, q: usize) -> usize {
+/// condTermFlagN of ref_idx_lX for the 8x8 quadrant `q` of `m`: predModeEqualFlagN 0 for a
+/// direct quadrant (B_Skip and B_Direct_16x16 set every `direct` bit), and refIdxLX -1 (the
+/// partition does not use list X) is never > 0.
+fn ref_flag(m: Option<&MbInfo>, q: usize, list: usize) -> usize {
     cond(m, |m| {
-        m.kind == MbKind::Inter && !m.skip && m.ref_idx.get(q).is_some_and(|&r| r > 0)
+        m.kind == MbKind::Inter
+            && !m.skip
+            && (m.direct >> q) & 1 == 0
+            && m.ref_idx_lx(list).get(q).is_some_and(|&r| r > 0)
     })
 }
 
-/// ref_idx_l0 of the partition whose upper-left luma sample is `(x, y)` inside the macroblock
-/// (a P_8x8 sub-macroblock: its 8x8 quadrant origin). U binarization, ctxIdxOffset 54. Bin 0
-/// ctxIdxInc (9.3.3.1.1.6) = condTermFlagA + 2 * condTermFlagB from the partitions covering
-/// `(x - 1, y)` (A) and `(x, y - 1)` (B): inside the macroblock `cur` (kind Inter, the ref_idx
-/// of the partitions before this one stored in `cur.ref_idx`), else `nb.a` / `nb.b`.
-/// condTermFlagN = available, kind Inter, not P_Skip, and ref_idx of that 8x8 quadrant > 0.
-/// A value above `max` (num_ref_idx_l0_active_minus1, at most 31) is InvalidData("ref_idx_l0"),
-/// found after at most `max + 1` bins.
-pub(crate) fn ref_idx_l0(
+/// ref_idx_lX of the partition whose upper-left luma sample is `(x, y)`: U binarization,
+/// ctxIdxOffset 54, bin 0 ctxIdxInc by [`ref_idx_inc`], bin 1 58, bins 2.. 59. A value above
+/// `max` (at most 31) is InvalidData.
+fn ref_idx(
     c: &mut Cabac<'_>,
     nb: Nb<'_>,
     cur: &MbInfo,
-    (x, y): (usize, usize),
+    at: (usize, usize),
     max: u32,
+    list: usize,
 ) -> Result<u32> {
     let max = max.min(31);
-    let mut ctx = 54 + ref_idx_inc(nb, cur, (x, y));
+    let mut ctx = 54 + ref_idx_inc(nb, cur, at, list);
     let mut v = 0;
     while c.decision(ctx)? {
         v += 1;
         if v > max {
-            return Err(Error::InvalidData("ref_idx_l0"));
+            return Err(Error::InvalidData(if list == 0 {
+                "ref_idx_l0"
+            } else {
+                "ref_idx_l1"
+            }));
         }
         ctx = if v == 1 { 58 } else { 59 };
     }
     Ok(v)
 }
 
-/// Abs(mvd_l0) component `comp` of the 4x4 block `blk` of `m` (0 when `m` is unavailable; intra
-/// and P_Skip macroblocks store 0).
-fn abs_mvd(m: Option<&MbInfo>, blk: usize, comp: usize) -> usize {
-    m.and_then(|m| m.mvd.get(blk))
+/// ref_idx_l0 of the partition whose upper-left luma sample is `(x, y)` inside the macroblock
+/// (a P_8x8 or B_8x8 sub-macroblock: its 8x8 quadrant origin). U binarization, ctxIdxOffset 54.
+/// Bin 0 ctxIdxInc (9.3.3.1.1.6) = condTermFlagA + 2 * condTermFlagB from the partitions
+/// covering `(x - 1, y)` (A) and `(x, y - 1)` (B): inside the macroblock `cur` (kind Inter, the
+/// ref_idx of the partitions before this one stored in `cur.ref_idx`), else `nb.a` / `nb.b`.
+/// condTermFlagN = available, kind Inter, not P_Skip / B_Skip, not a direct quadrant, and
+/// ref_idx of that 8x8 quadrant > 0. A value above `max` (num_ref_idx_l0_active_minus1, at most
+/// 31) is InvalidData("ref_idx_l0"), found after at most `max + 1` bins.
+pub(crate) fn ref_idx_l0(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &MbInfo,
+    at: (usize, usize),
+    max: u32,
+) -> Result<u32> {
+    ref_idx(c, nb, cur, at, max, 0)
+}
+
+/// ref_idx_l1: as [`ref_idx_l0`] with the list 1 fields (`MbInfo::ref_idx_l1`), error
+/// InvalidData("ref_idx_l1").
+pub(crate) fn ref_idx_l1(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &MbInfo,
+    at: (usize, usize),
+    max: u32,
+) -> Result<u32> {
+    ref_idx(c, nb, cur, at, max, 1)
+}
+
+/// Abs(mvd_lX) component `comp` of the 4x4 block `blk` of `m` (0 when `m` is unavailable;
+/// intra, skipped, direct and not-list-X partitions store 0).
+fn abs_mvd(m: Option<&MbInfo>, blk: usize, comp: usize, list: usize) -> usize {
+    m.and_then(|m| m.mvd_lx(list).get(blk))
         .and_then(|v| v.get(comp))
         .map_or(0, |&v| usize::from(v))
 }
 
-/// ctxIdxInc of bin 0 of mvd_l0 (9.3.3.1.1.7) for the partition at `(x, y)`.
-fn mvd_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize), comp: usize) -> usize {
+/// ctxIdxInc of bin 0 of mvd_lX (9.3.3.1.1.7) for the partition at `(x, y)`.
+fn mvd_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize), comp: usize, list: usize) -> usize {
     let a = if x == 0 {
-        abs_mvd(nb.a, blk_at(15, y), comp)
+        abs_mvd(nb.a, blk_at(15, y), comp, list)
     } else {
-        abs_mvd(Some(cur), blk_at(x - 1, y), comp)
+        abs_mvd(Some(cur), blk_at(x - 1, y), comp, list)
     };
     let b = if y == 0 {
-        abs_mvd(nb.b, blk_at(x, 15), comp)
+        abs_mvd(nb.b, blk_at(x, 15), comp, list)
     } else {
-        abs_mvd(Some(cur), blk_at(x, y - 1), comp)
+        abs_mvd(Some(cur), blk_at(x, y - 1), comp, list)
     };
     match a + b {
         0..=2 => 0,
@@ -238,24 +342,22 @@ fn mvd_inc(nb: Nb<'_>, cur: &MbInfo, (x, y): (usize, usize), comp: usize) -> usi
     }
 }
 
-/// mvd_l0[..][..][comp] (comp 0 horizontal, otherwise vertical) of the (sub-)partition whose
-/// upper-left luma sample is `(x, y)` inside the macroblock. UEG3 with signedValFlag 1 and
-/// uCoff 9 (9.3.2.3): prefix at ctxIdxOffset 40 (comp 0) or 47 (comp 1), suffix and sign
-/// bypass. Bin 0 ctxIdxInc (9.3.3.1.1.7) from absMvdCompA + absMvdCompB of the 4x4 blocks at
-/// `(x - 1, y)` and `(x, y - 1)`: inside the macroblock `cur.mvd` (the partitions before this
-/// one stored), else `nb` (`MbInfo::mvd`; 0 when unavailable). Result in -32768..=32767, else
-/// InvalidData("mvd_l0"); the Exp-Golomb suffix loop is bounded.
-pub(crate) fn mvd_l0(
+/// mvd_lX[..][..][comp] (comp 0 horizontal, otherwise vertical) of the (sub-)partition whose
+/// upper-left luma sample is `(x, y)`. UEG3 with signedValFlag 1 and uCoff 9 (9.3.2.3): prefix
+/// at ctxIdxOffset 40 (comp 0) or 47 (comp 1), suffix and sign bypass. Result in
+/// -32768..=32767, else InvalidData; the Exp-Golomb suffix loop is bounded.
+fn mvd(
     c: &mut Cabac<'_>,
     nb: Nb<'_>,
     cur: &MbInfo,
-    (x, y): (usize, usize),
+    at: (usize, usize),
     comp: usize,
+    list: usize,
 ) -> Result<i32> {
-    const BAD: Error = Error::InvalidData("mvd_l0");
+    let bad = || Error::InvalidData(if list == 0 { "mvd_l0" } else { "mvd_l1" });
     let comp = usize::from(comp != 0);
     let base = if comp == 0 { 40 } else { 47 };
-    if !c.decision(base + mvd_inc(nb, cur, (x, y), comp))? {
+    if !c.decision(base + mvd_inc(nb, cur, at, comp, list))? {
         return Ok(0);
     }
     let mut abs = 1usize;
@@ -269,7 +371,7 @@ pub(crate) fn mvd_l0(
             abs += 1 << k;
             k += 1;
             if k > 18 {
-                return Err(BAD);
+                return Err(bad());
             }
         }
         while k > 0 {
@@ -277,13 +379,39 @@ pub(crate) fn mvd_l0(
             abs += usize::from(c.bypass()?) << k;
         }
     }
-    let v = i32::try_from(abs).map_err(|_| BAD)?;
+    let v = i32::try_from(abs).map_err(|_| bad())?;
     let v = if c.bypass()? { -v } else { v };
     if (-32768..=32767).contains(&v) {
         Ok(v)
     } else {
-        Err(BAD)
+        Err(bad())
     }
+}
+
+/// mvd_l0 of the partition at `(x, y)` inside the macroblock. Bin 0 ctxIdxInc (9.3.3.1.1.7)
+/// from absMvdCompA + absMvdCompB of the 4x4 blocks at `(x - 1, y)` and `(x, y - 1)`: inside
+/// the macroblock `cur.mvd` (the partitions before this one stored), else `nb` (`MbInfo::mvd`;
+/// 0 when unavailable). See [`mvd`].
+pub(crate) fn mvd_l0(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &MbInfo,
+    at: (usize, usize),
+    comp: usize,
+) -> Result<i32> {
+    mvd(c, nb, cur, at, comp, 0)
+}
+
+/// mvd_l1: as [`mvd_l0`] with absMvdCompN from `MbInfo::mvd_l1` (0 for direct, skip, intra and
+/// partitions without list 1 by the storage convention); error InvalidData("mvd_l1").
+pub(crate) fn mvd_l1(
+    c: &mut Cabac<'_>,
+    nb: Nb<'_>,
+    cur: &MbInfo,
+    at: (usize, usize),
+    comp: usize,
+) -> Result<i32> {
+    mvd(c, nb, cur, at, comp, 1)
 }
 
 /// mb_qp_delta: U binarization of the Table 9-3 mapped value (9.3.2.7), ctxIdxOffset 60. Bin 0
@@ -926,21 +1054,21 @@ mod tests {
         up.ref_idx = [0, 0, 3, 0];
         let nb = nbs(Some(&left), Some(&up));
         // (0, 0): A = quadrant 1 of the left MB (2 > 0), B = quadrant 2 of the upper MB (3 > 0).
-        assert_eq!(ref_idx_inc(nb, &cur, (0, 0)), 3);
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 0), 0), 3);
         // (0, 8): A = left quadrant 3 (1), B = inside, cur quadrant 0 (0).
-        assert_eq!(ref_idx_inc(nb, &cur, (0, 8)), 1);
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 8), 0), 1);
         cur.ref_idx = [1, 0, 0, 0];
-        assert_eq!(ref_idx_inc(nb, &cur, (0, 8)), 3);
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 8), 0), 3);
         // (8, 0): A = cur quadrant 0 (1), B = upper MB quadrant 3 (0).
-        assert_eq!(ref_idx_inc(nb, &cur, (8, 0)), 1);
+        assert_eq!(ref_idx_inc(nb, &cur, (8, 0), 0), 1);
         // (8, 8): A = cur quadrant 2 (0), B = cur quadrant 1 (0).
-        assert_eq!(ref_idx_inc(nb, &cur, (8, 8)), 0);
+        assert_eq!(ref_idx_inc(nb, &cur, (8, 8), 0), 0);
         // Skipped, intra and unavailable neighbours count 0.
         let mut skip = left;
         skip.skip = true;
         let intra = mb(MbKind::I16x16);
-        assert_eq!(ref_idx_inc(nbs(Some(&skip), Some(&intra)), &cur, (0, 0)), 0);
-        assert_eq!(ref_idx_inc(Nb::default(), &cur, (0, 0)), 0);
+        assert_eq!(ref_idx_inc(nbs(Some(&skip), Some(&intra)), &cur, (0, 0), 0), 0);
+        assert_eq!(ref_idx_inc(Nb::default(), &cur, (0, 0), 0), 0);
     }
 
     #[test]
@@ -953,16 +1081,16 @@ mod tests {
         left.mvd[5] = [2, 40];
         up.mvd[10] = [1, 0];
         let nb = nbs(Some(&left), Some(&up));
-        assert_eq!(mvd_inc(nb, &cur, (0, 0), 0), 1); // 2 + 1 = 3 > 2
-        assert_eq!(mvd_inc(nb, &cur, (0, 0), 1), 2); // 40 + 0 > 32
-        assert_eq!(mvd_inc(Nb::default(), &cur, (0, 0), 0), 0);
+        assert_eq!(mvd_inc(nb, &cur, (0, 0), 0, 0), 1); // 2 + 1 = 3 > 2
+        assert_eq!(mvd_inc(nb, &cur, (0, 0), 1, 0), 2); // 40 + 0 > 32
+        assert_eq!(mvd_inc(Nb::default(), &cur, (0, 0), 0, 0), 0);
         // Inside: (8, 0) reads blkIdx 1 (x = 7, y = 0 is block 1), (4, 4) reads blk 0 and 1.
         cur.mvd[1] = [20, 12];
-        assert_eq!(mvd_inc(Nb::default(), &cur, (8, 0), 0), 1);
-        assert_eq!(mvd_inc(Nb::default(), &cur, (8, 0), 1), 1);
+        assert_eq!(mvd_inc(Nb::default(), &cur, (8, 0), 0, 0), 1);
+        assert_eq!(mvd_inc(Nb::default(), &cur, (8, 0), 1, 0), 1);
         // (4, 4): A = blk 2, B = blk 1: 13 + 20 > 32.
         cur.mvd[2] = [13, 0];
-        assert_eq!(mvd_inc(Nb::default(), &cur, (4, 4), 0), 2);
+        assert_eq!(mvd_inc(Nb::default(), &cur, (4, 4), 0, 0), 2);
     }
 
     #[test]
@@ -1240,5 +1368,220 @@ mod tests {
         assert_eq!(Block::Luma4x4(16).cbf_bit(), 0);
         assert_eq!(Block::ChromaAc(2, 0).cbf_bit(), 0);
         assert_eq!(Block::ChromaDc(2).cbf_bit(), 0);
+    }
+
+    /// Table 9-37 bin string of a B mb_type (only the prefix for the intra types 23..=48).
+    fn b_bins(v: u32) -> Vec<bool> {
+        let tail = |x: u32| [(x >> 2) & 1 == 1, (x >> 1) & 1 == 1, x & 1 == 1];
+        match v {
+            0 => vec![false],
+            1 | 2 => vec![true, false, v == 2],
+            3..=10 => [vec![true, true, false], tail(v - 3).to_vec()].concat(),
+            11 => bits("111110"),
+            12..=19 => [vec![true, true, true, false], tail(v - 12).to_vec()].concat(),
+            20 | 21 => [bits("111100"), vec![v == 21]].concat(),
+            22 => bits("111111"),
+            _ => bits("111101"),
+        }
+    }
+
+    /// Encodes a B mb_type: prefix bins by Tables 9-39 and 9-41 (bin 0 at 27 + `inc0`), then
+    /// for an intra type the Table 9-36 suffix at ctxIdxOffset 32.
+    fn put_b(e: &mut Encoder, v: u32, inc0: usize) {
+        let b = b_bins(v);
+        let b1 = b.get(1).copied().unwrap_or(false);
+        for (i, &bin) in b.iter().enumerate() {
+            let ctx = match i {
+                0 => 27 + inc0,
+                1 => 30,
+                2 if b1 => 31,
+                _ => 32,
+            };
+            e.decision(ctx, bin);
+        }
+        if v >= 23 {
+            put_i(e, &i_bins(v - 23), 32, 0);
+        }
+    }
+
+    #[test]
+    fn mb_type_b_round_trip() {
+        for v in 0..=48 {
+            let got = run(
+                Some(0),
+                v != 48,
+                |e| put_b(e, v, 0),
+                |c| mb_type_b(c, Nb::default()),
+            );
+            assert_eq!(got.unwrap(), v, "mb_type {v}");
+        }
+    }
+
+    #[test]
+    fn sub_mb_type_b_round_trip() {
+        let table = [
+            (0, "0"),
+            (1, "100"),
+            (2, "101"),
+            (3, "11000"),
+            (4, "11001"),
+            (5, "11010"),
+            (6, "11011"),
+            (7, "111000"),
+            (8, "111001"),
+            (9, "111010"),
+            (10, "111011"),
+            (11, "11110"),
+            (12, "11111"),
+        ];
+        for (v, s) in table {
+            let bs = bits(s);
+            let b1 = bs.get(1).copied().unwrap_or(false);
+            let put = |e: &mut Encoder| {
+                for (i, &b) in bs.iter().enumerate() {
+                    let ctx = match i {
+                        0 => 36,
+                        1 => 37,
+                        2 if b1 => 38,
+                        _ => 39,
+                    };
+                    e.decision(ctx, b);
+                }
+            };
+            assert_eq!(run(Some(1), true, put, sub_mb_type_b).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn mb_skip_flag_b_uses_ctx_24_to_26() {
+        let p = mb(MbKind::Inter);
+        let mut skip = p;
+        skip.skip = true;
+        for (nb, ctx) in [
+            (Nb::default(), 24),
+            (nbs(Some(&skip), Some(&skip)), 24),
+            (nbs(Some(&p), Some(&skip)), 25),
+            (nbs(Some(&p), Some(&p)), 26),
+        ] {
+            for v in [false, true] {
+                let got = run(
+                    Some(0),
+                    true,
+                    |e| e.decision(ctx, v),
+                    |c| mb_skip_flag_b(c, nb),
+                );
+                assert_eq!(got.unwrap(), v, "ctx {ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn mb_type_b_context_follows_direct_neighbours() {
+        let mut direct = mb(MbKind::Inter);
+        direct.direct_mb = true;
+        direct.skip = true;
+        // An all-direct B_8x8 is not B_Skip / B_Direct_16x16: condTermFlagN 1.
+        let mut all_direct_8x8 = mb(MbKind::Inter);
+        all_direct_8x8.direct = 0xF;
+        let intra = mb(MbKind::I4x4);
+        for (nb, inc) in [
+            (nbs(Some(&direct), Some(&direct)), 0),
+            (nbs(Some(&all_direct_8x8), Some(&direct)), 1),
+            (nbs(Some(&all_direct_8x8), Some(&intra)), 2),
+            (Nb::default(), 0),
+        ] {
+            // B_Direct_16x16 is the single bin 0.
+            let got = run(
+                Some(2),
+                true,
+                |e| e.decision(27 + inc, false),
+                |c| mb_type_b(c, nb),
+            );
+            assert_eq!(got.unwrap(), 0, "inc {inc}");
+        }
+    }
+
+    #[test]
+    fn ref_idx_l1_round_trip_and_range() {
+        let ctx = |i: u32| match i {
+            0 => 54,
+            1 => 58,
+            _ => 59,
+        };
+        let put = |v: u32| {
+            move |e: &mut Encoder| {
+                for i in 0..=v {
+                    e.decision(ctx(i), i < v);
+                }
+            }
+        };
+        let cur = mb(MbKind::Inter);
+        let dec = |c: &mut Cabac<'_>| ref_idx_l1(c, Nb::default(), &cur, (0, 0), 3);
+        for v in 0..=3 {
+            assert_eq!(run(Some(0), true, put(v), dec).unwrap(), v);
+        }
+        let got = run(Some(0), true, put(4), dec);
+        assert_eq!(got, Err(Error::InvalidData("ref_idx_l1")));
+    }
+
+    #[test]
+    fn mvd_l1_round_trip_and_range() {
+        let cur = mb(MbKind::Inter);
+        for comp in 0..2 {
+            let base = 40 + 7 * comp;
+            for v in [0, 1, -1, 9, -10, 100, 32767, -32768] {
+                let got = run(
+                    Some(0),
+                    true,
+                    |e| put_mvd(e, v, base, 0),
+                    |c| mvd_l1(c, Nb::default(), &cur, (0, 0), comp),
+                );
+                assert_eq!(got.unwrap(), v, "comp {comp}");
+            }
+            let got = run(
+                Some(0),
+                true,
+                |e| put_mvd(e, 32768, base, 0),
+                |c| mvd_l1(c, Nb::default(), &cur, (0, 0), comp),
+            );
+            assert_eq!(got, Err(Error::InvalidData("mvd_l1")));
+        }
+    }
+
+    #[test]
+    fn b_ref_idx_and_mvd_contexts() {
+        // A neighbour quadrant with ref_idx_l1 2 counts for list 1 only, and not when it is
+        // direct, skipped, intra or does not use the list.
+        let mut m = mb(MbKind::Inter);
+        m.ref_idx_l1 = [0, 2, -1, 1];
+        m.ref_idx = [-1, 2, 0, 0];
+        assert_eq!((ref_flag(Some(&m), 1, 1), ref_flag(Some(&m), 1, 0)), (1, 1));
+        assert_eq!((ref_flag(Some(&m), 0, 1), ref_flag(Some(&m), 2, 1)), (0, 0));
+        assert_eq!((ref_flag(Some(&m), 0, 0), ref_flag(Some(&m), 2, 0)), (0, 0));
+        assert_eq!(ref_flag(Some(&m), 3, 1), 1);
+        m.direct = 0b0010;
+        assert_eq!(ref_flag(Some(&m), 1, 1), 0);
+        assert_eq!(ref_flag(Some(&m), 3, 1), 1);
+        m.direct = 0;
+        m.skip = true;
+        assert_eq!(ref_flag(Some(&m), 1, 1), 0);
+        assert_eq!(ref_flag(Some(&mb(MbKind::I16x16)), 1, 1), 0);
+        assert_eq!(ref_flag(None, 1, 1), 0);
+        // Left macroblock quadrant 1 (ref_idx_l1 2) is A, upper quadrant 2 (1) is B.
+        let (mut left, mut up) = (mb(MbKind::Inter), mb(MbKind::Inter));
+        left.ref_idx_l1 = [-1, 2, -1, -1];
+        up.ref_idx_l1 = [-1, -1, 1, -1];
+        let nb = nbs(Some(&left), Some(&up));
+        let cur = mb(MbKind::Inter);
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 0), 1), 3);
+        assert_eq!(ref_idx_inc(nb, &cur, (0, 0), 0), 0);
+        // mvd_l1 contexts read mvd_l1 only.
+        left.mvd[5] = [40, 40];
+        left.mvd_l1[5] = [2, 40];
+        up.mvd_l1[10] = [1, 0];
+        let nb = nbs(Some(&left), Some(&up));
+        assert_eq!(mvd_inc(nb, &cur, (0, 0), 0, 1), 1);
+        assert_eq!(mvd_inc(nb, &cur, (0, 0), 1, 1), 2);
+        assert_eq!(mvd_inc(nb, &cur, (0, 0), 0, 0), 2);
     }
 }
