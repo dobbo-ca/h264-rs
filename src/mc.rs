@@ -665,7 +665,7 @@ mod tests {
     }
 
     /// Partition sizes in luma samples.
-    const SIZES: [(usize, usize); 7] =
+    const PARTITIONS: [(usize, usize); 7] =
         [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)];
 
     /// A 4 x 4 macroblock frame of pseudo-random samples; with `extreme` only 0 and 255.
@@ -724,7 +724,7 @@ mod tests {
         // Whole chroma samples (two luma samples each) from the block at luma (16, 16).
         const D: [i16; 9] = [-4000, -11, -9, -7, 0, 3, 15, 22, 4000];
         let sources = [noise(1, false), noise(2, true)];
-        for (n, (w, h)) in SIZES.into_iter().enumerate() {
+        for (n, (w, h)) in PARTITIONS.into_iter().enumerate() {
             for f in 0..64i16 {
                 for (i, dx) in D.into_iter().enumerate() {
                     for (k, dy) in D.into_iter().enumerate() {
