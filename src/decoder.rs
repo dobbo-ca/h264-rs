@@ -273,6 +273,7 @@ impl Decoder {
         let Some(mut cur) = self.cur.take() else {
             return Ok(());
         };
+        cur.frame.zero_undecoded();
         if self.options.deblocking {
             deblock::deblock_frame(&mut cur.frame);
         }

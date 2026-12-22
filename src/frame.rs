@@ -70,8 +70,8 @@ impl MbKind {
 }
 
 /// What later macroblocks and the deblocking filter need from a decoded macroblock. mb.rs
-/// writes the whole record once the macroblock is decoded; until then it is the Default
-/// (`kind` NotDecoded).
+/// writes the whole record once the macroblock is decoded; until then `kind` is NotDecoded and
+/// the other fields may be left from an earlier picture, so every reader checks `kind` first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MbInfo {
     pub kind: MbKind,
@@ -273,7 +273,8 @@ pub(crate) struct Frame {
     pub width_mbs: usize,
     /// FrameHeightInMbs.
     pub height_mbs: usize,
-    /// Y, Cb and Cr samples (all 0 at the start).
+    /// Y, Cb and Cr samples (all 0 in a new frame; a reused one keeps the old samples until
+    /// they are decoded over or [`Frame::zero_undecoded`] clears them).
     pub planes: [Vec<u8>; 3],
     /// Samples per row: `16 * width_mbs`, then `8 * width_mbs` for Cb and Cr.
     pub stride: [usize; 3],
@@ -340,6 +341,27 @@ impl Frame {
         Some(m)
     }
 
+    /// Zeroes the samples of every macroblock still NotDecoded, at the end of a picture: a
+    /// reused frame holds the samples of an earlier picture there.
+    pub(crate) fn zero_undecoded(&mut self) {
+        let width = self.width_mbs.max(1);
+        for (addr, m) in self.mbs.iter().enumerate() {
+            if m.kind != MbKind::NotDecoded {
+                continue;
+            }
+            let (x, y) = (addr % width, addr / width);
+            for (c, (plane, stride)) in self.planes.iter_mut().zip(self.stride).enumerate() {
+                let n = if c == 0 { 16 } else { 8 };
+                for row in n * y..n * (y + 1) {
+                    let start = row * stride + n * x;
+                    if let Some(line) = plane.get_mut(start..start + n) {
+                        line.fill(0);
+                    }
+                }
+            }
+        }
+    }
+
     /// Copies the frame cropped to the conformance window (after deblocking) into an output
     /// picture. `info` is the SPS's [`Info`] (its `width` and `height` are the cropped size),
     /// `crop` the SPS's left, right, top and bottom crop in luma samples. The copy is charged
@@ -363,13 +385,15 @@ impl Frame {
             let h = (info.height / sub) as usize;
             let x0 = (left / sub) as usize;
             let y0 = (top / sub) as usize;
-            let mut data = filled(w * h, 0u8)?;
-            for (row, dst) in data.chunks_exact_mut(w.max(1)).enumerate() {
+            let mut data = Vec::new();
+            data.try_reserve_exact(w * h)
+                .map_err(|_| Error::OutOfMemory)?;
+            for row in 0..h {
                 let start = (y0 + row) * stride + x0;
                 let Some(line) = src.get(start..start + w) else {
                     return Err(Error::InvalidData("cropping window"));
                 };
-                dst.copy_from_slice(line);
+                data.extend_from_slice(line);
             }
             planes.push(Plane {
                 width: w as u32,

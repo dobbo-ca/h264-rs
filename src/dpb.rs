@@ -14,7 +14,7 @@
 //! frames (shared) and the current frame (exclusive, taken out of the pool) never overlap.
 
 use crate::error::{Error, Result};
-use crate::frame::{Frame, MbInfo};
+use crate::frame::{Frame, MbKind};
 use crate::ledger::{Held, Ledger};
 use crate::slice::{Mmco, RefMarking};
 use crate::{Info, Picture};
@@ -200,7 +200,9 @@ impl Dpb {
     }
 
     /// C.4.3: a frame of `width_mbs` x `height_mbs` macroblocks for the picture about to be
-    /// decoded, with every [`MbInfo`] reset to the default and the planes zeroed, and its slot.
+    /// decoded, with every macroblock NotDecoded, and its slot. The other `MbInfo` fields and
+    /// the samples of a reused frame are left from an earlier picture: [`Frame::zero_undecoded`]
+    /// clears the samples no slice wrote before the picture is used.
     /// Reuses a free pool frame of that size, else allocates one ([`Frame::new`], charged).
     /// Errors: the limit errors of [`Frame::new`], and [`Error::InvalidData`] when no slot is
     /// free (cannot happen with `dpb_frames + 1` slots). A picture dropped after an error
@@ -213,9 +215,8 @@ impl Dpb {
         let (w, h) = (width_mbs as usize, height_mbs as usize);
         let frame = match cached {
             Some(mut f) if f.width_mbs == w && f.height_mbs == h => {
-                f.mbs.fill(MbInfo::default());
-                for plane in &mut f.planes {
-                    plane.fill(0);
+                for m in &mut f.mbs {
+                    m.kind = MbKind::NotDecoded;
                 }
                 f
             }
