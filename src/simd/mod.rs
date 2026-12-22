@@ -1,9 +1,11 @@
-//! SIMD tier selection (docs/performance.md, section 4). There are no kernels yet. This module is
-//! the only place where `unsafe` code is allowed.
+//! SIMD tier selection (docs/performance.md, section 4) and the kernels. This module is the only
+//! place where `unsafe` code is allowed.
 //!
 //! `H264_SIMD=scalar|avx2|neon` (read once) forces a tier. A tier this CPU does not have, or an
 //! unknown value, selects the best detected tier: a forced tier can never execute instructions the
 //! CPU lacks. CI sets `H264_EXPECT_SIMD` so that its tests fail if a host misses the expected tier.
+
+pub(crate) mod mc;
 
 use std::sync::OnceLock;
 
