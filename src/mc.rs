@@ -655,11 +655,7 @@ mod tests {
         pub(super) fn chroma(r: &Ref<'_>, x: i32, y: i32, fx: i32, fy: i32) -> i32 {
             let (a, b) = (r.at(x, y), r.at(x + 1, y));
             let (c, d) = (r.at(x, y + 1), r.at(x + 1, y + 1));
-            ((8 - fx) * (8 - fy) * a
-                + fx * (8 - fy) * b
-                + (8 - fx) * fy * c
-                + fx * fy * d
-                + 32)
+            ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b + (8 - fx) * fy * c + fx * fy * d + 32)
                 >> 6
         }
     }
