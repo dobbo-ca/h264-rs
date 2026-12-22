@@ -1,7 +1,9 @@
 //! Scaling and inverse transforms of 4x4 blocks for 8-bit 4:2:0 (8.5): chroma QP (8.5.8,
 //! Table 8-15), LevelScale4x4 (8.5.9), the Intra_16x16 luma DC transform (8.5.10), the 2x2
 //! chroma DC transform (8.5.11), scaling and the 4x4 inverse transform of a residual block
-//! (8.5.12), and adding the residual to the prediction with clipping (8-299, 8.5.14).
+//! (8.5.12), and adding the residual to the prediction with clipping (8-299, 8.5.14). For
+//! transform_size_8x8_flag: LevelScale8x8 (8.5.9), scaling and the 8x8 inverse transform of a
+//! luma residual block (8.5.13).
 //!
 //! Index conventions: lists from the bitstream (coefficient levels, scaling lists) are in
 //! zig-zag scan order (Table 8-13, frame macroblocks); 4x4 arrays here are raster,
@@ -21,8 +23,32 @@ pub(crate) type ListScale = [[i32; 16]; 6];
 /// intra, then Y, Cb, Cr inter.
 pub(crate) type LevelScale = [ListScale; 6];
 
+/// LevelScale8x8(m, i, j) of one 8x8 scaling list (8-316): `[qP % 6][8 * i + j]`.
+pub(crate) type ListScale8 = [[i32; 64]; 6];
+
+/// LevelScale8x8 for the two 8x8 lists of [`ScalingMatrix::l8`] (ScalingList8x8[2 * iYCbCr +
+/// mbIsInterFlag], 8.5.9; 4:2:0 has luma 8x8 blocks only): Y intra, then Y inter.
+pub(crate) type LevelScale8 = [ListScale8; 2];
+
 /// Table 8-13, zig-zag row: raster position `4 * i + j` of c_ij for scan index idx.
 const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+/// Table 8-14, 8x8 zig-zag row: raster position `8 * i + j` of c_ij for scan index idx.
+const ZIGZAG8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// The matrix v of 8-318: columns m0..m5 for qP % 6 = 0..=5.
+const NORM_ADJUST8: [[i32; 6]; 6] = [
+    [20, 18, 32, 19, 25, 24],
+    [22, 19, 35, 21, 28, 26],
+    [26, 23, 42, 24, 33, 31],
+    [28, 25, 45, 26, 35, 33],
+    [32, 28, 51, 30, 40, 38],
+    [36, 32, 58, 34, 46, 43],
+];
 
 /// Table 8-15: QPC for qPI = 30..=51.
 const QPC: [u8; 22] = [
@@ -224,6 +250,130 @@ pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &
     }
 }
 
+/// LevelScale8x8 (8.5.9, 8-316..8-318) of both 8x8 lists of `m` (`l8[0]` Y intra, `l8[1]` Y
+/// inter): weightScale8x8 is the list in raster order (inverse 8x8 zig-zag of 8.5.7, Table
+/// 8-14), times normAdjust8x8(m, i, j) of 8-317 / 8-318. Called once per picture.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size arrays, every index below 64 or 6"
+)]
+pub(crate) fn level_scale_8x8(m: &ScalingMatrix) -> LevelScale8 {
+    let mut out = [[[0; 64]; 6]; 2];
+    for (list, scale) in m.l8.iter().zip(out.iter_mut()) {
+        for (&w, &pos) in list.iter().zip(ZIGZAG8.iter()) {
+            let (i, j) = (pos / 8, pos % 8);
+            // Column of v selected by the position class of 8-317, in its order.
+            let class = if (i % 4, j % 4) == (0, 0) {
+                0
+            } else if (i % 2, j % 2) == (1, 1) {
+                1
+            } else if (i % 4, j % 4) == (2, 2) {
+                2
+            } else if (i % 4, j % 2) == (0, 1) || (i % 2, j % 4) == (1, 0) {
+                3
+            } else if (i % 4, j % 4) == (0, 2) || (i % 4, j % 4) == (2, 0) {
+                4
+            } else {
+                5
+            };
+            for (row, v) in scale.iter_mut().zip(NORM_ADJUST8.iter()) {
+                row[pos] = i32::from(w) * v[class];
+            }
+        }
+    }
+    out
+}
+
+/// Scaling of one 8x8 luma block (8.5.13.1): `c` is LumaLevel8x8 in 8x8 zig-zag scan order
+/// (Table 8-14, frame macroblocks; CAVLC already interleaved by mb.rs), `qp` QP'Y, `ls`
+/// LevelScale8x8 of the block's list (`[0]` Intra_8x8, `[1]` inter). qP >= 36: (c * LS) <<
+/// (qP / 6 - 6) (8-356); otherwise (c * LS + 2^(5 - qP / 6)) >> (6 - qP / 6) (8-357). Returns
+/// d in raster order `8 * i + j` (i row, j column). Wrapping arithmetic.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-size arrays, every index below 64 or 6"
+)]
+pub(crate) fn dequant_8x8(c: &[i32; 64], qp: u8, ls: &ListScale8) -> [i32; 64] {
+    let qp = u32::from(qp.min(51));
+    let row = &ls[(qp % 6) as usize];
+    let mut d = [0i32; 64];
+    for (&level, &pos) in c.iter().zip(ZIGZAG8.iter()) {
+        let prod = level.wrapping_mul(row[pos]);
+        d[pos] = if qp >= 36 {
+            prod.wrapping_shl(qp / 6 - 6)
+        } else {
+            prod.wrapping_add(1 << (5 - qp / 6)) >> (6 - qp / 6)
+        };
+    }
+    d
+}
+
+/// One-dimensional inverse transform of 8-358..8-381 (rows; 8-382..8-405 for columns).
+fn idct8(d: [i32; 8]) -> [i32; 8] {
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = d;
+    let e0 = d0.wrapping_add(d4);
+    let e1 = d5.wrapping_sub(d3).wrapping_sub(d7).wrapping_sub(d7 >> 1);
+    let e2 = d0.wrapping_sub(d4);
+    let e3 = d1.wrapping_add(d7).wrapping_sub(d3).wrapping_sub(d3 >> 1);
+    let e4 = (d2 >> 1).wrapping_sub(d6);
+    let e5 = d7.wrapping_sub(d1).wrapping_add(d5).wrapping_add(d5 >> 1);
+    let e6 = d2.wrapping_add(d6 >> 1);
+    let e7 = d3.wrapping_add(d5).wrapping_add(d1).wrapping_add(d1 >> 1);
+
+    let f0 = e0.wrapping_add(e6);
+    let f1 = e1.wrapping_add(e7 >> 2);
+    let f2 = e2.wrapping_add(e4);
+    let f3 = e3.wrapping_add(e5 >> 2);
+    let f4 = e2.wrapping_sub(e4);
+    let f5 = (e3 >> 2).wrapping_sub(e5);
+    let f6 = e0.wrapping_sub(e6);
+    let f7 = e7.wrapping_sub(e1 >> 2);
+
+    [
+        f0.wrapping_add(f7),
+        f2.wrapping_add(f5),
+        f4.wrapping_add(f3),
+        f6.wrapping_add(f1),
+        f6.wrapping_sub(f1),
+        f4.wrapping_sub(f3),
+        f2.wrapping_sub(f5),
+        f0.wrapping_sub(f7),
+    ]
+}
+
+/// The 8x8 inverse transform of `d` (8.5.13.2, 8-358..8-405, raster order), then
+/// r_ij = (m_ij + 32) >> 6 (8-406), added to the prediction already in `plane` at `(x, y)`
+/// with Clip1 to 0..=255 (8-303). Samples outside the plane are left alone, as in [`idct_add`].
+#[allow(
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    reason = "fixed-size arrays, every index below 64 or 8"
+)]
+pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+    let mut g = [0i32; 64];
+    for i in 0..8 {
+        let r = idct8(std::array::from_fn(|j| d[8 * i + j]));
+        g[8 * i..8 * i + 8].copy_from_slice(&r);
+    }
+    for j in 0..8 {
+        let col = idct8(std::array::from_fn(|i| g[8 * i + j]));
+        let px = x.saturating_add(j);
+        if px >= stride {
+            continue;
+        }
+        for (i, &m) in col.iter().enumerate() {
+            let at = y
+                .saturating_add(i)
+                .saturating_mul(stride)
+                .saturating_add(px);
+            if let Some(p) = plane.get_mut(at) {
+                let v = i32::from(*p).wrapping_add(m.wrapping_add(32) >> 6);
+                *p = u8::try_from(v.clamp(0, 255)).unwrap_or(0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +545,124 @@ mod tests {
         for row in plane.chunks(4) {
             assert_eq!(row, [52, 52, 51, 50]);
         }
+    }
+
+    #[test]
+    fn zigzag8_spot_values_and_permutation() {
+        for (idx, pos) in [(0usize, 0), (1, 1), (2, 8), (3, 16), (35, 56), (63, 63)] {
+            assert_eq!(ZIGZAG8.get(idx), Some(&pos));
+        }
+        let mut sorted = ZIGZAG8;
+        sorted.sort_unstable();
+        assert!(sorted.iter().copied().eq(0..64));
+    }
+
+    #[test]
+    fn flat_level_scale_8x8_position_classes() {
+        let ls = level_scale_8x8(&flat());
+        for list in &ls {
+            assert_eq!(list[0][0], 16 * 20);
+            assert_eq!(list[0][1], 16 * 19);
+            assert_eq!(list[0][9], 16 * 18);
+            assert_eq!(list[0][18], 16 * 32);
+            assert_eq!(list[0][2], 16 * 25);
+            assert_eq!(list[0][10], 16 * 24);
+            assert_eq!(list[5][18], 16 * 58);
+        }
+    }
+
+    #[test]
+    fn level_scale_8x8_follows_zigzag() {
+        let mut m = flat();
+        // Scan index 2 is raster position 8 (c10) of the inter list.
+        m.l8[1][2] = 32;
+        let ls = level_scale_8x8(&m);
+        assert_eq!(ls[1][0][8], 32 * 19);
+        assert_eq!(ls[1][0][1], 16 * 19);
+        assert_eq!(ls[0][0][8], 16 * 19);
+    }
+
+    #[test]
+    fn dequant_8x8_rounding_and_order() {
+        let ls = level_scale_8x8(&flat());
+        let mut c = [0i32; 64];
+        c[0] = 1;
+        for (qp, want) in [(0, 5), (35, 288), (36, 320), (51, 1792)] {
+            assert_eq!(dequant_8x8(&c, qp, &ls[0])[0], want);
+        }
+        let mut c = [0i32; 64];
+        c[3] = 1;
+        assert_eq!(dequant_8x8(&c, 36, &ls[0])[16], 16 * 25);
+    }
+
+    #[test]
+    fn idct8_dc_only_is_a_flat_offset() {
+        let mut d = [0i32; 64];
+        d[0] = 64 * 3;
+        let mut plane = [100u8; 64];
+        idct8_add(&mut plane, 8, 0, 0, &d);
+        assert_eq!(plane, [103u8; 64]);
+    }
+
+    #[test]
+    fn idct8_single_ac_known_blocks() {
+        // One coefficient of 64 in the first row or column, worked through 8-358..8-406.
+        let cases: [(usize, [u8; 8]); 3] = [
+            (1, [130, 129, 129, 128, 128, 127, 127, 127]),
+            (2, [129, 129, 128, 127, 127, 128, 129, 129]),
+            (3, [129, 128, 127, 127, 129, 130, 128, 127]),
+        ];
+        for (k, want) in cases {
+            let mut d = [0i32; 64];
+            d[k] = 64;
+            let mut plane = [128u8; 64];
+            idct8_add(&mut plane, 8, 0, 0, &d);
+            for row in plane.chunks(8) {
+                assert_eq!(row, want);
+            }
+            let mut d = [0i32; 64];
+            d[8 * k] = 64;
+            let mut plane = [128u8; 64];
+            idct8_add(&mut plane, 8, 0, 0, &d);
+            for (row, &v) in plane.chunks(8).zip(want.iter()) {
+                assert_eq!(row, [v; 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn idct8_clips_and_skips_outside() {
+        let mut d = [0i32; 64];
+        d[0] = 64 * 300;
+        let mut plane = [10u8; 64];
+        idct8_add(&mut plane, 8, 0, 0, &d);
+        assert_eq!(plane, [255u8; 64]);
+        d[0] = -64 * 300;
+        idct8_add(&mut plane, 8, 0, 0, &d);
+        assert_eq!(plane, [0u8; 64]);
+        // Hanging off the right edge and the bottom: only the inside sample changes.
+        d[0] = 64;
+        idct8_add(&mut plane, 8, 7, 7, &d);
+        assert_eq!(plane.iter().filter(|&&v| v != 0).count(), 1);
+        assert_eq!(plane.last(), Some(&1));
+        idct8_add(&mut plane, 8, usize::MAX, usize::MAX, &d);
+        assert_eq!(plane.iter().filter(|&&v| v != 0).count(), 1);
+    }
+
+    #[test]
+    fn extreme_values_8x8_do_not_panic() {
+        let ls = level_scale_8x8(&ScalingMatrix {
+            l4: [[255; 16]; 6],
+            l8: [[255; 64]; 2],
+        });
+        let mut plane = [128u8; 64];
+        for qp in 0..=u8::MAX {
+            for level in [i32::MIN, i32::MAX] {
+                let d = dequant_8x8(&[level; 64], qp, &ls[1]);
+                idct8_add(&mut plane, 8, 0, 0, &d);
+            }
+        }
+        idct8_add(&mut plane, 8, 0, 0, &[i32::MIN; 64]);
+        idct8_add(&mut plane, 8, 0, 0, &[i32::MAX; 64]);
     }
 }

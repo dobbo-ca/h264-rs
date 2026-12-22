@@ -1,5 +1,6 @@
-//! Intra prediction of 8-bit 4:2:0 frames: Intra_4x4 (8.3.1.2, 9 modes), Intra_16x16 (8.3.3, 4
-//! modes) and chroma (8.3.4, 4 modes). Each function writes the prediction straight into the
+//! Intra prediction of 8-bit 4:2:0 frames: Intra_4x4 (8.3.1.2, 9 modes), Intra_8x8 (8.3.2.2,
+//! reference sample filtering and 9 modes), Intra_16x16 (8.3.3, 4 modes) and chroma (8.3.4, 4
+//! modes). Each function writes the prediction straight into the
 //! plane; the caller then adds the residual on top (transform::idct_add). Neighbouring samples
 //! are read from the same plane: they are reconstructed and not yet deblocked.
 
@@ -89,6 +90,90 @@ pub(crate) fn pred_4x4(
         (false, false) => 128,
     };
     fill(plane, stride, x0, y0, 4, |x, y| pred4(mode, &e, x, y, dc));
+    Ok(())
+}
+
+/// Intra_8x8 prediction (8.3.2.2) of the 8x8 block `blk` (luma8x8BlkIdx 0..=3, raster in the
+/// macroblock: upper-left sample `(8 * (blk % 2), 8 * (blk / 2))`, 6.4.5) of the macroblock at
+/// `(mb_x, mb_y)` with Intra8x8PredMode `mode` (0..=8, already derived by mb.rs with 8.3.2.1).
+/// Writes the 8x8 samples at `(16 * mb_x + 8 * (blk % 2), 16 * mb_y + 8 * (blk / 2))` of
+/// `plane` (luma, `stride` samples per row).
+///
+/// The 25 neighbouring samples p[x, -1] (x = -1..=15) and p[-1, y] (y = 0..=7) are marked
+/// available from `nb` and the block position (8.3.2.2 with 6.4.12, Table 6-3). Above: blocks 0
+/// and 1 from B, 2 and 3 inside. Above right (x = 8..=15): block 0 from B, block 1 from C,
+/// block 2 inside (block 1 is decoded before it), block 3 never. Above left: block 0 D, 1 B,
+/// 2 A, 3 inside. Left: blocks 0 and 2 from A, 1 and 3 inside. When p[8..=15, -1] are not
+/// available but p[7, -1] is, they take the value of p[7, -1] (8.3.2.2). Then the reference
+/// sample filter (8.3.2.2.1, 8-78..8-88) and the mode (8.3.2.2.2 to 8.3.2.2.10).
+///
+/// Errors: [`Error::InvalidData`] when `mode` is above 8 or needs samples that are not
+/// available: Vertical, Diagonal_Down_Left and Vertical_Left need above; Horizontal and
+/// Horizontal_Up need left; Diagonal_Down_Right, Vertical_Right and Horizontal_Down need above,
+/// left and above left; DC never fails. Also `blk` above 3.
+pub(crate) fn pred_8x8(
+    plane: &mut [u8],
+    stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+    nb: Neighbours,
+) -> Result<()> {
+    if blk > 3 {
+        return Err(Error::InvalidData("intra8x8 block index"));
+    }
+    let (bx, by) = (8 * (blk % 2), 8 * (blk / 2));
+    let left = bx > 0 || nb.a;
+    let top = by > 0 || nb.b;
+    let top_left = match (bx > 0, by > 0) {
+        (true, true) => true,
+        (true, false) => nb.b,
+        (false, true) => nb.a,
+        (false, false) => nb.d,
+    };
+    let top_right = match blk {
+        0 => nb.b,
+        1 => nb.c,
+        2 => true,
+        _ => false,
+    };
+    let ok = match mode {
+        0 | 3 | 7 => top,
+        1 | 8 => left,
+        2 => true,
+        4..=6 => top && left && top_left,
+        _ => return Err(Error::InvalidData("intra8x8 pred mode")),
+    };
+    if !ok {
+        return Err(Error::InvalidData("intra8x8 neighbours not available"));
+    }
+    let x0 = mb_x.saturating_mul(16).saturating_add(bx);
+    let y0 = mb_y.saturating_mul(16).saturating_add(by);
+    let nt = if top_right { 16 } else { 8 };
+    let mut e = load(plane, stride, x0, y0, (nt, 8), [top, left, top_left]);
+    if top && !top_right {
+        let p7 = e.top.get(8).copied().unwrap_or(0);
+        for s in e.top.iter_mut().skip(9) {
+            *s = p7;
+        }
+    }
+    let mut f = Edge {
+        top: smooth(&e.top, 16, top_left),
+        left: smooth(&e.left, 8, top_left),
+    };
+    // p'[-1, -1] is only read by modes 4 to 6, which need above and left: 8-84 is the only one
+    // of 8-82..8-84 whose result can be seen.
+    let corner = (at(&e.top, 0) + 2 * at(&e.top, -1) + at(&e.left, 0) + 2) >> 2;
+    f.top[0] = corner;
+    f.left[0] = corner;
+    let dc = match (top, left) {
+        (true, true) => (sum(&f.top, 0, 8) + sum(&f.left, 0, 8) + 8) >> 4,
+        (false, true) => (sum(&f.left, 0, 8) + 4) >> 3,
+        (true, false) => (sum(&f.top, 0, 8) + 4) >> 3,
+        (false, false) => 128,
+    };
+    fill(plane, stride, x0, y0, 8, |x, y| pred8(mode, &f, x, y, dc));
     Ok(())
 }
 
@@ -363,6 +448,76 @@ fn pred4(mode: u8, e: &Edge, x: i32, y: i32, dc: i32) -> i32 {
     }
 }
 
+/// The reference sample filter of Intra_8x8 along one edge of `n` samples (8-78..8-81 above,
+/// 8-85..8-88 left): [1 2 1], where a missing p[-1, -1] and the sample past the end repeat
+/// their neighbour. Index 0 of the result is left 0.
+fn smooth(p: &[i32; 17], n: i32, top_left: bool) -> [i32; 17] {
+    let mut out = [0; 17];
+    for (i, s) in (0..n).zip(out.iter_mut().skip(1)) {
+        let prev = if i > 0 || top_left { i - 1 } else { i };
+        let next = if i + 1 < n { i + 1 } else { i };
+        *s = (at(p, prev) + 2 * at(p, i) + at(p, next) + 2) >> 2;
+    }
+    out
+}
+
+/// One Intra_8x8 prediction sample (8.3.2.2.2 to 8.3.2.2.10) from the filtered neighbours
+/// p' in `e`, for modes other than DC (`dc`).
+fn pred8(mode: u8, e: &Edge, x: i32, y: i32, dc: i32) -> i32 {
+    let t = |i: i32| at(&e.top, i);
+    let l = |i: i32| at(&e.left, i);
+    let avg = |a: i32, b: i32| (a + b + 1) >> 1;
+    let tap = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+    match mode {
+        0 => t(x),
+        1 => l(y),
+        3 if x == 7 && y == 7 => (t(14) + 3 * t(15) + 2) >> 2,
+        3 => tap(t(x + y), t(x + y + 1), t(x + y + 2)),
+        4 if x > y => tap(t(x - y - 2), t(x - y - 1), t(x - y)),
+        4 if x < y => tap(l(y - x - 2), l(y - x - 1), l(y - x)),
+        4 => tap(t(0), t(-1), l(0)),
+        5 => {
+            let z = 2 * x - y;
+            let xx = x - (y >> 1);
+            match z {
+                -1 => tap(l(0), t(-1), t(0)),
+                _ if z < -1 => tap(l(y - 2 * x - 1), l(y - 2 * x - 2), l(y - 2 * x - 3)),
+                _ if z % 2 == 0 => avg(t(xx - 1), t(xx)),
+                _ => tap(t(xx - 2), t(xx - 1), t(xx)),
+            }
+        }
+        6 => {
+            let z = 2 * y - x;
+            let yy = y - (x >> 1);
+            match z {
+                -1 => tap(l(0), t(-1), t(0)),
+                _ if z < -1 => tap(t(x - 2 * y - 1), t(x - 2 * y - 2), t(x - 2 * y - 3)),
+                _ if z % 2 == 0 => avg(l(yy - 1), l(yy)),
+                _ => tap(l(yy - 2), l(yy - 1), l(yy)),
+            }
+        }
+        7 => {
+            let xx = x + (y >> 1);
+            if y % 2 == 0 {
+                avg(t(xx), t(xx + 1))
+            } else {
+                tap(t(xx), t(xx + 1), t(xx + 2))
+            }
+        }
+        8 => {
+            let z = x + 2 * y;
+            let yy = y + (x >> 1);
+            match z {
+                14.. => l(7),
+                13 => (l(6) + 3 * l(7) + 2) >> 2,
+                _ if z % 2 == 0 => avg(l(yy), l(yy + 1)),
+                _ => tap(l(yy), l(yy + 1), l(yy + 2)),
+            }
+        }
+        _ => dc,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +723,127 @@ mod tests {
         assert!(pred_chroma(&mut p, S, 1, 1, 4, ALL).is_err());
         assert!(pred_chroma(&mut p, S, 1, 1, 1, NO_A).is_err());
         assert!(pred_chroma(&mut p, S, 1, 1, 2, NO_B).is_err());
+    }
+
+    /// Neighbours of block 0 of macroblock (1, 1): p[x, -1] = 10 x (x 0..=15),
+    /// p[-1, y] = 200 - 10 y (y 0..=7), p[-1, -1] = 60.
+    fn edges8() -> Vec<u8> {
+        let mut p = vec![0u8; S * S];
+        for x in 0..16 {
+            p[15 * S + 16 + x] = (10 * x) as u8;
+        }
+        for y in 0..8 {
+            p[(16 + y) * S + 15] = (200 - 10 * y) as u8;
+        }
+        p[15 * S + 15] = 60;
+        p
+    }
+
+    fn run8(mode: u8, nb: Neighbours, want: &[(usize, usize, i32)]) {
+        let mut p = edges8();
+        pred_8x8(&mut p, S, 1, 1, 0, mode, nb).unwrap();
+        for &(x, y, v) in want {
+            assert_eq!(px(&p, 16 + x, 16 + y), v, "mode {mode} at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn intra8x8_every_mode() {
+        // Filtered: p'[0, -1] = 18, p'[15, -1] = 148, p'[-1, 0] = 163, p'[-1, 7] = 133,
+        // p'[-1, -1] = 80; the inner samples of both ramps are unchanged.
+        run8(0, ALL, &[(0, 0, 18), (0, 7, 18), (1, 7, 10), (7, 3, 70)]);
+        run8(1, ALL, &[(0, 0, 163), (5, 7, 133), (3, 1, 190)]);
+        run8(2, ALL, &[(0, 0, 99), (7, 7, 99)]);
+        run8(3, ALL, &[(0, 0, 15), (7, 6, 140), (7, 7, 146)]);
+        run8(
+            4,
+            ALL,
+            &[(0, 0, 85), (1, 0, 32), (0, 1, 149), (7, 0, 60), (0, 7, 141)],
+        );
+        run8(
+            5,
+            ALL,
+            &[
+                (0, 0, 49),
+                (7, 0, 65),
+                (1, 1, 32),
+                (0, 1, 85),
+                (0, 2, 149),
+                (1, 7, 170),
+            ],
+        );
+        run8(
+            6,
+            ALL,
+            &[
+                (0, 0, 122),
+                (0, 1, 177),
+                (1, 1, 149),
+                (1, 0, 85),
+                (2, 0, 32),
+                (7, 1, 30),
+            ],
+        );
+        run8(7, ALL, &[(0, 0, 14), (0, 1, 15), (7, 6, 105), (7, 7, 110)]);
+        run8(
+            8,
+            ALL,
+            &[
+                (0, 0, 177),
+                (1, 0, 181),
+                (6, 3, 137),
+                (7, 3, 135),
+                (7, 7, 133),
+            ],
+        );
+    }
+
+    #[test]
+    fn intra8x8_filter_and_dc_availability() {
+        // Without p[-1, -1] the first sample of each edge repeats itself.
+        run8(0, NO_D, &[(0, 0, 3)]);
+        run8(1, NO_D, &[(0, 0, 198)]);
+        run8(2, B, &[(4, 4, 35)]);
+        run8(2, A, &[(4, 4, 165)]);
+        run8(2, NONE, &[(4, 4, 128)]);
+    }
+
+    #[test]
+    fn intra8x8_above_right() {
+        // Block 3 never has above right: p[7, -1] is repeated.
+        let mut p = vec![40u8; S * S];
+        p[7 * S + 16..7 * S + 24].fill(200);
+        pred_8x8(&mut p, S, 0, 0, 3, 3, NONE).unwrap();
+        assert_eq!(px(&p, 15, 15), 40);
+        // Block 1 takes it from C, or repeats p[7, -1] without C.
+        let mut src = vec![40u8; S * S];
+        src[15 * S + 16..15 * S + 24].fill(200);
+        let mut p = src.clone();
+        let no_c = Neighbours { c: false, ..ALL };
+        pred_8x8(&mut p, S, 0, 1, 1, 3, no_c).unwrap();
+        assert_eq!(px(&p, 15, 23), 40);
+        let mut p = src.clone();
+        pred_8x8(&mut p, S, 0, 1, 1, 3, ALL).unwrap();
+        assert_eq!(px(&p, 15, 23), 200);
+        // Block 2 reads it from block 1 of the same macroblock.
+        let mut p = vec![40u8; S * S];
+        p[23 * S + 24..23 * S + 32].fill(200);
+        pred_8x8(&mut p, S, 1, 1, 2, 3, NONE).unwrap();
+        assert_eq!(px(&p, 23, 31), 200);
+    }
+
+    #[test]
+    fn intra8x8_errors_and_picture_edge() {
+        let mut p = grad();
+        for mode in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+            assert!(pred_8x8(&mut p, S, 0, 0, 0, mode, NONE).is_err());
+        }
+        assert!(pred_8x8(&mut p, S, 1, 1, 0, 4, NO_D).is_err());
+        assert!(pred_8x8(&mut p, S, 1, 1, 4, 2, ALL).is_err());
+        for blk in 0..4 {
+            for mode in 0..=8 {
+                assert!(pred_8x8(&mut p, S, 1, 1, blk, mode, ALL).is_ok());
+            }
+        }
     }
 }

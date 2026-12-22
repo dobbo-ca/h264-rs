@@ -172,6 +172,7 @@ mod tests {
             pps: &pps,
             slice_num: 0,
             scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
             refs: &refs,
             refs_l1: &refs_l1,
             poc,
