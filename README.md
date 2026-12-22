@@ -3,11 +3,13 @@
 A pure-Rust H.264 (AVC) decoder with strict resource limits. It is written from the ITU-T H.264
 Recommendation, has no dependencies and forbids `unsafe` code.
 
-Status: M1c: CABAC I and P slices. I and P slices are decoded (Intra_4x4, Intra_16x16, I_PCM, P_Skip
-and the P macroblock types, quarter-sample motion compensation, the 4x4 transform, 4x4 scaling
-lists), with multi-slice pictures, deblocking, cropping, reference picture marking, frame_num
-gaps and output in C.4 bumping order through a streaming `Decoder`. B slices, weighted
-prediction and the 8x8 transform return `Error::Unsupported`. The plan and the milestones are in
+Status: M1d: B slices and weighted prediction. I, P and B slices are decoded in CAVLC and CABAC
+(Intra_4x4, Intra_16x16, I_PCM, P_Skip and the P macroblock types, the B macroblock types with
+direct spatial and temporal prediction, bi-prediction, explicit and implicit weighted
+prediction, quarter-sample motion compensation, the 4x4 transform, 4x4 scaling lists), with
+multi-slice pictures, deblocking, cropping, reference picture marking, frame_num gaps and
+output in C.4 bumping order through a streaming `Decoder`. The 8x8 transform returns
+`Error::Unsupported`. The plan and the milestones are in
 `docs/design.md`.
 
 Scope of milestone 1: progressive frames, 8-bit 4:2:0, profiles 66, 77, 88 and 100, CAVLC and

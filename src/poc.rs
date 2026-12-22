@@ -18,7 +18,9 @@ pub(crate) struct PocState {
 
 impl PocState {
     /// PicOrderCnt (8-1) of the frame whose first slice header is `h`, and the prev* update for
-    /// the next picture. With `mmco5` the value is the one after the reset of 8.2.1 (0).
+    /// the next picture. With `mmco5` the value is still the one the picture is decoded with
+    /// (temporal direct and implicit weights use it); the reset of 8.2.1 makes it 0 afterwards,
+    /// which `Dpb::finish_picture` applies when it stores the picture.
     pub(crate) fn next(
         &mut self,
         h: &SliceHeader,
@@ -120,9 +122,6 @@ impl PocState {
         } else {
             (frame_num, frame_num_offset)
         };
-        if mmco5 {
-            return Ok(0);
-        }
         i32::try_from(top.min(bottom)).map_err(|_| Error::InvalidData("picture order count"))
     }
 }
@@ -197,7 +196,7 @@ pub(crate) mod tests {
         let sps = sps(0);
         let mut s = PocState::default();
         s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
-        assert_eq!(s.next(&header(false, 1, 10), &sps, 2, true).unwrap(), 0);
+        assert_eq!(s.next(&header(false, 1, 10), &sps, 2, true).unwrap(), 10);
         // After the reset prevPicOrderCntMsb is 0 and prevPicOrderCntLsb the picture's
         // tempPicOrderCnt (0 for a frame whose bottom field is not before the top).
         assert_eq!(s.next(&header(false, 1, 6), &sps, 2, false).unwrap(), 6);
