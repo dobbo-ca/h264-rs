@@ -1109,7 +1109,10 @@ pub(crate) mod tests {
         assert_eq!(frames(66, 0, 9, (11, 9), 1), 4);
         assert_eq!(frames(66, 0x10, 11, (11, 9), 1), 4);
         assert_eq!(frames(66, 0, 11, (11, 9), 1), 9);
-        assert_eq!(frames(100, 0x10, 11, (11, 9), 1), 9);
+        // High with constraint_set3_flag: max_dec_frame_buffering is inferred 0 (E.2.1), so the
+        // floor of 1 applies.
+        assert_eq!(frames(100, 0x10, 11, (11, 9), 1), 1);
+        assert_eq!(frames(118, 0x10, 11, (11, 9), 1), 9);
         // An unknown level allows the most frames.
         assert_eq!(frames(66, 0, 99, (11, 9), 1), 16);
         // Never below the reference frames, and at least 1.

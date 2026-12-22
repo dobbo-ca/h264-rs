@@ -107,14 +107,11 @@ impl Decoder {
         })
     }
 
-    /// Decodes one NAL unit. After an error the picture under construction is dropped (the
-    /// pictures finished before it are kept) and the decoder stays usable.
+    /// Decodes one NAL unit. After an error in this NAL's own work the picture under
+    /// construction is dropped (the pictures finished before it are kept) and the decoder stays
+    /// usable. An error finishing the previous picture does not discard this NAL.
     pub(crate) fn push_nal(&mut self, nal: &Nal<'_>) -> Result<()> {
-        let r = self.push(nal);
-        if r.is_err() {
-            self.drop_picture();
-        }
-        r
+        self.push(nal)
     }
 
     /// Drops the picture under construction, if any.
@@ -138,11 +135,13 @@ impl Decoder {
     fn push(&mut self, nal: &Nal<'_>) -> Result<()> {
         // 7.4.1.2.3: SEI, SPS, PPS, access unit delimiter, end of sequence and end of stream
         // follow the last slice of a picture.
-        if (6..=11).contains(&nal.kind) {
-            self.finish_picture()?;
-        }
-        match nal.kind {
-            1 | 5 => self.slice(nal),
+        let finished = if (6..=11).contains(&nal.kind) {
+            self.finish_picture()
+        } else {
+            Ok(())
+        };
+        let r = match nal.kind {
+            1 | 5 => return self.slice(nal),
             2..=4 => Err(Error::Unsupported("data partitioning")),
             7 => {
                 let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
@@ -155,10 +154,22 @@ impl Decoder {
                 self.sets.set_pps(pps, &self.ledger)
             }
             _ => Ok(()),
-        }
+        };
+        finished.and(r)
     }
 
+    /// Decodes a slice. A failure of its own work drops the picture under construction; a
+    /// failure finishing the previous picture is reported after the slice was decoded.
     fn slice(&mut self, nal: &Nal<'_>) -> Result<()> {
+        let mut finished = Ok(());
+        let r = self.slice_work(nal, &mut finished);
+        if r.is_err() {
+            self.drop_picture();
+        }
+        r.and(finished)
+    }
+
+    fn slice_work(&mut self, nal: &Nal<'_>, finished: &mut Result<()>) -> Result<()> {
         let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
         let h = slice::parse(&rbsp, nal.ref_idc, nal.kind, &self.sets)?;
         if h.redundant_pic_cnt > 0 {
@@ -170,7 +181,7 @@ impl Decoder {
         let same = self.cur.as_ref().is_some_and(|c| c.id == id);
         let new_pic = h.first_mb_in_slice == 0 || !same;
         if new_pic {
-            self.finish_picture()?;
+            *finished = self.finish_picture();
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         if pps.cabac {
