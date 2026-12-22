@@ -631,9 +631,9 @@ fn abs_level_minus1(
 /// Table 9-43, ctxIdxInc of significant_coeff_flag by levelListIdx 0..=62, frame coded
 /// macroblocks (ctxBlockCat 5).
 const SIG8: [u8; 63] = [
-    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7,
-    7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13,
-    11, 14, 10, 12,
+    0, 1, 2, 3, 4, 5, 5, 4, 4, 3, 3, 4, 4, 4, 5, 5, 4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8,
+    7, 7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12,
+    13, 11, 14, 10, 12,
 ];
 
 /// Table 9-43, ctxIdxInc of last_significant_coeff_flag by levelListIdx 0..=62 (ctxBlockCat 5).
