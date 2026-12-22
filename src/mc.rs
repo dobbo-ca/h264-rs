@@ -232,9 +232,8 @@ pub(crate) fn predict_bi(
         });
         let [b0, b1] = bufs;
         let [h0, h1] = have;
-        let sample = |b: &[u8; 256], used: bool, i: usize| {
-            b.get(i).filter(|_| used).map(|&v| i32::from(v))
-        };
+        let sample =
+            |b: &[u8; 256], used: bool, i: usize| b.get(i).filter(|_| used).map(|&v| i32::from(v));
         let out_w = 16 * dst_width_mbs / sub;
         for oy in py..py + bh {
             for ox in px..(px + bw).min(out_w) {
