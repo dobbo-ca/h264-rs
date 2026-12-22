@@ -122,6 +122,11 @@ impl Decoder {
         self.cur = None;
     }
 
+    /// The most bytes booked in the ledger at once ([`Ledger::peak`]).
+    pub(crate) fn peak_alloc(&self) -> usize {
+        usize::try_from(self.ledger.peak()).unwrap_or(usize::MAX)
+    }
+
     /// The next picture in output order, with its ledger charge.
     pub(crate) fn pop_output(&mut self) -> Option<(Picture, Held)> {
         self.out.pop_front()

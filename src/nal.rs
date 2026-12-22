@@ -63,6 +63,13 @@ impl<'a> Iterator for AnnexB<'a> {
     type Item = Result<Nal<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_unit().map(header)
+    }
+}
+
+impl<'a> AnnexB<'a> {
+    /// The next NAL unit, header byte included.
+    pub(crate) fn next_unit(&mut self) -> Option<&'a [u8]> {
         loop {
             if self.done {
                 return None;
@@ -83,7 +90,7 @@ impl<'a> Iterator for AnnexB<'a> {
                 nal = rest;
             }
             if !nal.is_empty() {
-                return Some(header(nal));
+                return Some(nal);
             }
         }
     }

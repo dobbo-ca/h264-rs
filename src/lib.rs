@@ -21,7 +21,7 @@
 //! | `max_width` | 16384 | luma samples | [`Error::WidthLimit`] |
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
-//! | `max_pictures` | 4096 | decoded pictures per decoder | [`Error::PictureLimit`] |
+//! | `max_pictures` | 1 048 576 (`1 << 20`) | decoded pictures per decoder | [`Error::PictureLimit`] |
 //!
 //! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
 //! [`Decoder`] with [`Decoder::next_picture`] is released then; pictures of [`decode_into`]
@@ -183,6 +183,13 @@ pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
     Err(Error::NoPicture)
 }
 
+/// The NAL units of an Annex B byte stream, as [`Decoder::push_nal`] takes them: without start
+/// code and trailing zeros, empty ones skipped. Bytes before the first start code are ignored.
+pub fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut units = nal::annexb(stream);
+    std::iter::from_fn(move || units.next_unit())
+}
+
 /// A streaming decoder: NAL units in decoding order in, pictures in output order out, so a
 /// long video can be decoded one picture at a time. [`decode_into`] is this decoder run over a
 /// whole Annex B stream.
@@ -222,6 +229,18 @@ impl Decoder {
         }
         let nal = nal::header(nal)?;
         self.inner.push_nal(&nal)
+    }
+
+    /// Drops the picture being decoded, if any, for a caller that gives up on it after an
+    /// error instead of having [`Decoder::flush`] finish it.
+    pub fn drop_picture(&mut self) {
+        self.inner.drop_picture();
+    }
+
+    /// The most bytes booked against `max_alloc` at once since [`Decoder::new`], the fixed
+    /// reserve included.
+    pub fn peak_alloc(&self) -> usize {
+        self.inner.peak_alloc()
     }
 
     /// The next picture in output order, when one is ready.

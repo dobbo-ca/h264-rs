@@ -32,7 +32,6 @@ impl Ledger {
     }
 
     /// The most bytes booked at once in this call.
-    #[cfg(test)]
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }

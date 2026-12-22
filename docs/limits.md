@@ -1,0 +1,44 @@
+# Resource limits
+
+There is no unlimited entry point: every call takes a `Limits`.
+
+| Field | Default | Checked | Over it |
+|---|---|---|---|
+| `max_alloc` | 1 GiB | before each allocation that scales with the input | `AllocLimit` (`OutOfMemory` if the allocator refuses) |
+| `max_width` | 16384 luma samples | coded width, when the SPS is parsed | `WidthLimit` |
+| `max_height` | 16384 luma rows | coded height, when the SPS is parsed | `HeightLimit` |
+| `max_pixels` | `1 << 28` | coded width x height, when the SPS is parsed | `PixelLimit` |
+| `max_pictures` | `1 << 20` | at the first slice of each picture, over the decoder's life | `PictureLimit` |
+
+The cancel flag is not a `Limits` field. It is read before every NAL unit (`Cancelled`).
+
+## What is charged against `max_alloc`
+
+| Buffer | Bytes | Released |
+|---|---|---|
+| Fixed reserve | 64 KiB | never (booked at the start) |
+| Frame of the DPB pool, per macroblock: planes | 384 | when the frame is freed (size change, drop of the decoder) |
+| Same frame, per macroblock: `MbInfo` (modes, coefficient counts, the motion store) | `size_of::<MbInfo>()` | with the frame |
+| Output picture | cropped width x height x 3/2, plus the picture, plane and queue records | when `next_picture` hands it out; `decode_into` keeps it until it returns |
+| Unescaped NAL payload (RBSP) | payload length | after the NAL unit |
+| Parameter sets (32 SPS, 256 PPS at most) | one record per stored id | with the decoder |
+
+The pool holds at most 17 frames (a DPB of 16 and the picture being decoded).
+
+The fixed reserve covers what the syntax bounds and so is not charged one by one: the lists of a
+slice header, the POC cycle offsets of the sequence parameter sets (255 entries, 32 sets), the
+reference picture lists and the DPB entries.
+
+Not charged: the input stream (the caller's), the caller's own vector of pictures, spare capacity
+of the output queue and of the `decode_into` vector, and allocator overhead.
+
+## Measured peak bytes
+
+Method: `cargo build --release --example oracle`, then `oracle --frames --peak <stream>` prints
+`peak_alloc <bytes>` (`Decoder::peak_alloc`) to stderr. It is the most bytes booked at once by the
+streaming decoder, the fixed reserve included, with every picture taken as soon as it is ready.
+It is the ledger's count, not the process's resident size.
+
+| Stream | Coded size | Pictures | Peak bytes |
+|---|---|---|---|
+| to be filled from CI | | | |
