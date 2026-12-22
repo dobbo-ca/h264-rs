@@ -45,6 +45,22 @@ pub(crate) fn pred_4x4(
     mode: u8,
     nb: Neighbours,
 ) -> Result<()> {
+    let (e, dc, x0, y0) = edge_4x4(plane, stride, mb_x, mb_y, blk, mode, nb)?;
+    put(plane, stride, x0, y0, &angular::<4>(mode, &e, dc));
+    Ok(())
+}
+
+/// The filtered or substituted neighbours, the DC value and the position of the block of
+/// [`pred_4x4`], and its errors.
+fn edge_4x4(
+    plane: &[u8],
+    stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+    nb: Neighbours,
+) -> Result<(Edge, i32, usize, usize)> {
     let &(bx, by) = BLK_XY
         .get(blk)
         .ok_or(Error::InvalidData("intra4x4 block index"))?;
@@ -89,8 +105,7 @@ pub(crate) fn pred_4x4(
         (true, false) => (sum(&e.top, 0, 4) + 2) >> 2,
         (false, false) => 128,
     };
-    fill(plane, stride, x0, y0, 4, |x, y| pred4(mode, &e, x, y, dc));
-    Ok(())
+    Ok((e, dc, x0, y0))
 }
 
 /// Intra_8x8 prediction (8.3.2.2) of the 8x8 block `blk` (luma8x8BlkIdx 0..=3, raster in the
@@ -120,6 +135,22 @@ pub(crate) fn pred_8x8(
     mode: u8,
     nb: Neighbours,
 ) -> Result<()> {
+    let (e, dc, x0, y0) = edge_8x8(plane, stride, mb_x, mb_y, blk, mode, nb)?;
+    put(plane, stride, x0, y0, &angular::<8>(mode, &e, dc));
+    Ok(())
+}
+
+/// The filtered or substituted neighbours, the DC value and the position of the block of
+/// [`pred_8x8`], and its errors.
+fn edge_8x8(
+    plane: &[u8],
+    stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+    nb: Neighbours,
+) -> Result<(Edge, i32, usize, usize)> {
     if blk > 3 {
         return Err(Error::InvalidData("intra8x8 block index"));
     }
@@ -173,8 +204,7 @@ pub(crate) fn pred_8x8(
         (true, false) => (sum(&f.top, 0, 8) + 4) >> 3,
         (false, false) => 128,
     };
-    fill(plane, stride, x0, y0, 8, |x, y| pred8(mode, &f, x, y, dc));
-    Ok(())
+    Ok((f, dc, x0, y0))
 }
 
 /// Intra_16x16 prediction (8.3.3.1 to 8.3.3.4: Vertical, Horizontal, DC, Plane) of the luma
@@ -205,10 +235,10 @@ pub(crate) fn pred_16x16(
             (true, false) => (t + 8) >> 4,
             (false, false) => 128,
         };
-        fill(plane, stride, x0, y0, 16, |_, _| dc);
+        put(plane, stride, x0, y0, &[[clip(dc); 16]; 16]);
         return Ok(());
     }
-    directional(plane, stride, (x0, y0), 16, 5, &e, nb, mode)
+    directional::<16>(plane, stride, (x0, y0), 5, &e, nb, mode)
 }
 
 /// Chroma intra prediction (8.3.4.1 to 8.3.4.4: DC, Horizontal, Vertical, Plane; note the
@@ -240,7 +270,7 @@ pub(crate) fn pred_chroma(
             2 => 0,
             _ => 3,
         };
-        return directional(plane, stride, (x0, y0), 8, 34, &e, nb, kind);
+        return directional::<8>(plane, stride, (x0, y0), 34, &e, nb, kind);
     }
     for &(xo, yo) in BLK_XY.iter().take(4) {
         let st = sum(&e.top, xo, 4);
@@ -268,7 +298,7 @@ pub(crate) fn pred_chroma(
                 (false, false) => 128,
             }
         };
-        fill(plane, stride, x0 + xo, y0 + yo, 4, |_, _| dc);
+        put(plane, stride, x0 + xo, y0 + yo, &[[clip(dc); 4]; 4]);
     }
     Ok(())
 }
@@ -335,7 +365,168 @@ fn sum(a: &[i32; 17], first: usize, n: usize) -> i32 {
     a.iter().skip(first + 1).take(n).sum()
 }
 
+/// Clip1 of an 8-bit sample.
+fn clip(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+/// Writes the rows of an `N` x `N` block at `(x0, y0)`; samples past the end of `plane` are
+/// left alone.
+fn put<const N: usize>(plane: &mut [u8], stride: usize, x0: usize, y0: usize, rows: &[[u8; N]; N]) {
+    for (y, row) in rows.iter().enumerate() {
+        let at = (y0 + y).saturating_mul(stride).saturating_add(x0);
+        let Some(rest) = plane.get_mut(at..) else {
+            continue;
+        };
+        match rest.first_chunk_mut::<N>() {
+            Some(out) => *out = *row,
+            None => {
+                for (s, &v) in rest.iter_mut().zip(row) {
+                    *s = v;
+                }
+            }
+        }
+    }
+}
+
+/// (q[i] + q[i + 1] + 1) >> 1 of a line of neighbours.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "the callers stay inside the line, see angular"
+)]
+fn avg(q: &[i32; 26], i: usize) -> u8 {
+    clip((q[i] + q[i + 1] + 1) >> 1)
+}
+
+/// The [1 2 1] filter of a line of neighbours, centred on q[c].
+#[allow(
+    clippy::indexing_slicing,
+    reason = "the callers stay inside the line, see angular"
+)]
+fn tap(q: &[i32; 26], c: usize) -> u8 {
+    clip((q[c - 1] + 2 * q[c] + q[c + 1] + 2) >> 2)
+}
+
+/// The `N` x `N` prediction (`N` is 4 or 8) of Intra_4x4 (8.3.1.2.1 to 8.3.1.2.9) or
+/// Intra_8x8 (8.3.2.2.2 to 8.3.2.2.10, `e` filtered), whose formulas differ only in size; DC
+/// (`dc`) is mode 2. Each directional mode filters a line of values once and copies its rows
+/// out of it.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::needless_range_loop,
+    reason = "N is at most 8, so every index is inside the fixed-size arrays"
+)]
+fn angular<const N: usize>(mode: u8, e: &Edge, dc: i32) -> [[u8; N]; N] {
+    // q is p[-1, N - 1] up to p[-1, 0], then p[-1, -1] at q[N], then p[0, -1] to
+    // p[2N - 1, -1], and that last sample once more (mode 3, sample (N - 1, N - 1)).
+    let mut q = [0i32; 26];
+    for (s, &v) in q[..N].iter_mut().rev().zip(&e.left[1..]) {
+        *s = v;
+    }
+    q[N..=3 * N].copy_from_slice(&e.top[..=2 * N]);
+    q[3 * N + 1] = q[3 * N];
+    let mut out = [[0; N]; N];
+    match mode {
+        0 => {
+            let mut row = [0; N];
+            for (s, &v) in row.iter_mut().zip(&q[N + 1..]) {
+                *s = clip(v);
+            }
+            out = [row; N];
+        }
+        1 => {
+            for (row, &v) in out.iter_mut().zip(&e.left[1..]) {
+                *row = [clip(v); N];
+            }
+        }
+        3 => {
+            let mut line = [0; 15];
+            for (k, s) in line.iter_mut().take(2 * N - 1).enumerate() {
+                *s = tap(&q, N + 2 + k);
+            }
+            for (y, row) in out.iter_mut().enumerate() {
+                row.copy_from_slice(&line[y..y + N]);
+            }
+        }
+        4 => {
+            let mut line = [0; 15];
+            for (k, s) in line.iter_mut().take(2 * N - 1).enumerate() {
+                *s = tap(&q, k + 1);
+            }
+            for (y, row) in out.iter_mut().enumerate() {
+                row.copy_from_slice(&line[N - 1 - y..2 * N - 1 - y]);
+            }
+        }
+        5 => {
+            // Row y is row y - 2 moved right by one, behind a value from the left edge.
+            for y in 0..N {
+                let mut row = [0; N];
+                if y < 2 {
+                    for (x, s) in row.iter_mut().enumerate() {
+                        *s = if y == 0 {
+                            avg(&q, N + x)
+                        } else {
+                            tap(&q, N + x)
+                        };
+                    }
+                } else {
+                    row[0] = tap(&q, N + 1 - y);
+                    row[1..].copy_from_slice(&out[y - 2][..N - 1]);
+                }
+                out[y] = row;
+            }
+        }
+        6 => {
+            let mut line = [0; 22];
+            for (m, s) in line.iter_mut().take(3 * N - 2).enumerate() {
+                *s = if m > 2 * N - 2 {
+                    tap(&q, m + 1 - N)
+                } else if m % 2 == 0 {
+                    avg(&q, m / 2)
+                } else {
+                    tap(&q, m / 2 + 1)
+                };
+            }
+            for (y, row) in out.iter_mut().enumerate() {
+                let from = 2 * (N - 1 - y);
+                row.copy_from_slice(&line[from..from + N]);
+            }
+        }
+        7 => {
+            let (mut even, mut odd) = ([0; 11], [0; 11]);
+            let pairs = even.iter_mut().zip(&mut odd).take(3 * N / 2 - 1);
+            for (i, (a, b)) in pairs.enumerate() {
+                *a = avg(&q, N + 1 + i);
+                *b = tap(&q, N + 2 + i);
+            }
+            for (y, row) in out.iter_mut().enumerate() {
+                let line = if y % 2 == 0 { &even } else { &odd };
+                row.copy_from_slice(&line[y / 2..y / 2 + N]);
+            }
+        }
+        8 => {
+            // Past the last left sample p[-1, N - 1] = q[0] repeats.
+            let mut line = [clip(q[0]); 22];
+            for (z, s) in line.iter_mut().take(2 * N - 2).enumerate() {
+                *s = if z == 2 * N - 3 {
+                    clip((q[1] + 3 * q[0] + 2) >> 2)
+                } else if z % 2 == 0 {
+                    avg(&q, N - 2 - z / 2)
+                } else {
+                    tap(&q, N - 2 - z / 2)
+                };
+            }
+            for (y, row) in out.iter_mut().enumerate() {
+                row.copy_from_slice(&line[2 * y..2 * y + N]);
+            }
+        }
+        _ => out = [[clip(dc); N]; N],
+    }
+    out
+}
+
 /// Writes `f(x, y)` clipped to 0..=255 into the `n` x `n` block at `(x0, y0)`.
+#[cfg(test)]
 fn fill(
     plane: &mut [u8],
     stride: usize,
@@ -356,13 +547,66 @@ fn fill(
     }
 }
 
-/// Vertical (`kind` 0), Horizontal (1) and Plane (3) prediction of an `n` x `n` block; `k` is
+/// Vertical (`kind` 0), Horizontal (1) and Plane (3) prediction of an `N` x `N` block; `k` is
 /// 5 for Intra_16x16 (8-124) and 34 for chroma (8-146).
+#[allow(
+    clippy::indexing_slicing,
+    reason = "N is 8 or 16, so every index is inside the fixed-size arrays"
+)]
+fn directional<const N: usize>(
+    plane: &mut [u8],
+    stride: usize,
+    (x0, y0): (usize, usize),
+    k: i32,
+    e: &Edge,
+    nb: Neighbours,
+    kind: u8,
+) -> Result<()> {
+    let mut out = [[0; N]; N];
+    match kind {
+        0 if nb.b => {
+            let mut row = [0; N];
+            for (s, &v) in row.iter_mut().zip(&e.top[1..]) {
+                *s = clip(v);
+            }
+            out = [row; N];
+        }
+        1 if nb.a => {
+            for (row, &v) in out.iter_mut().zip(&e.left[1..]) {
+                *row = [clip(v); N];
+            }
+        }
+        3 if nb.a && nb.b && nb.d => {
+            let n = N as i32;
+            let half = n / 2;
+            let grad = |a: &[i32; 17]| -> i32 {
+                (0..half)
+                    .map(|i| (i + 1) * (at(a, half + i) - at(a, half - 2 - i)))
+                    .sum()
+            };
+            let b = (k * grad(&e.top) + 32) >> 6;
+            let c = (k * grad(&e.left) + 32) >> 6;
+            let a = 16 * (at(&e.left, n - 1) + at(&e.top, n - 1));
+            let m = half - 1;
+            for (y, row) in (0..n).zip(out.iter_mut()) {
+                for (x, s) in (0..n).zip(row.iter_mut()) {
+                    *s = clip((a + b * (x - m) + c * (y - m) + 16) >> 5);
+                }
+            }
+        }
+        _ => return Err(Error::InvalidData("intra neighbours not available")),
+    }
+    put(plane, stride, x0, y0, &out);
+    Ok(())
+}
+
+/// The per-sample form of [`directional`].
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal helper shared by two callers"
 )]
-fn directional(
+fn directional_ref(
     plane: &mut [u8],
     stride: usize,
     (x0, y0): (usize, usize),
@@ -395,6 +639,7 @@ fn directional(
 }
 
 /// One Intra_4x4 prediction sample (8.3.1.2.1 to 8.3.1.2.9) for modes other than DC (`dc`).
+#[cfg(test)]
 fn pred4(mode: u8, e: &Edge, x: i32, y: i32, dc: i32) -> i32 {
     let t = |i: i32| at(&e.top, i);
     let l = |i: i32| at(&e.left, i);
@@ -463,6 +708,7 @@ fn smooth(p: &[i32; 17], n: i32, top_left: bool) -> [i32; 17] {
 
 /// One Intra_8x8 prediction sample (8.3.2.2.2 to 8.3.2.2.10) from the filtered neighbours
 /// p' in `e`, for modes other than DC (`dc`).
+#[cfg(test)]
 fn pred8(mode: u8, e: &Edge, x: i32, y: i32, dc: i32) -> i32 {
     let t = |i: i32| at(&e.top, i);
     let l = |i: i32| at(&e.left, i);
@@ -843,6 +1089,121 @@ mod tests {
         for blk in 0..4 {
             for mode in 0..=8 {
                 assert!(pred_8x8(&mut p, S, 1, 1, blk, mode, ALL).is_ok());
+            }
+        }
+    }
+
+    /// Planes with random, extreme and flat samples.
+    fn planes() -> [Vec<u8>; 3] {
+        let mut s = 1u32;
+        let mut random = vec![0u8; S * S];
+        for v in &mut random {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = (s >> 24) as u8;
+        }
+        let mut extreme = random.clone();
+        for v in &mut extreme {
+            *v = if *v < 128 { 0 } else { 255 };
+        }
+        [random, extreme, vec![255; S * S]]
+    }
+
+    /// All 16 availability combinations.
+    fn all_neighbours() -> impl Iterator<Item = Neighbours> {
+        (0..16).map(|i| Neighbours {
+            a: i & 1 != 0,
+            b: i & 2 != 0,
+            c: i & 4 != 0,
+            d: i & 8 != 0,
+        })
+    }
+
+    /// Macroblock positions: inside, on the picture edges and past them.
+    const AT: [(usize, usize); 6] = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 2), (5, 5)];
+
+    /// Plane lengths: whole, and ending inside a block's row.
+    const LENS: [usize; 2] = [S * S, 20 * S + 19];
+
+    #[test]
+    fn block_rows_match_per_sample_references() {
+        for src in planes() {
+            for len in LENS {
+                for nb in all_neighbours() {
+                    for (mb_x, mb_y) in AT {
+                        for mode in 0..=9 {
+                            let case = (mode, nb, mb_x, mb_y, len);
+                            for blk in 0..16 {
+                                let mut got = src[..len].to_vec();
+                                let mut want = got.clone();
+                                let ok = pred_4x4(&mut got, S, mb_x, mb_y, blk, mode, nb).is_ok();
+                                let edge = edge_4x4(&want, S, mb_x, mb_y, blk, mode, nb);
+                                assert_eq!(ok, edge.is_ok(), "4x4 {blk} {case:?}");
+                                if let Ok((e, dc, x0, y0)) = edge {
+                                    fill(&mut want, S, x0, y0, 4, |x, y| pred4(mode, &e, x, y, dc));
+                                }
+                                assert_eq!(got, want, "4x4 {blk} {case:?}");
+                            }
+                            for blk in 0..4 {
+                                let mut got = src[..len].to_vec();
+                                let mut want = got.clone();
+                                let ok = pred_8x8(&mut got, S, mb_x, mb_y, blk, mode, nb).is_ok();
+                                let edge = edge_8x8(&want, S, mb_x, mb_y, blk, mode, nb);
+                                assert_eq!(ok, edge.is_ok(), "8x8 {blk} {case:?}");
+                                if let Ok((e, dc, x0, y0)) = edge {
+                                    fill(&mut want, S, x0, y0, 8, |x, y| pred8(mode, &e, x, y, dc));
+                                }
+                                assert_eq!(got, want, "8x8 {blk} {case:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macroblock_rows_match_per_sample_references() {
+        for src in planes() {
+            for len in LENS {
+                for nb in all_neighbours() {
+                    for (mb_x, mb_y) in AT {
+                        for kind in [0, 1, 3] {
+                            let case = (kind, nb, mb_x, mb_y, len);
+                            let have = [nb.b, nb.a, nb.d];
+                            let (x0, y0) = (16 * mb_x, 16 * mb_y);
+                            let e = load(&src[..len], S, x0, y0, (16, 16), have);
+                            let mut got = src[..len].to_vec();
+                            let mut want = got.clone();
+                            let a = directional::<16>(&mut got, S, (x0, y0), 5, &e, nb, kind);
+                            let b = directional_ref(&mut want, S, (x0, y0), 16, 5, &e, nb, kind);
+                            assert_eq!(a.is_ok(), b.is_ok(), "16x16 {case:?}");
+                            assert_eq!(got, want, "16x16 {case:?}");
+                            let (x0, y0) = (8 * mb_x, 8 * mb_y);
+                            let e = load(&src[..len], S, x0, y0, (8, 8), have);
+                            let mut got = src[..len].to_vec();
+                            let mut want = got.clone();
+                            let a = directional::<8>(&mut got, S, (x0, y0), 34, &e, nb, kind);
+                            let b = directional_ref(&mut want, S, (x0, y0), 8, 34, &e, nb, kind);
+                            assert_eq!(a.is_ok(), b.is_ok(), "chroma {case:?}");
+                            assert_eq!(got, want, "chroma {case:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_blocks_match_per_sample_fill() {
+        // The DC paths of Intra_16x16 and chroma.
+        let [src, ..] = planes();
+        for len in LENS {
+            for (x0, y0) in [(0, 0), (16, 16), (28, 8), (40, 40)] {
+                let mut got = src[..len].to_vec();
+                let mut want = got.clone();
+                put(&mut got, S, x0, y0, &[[9; 16]; 16]);
+                fill(&mut want, S, x0, y0, 16, |_, _| 9);
+                assert_eq!(got, want, "{x0} {y0} {len}");
             }
         }
     }
