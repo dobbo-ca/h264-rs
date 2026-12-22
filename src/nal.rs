@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::ledger::{Held, Ledger};
+use std::sync::Arc;
 
 /// One NAL unit. `payload` is what follows the 1-byte header, still escaped.
 pub(crate) struct Nal<'a> {
@@ -142,7 +143,7 @@ impl<'a> Iterator for LengthPrefixed<'a> {
 
 /// The RBSP of `payload`: the emulation_prevention_three_byte of every 00 00 03 (7.4.1) removed.
 /// The buffer is charged to the ledger until the returned guard drops.
-pub(crate) fn unescape<'l>(payload: &[u8], ledger: &'l Ledger) -> Result<(Held<'l>, Vec<u8>)> {
+pub(crate) fn unescape(payload: &[u8], ledger: &Arc<Ledger>) -> Result<(Held, Vec<u8>)> {
     let held = ledger.charge(payload.len())?;
     let mut out = Vec::new();
     out.try_reserve_exact(payload.len())
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn unescape_removes_emulation_bytes() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         l.reset(SMALL + 100).unwrap();
         let (_h, out) = unescape(&[1, 0, 0, 3, 0, 0, 3, 3, 0, 0, 3], &l).unwrap();
         assert_eq!(out, [1, 0, 0, 0, 0, 3, 0, 0]);
@@ -211,7 +212,7 @@ mod tests {
 
     #[test]
     fn unescape_is_charged_and_released() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         l.reset(SMALL + 4).unwrap();
         assert_eq!(unescape(&[0; 5], &l).err(), Some(Error::AllocLimit));
         {
@@ -223,7 +224,7 @@ mod tests {
 
     #[test]
     fn escape_round_trips() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         l.reset(SMALL + 100).unwrap();
         let rbsp = [0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0x80];
         let esc = escape(&rbsp);

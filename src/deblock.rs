@@ -4,7 +4,7 @@
 //! thresholds from Tables 8-16 and 8-17 with qPav (8.7.2.2), and the bS < 4 and bS = 4 filters
 //! (8.7.2.3, 8.7.2.4).
 
-use crate::frame::{Frame, MbInfo, MbKind};
+use crate::frame::{Frame, MbInfo, MbKind, blk_at};
 
 /// Table 8-16: alpha' by indexA.
 #[rustfmt::skip]
@@ -60,14 +60,47 @@ struct Thresh {
 }
 
 /// 8.7.2.1 for frame macroblocks: `p` and `q` hold the two sides of the edge (the same record
-/// for an internal edge). M1b adds the inter rules here (2 when either 4x4 block has
-/// `total_coeff` > 0, then motion).
-fn boundary_strength(p: &MbInfo, q: &MbInfo, mb_edge: bool) -> u8 {
-    match (p.kind.is_intra() || q.kind.is_intra(), mb_edge) {
-        (false, _) => 0,
-        (true, true) => 4,
-        (true, false) => 3,
+/// for an internal edge), `blk_p` and `blk_q` the luma4x4BlkIdx of the blocks holding p0 and
+/// q0. Intra: 4 on a macroblock edge, else 3; 2 when either block has `total_coeff` > 0;
+/// 1 for different reference pictures or a motion vector component differing by 4 or more
+/// quarter samples (P slices: one vector each, so the number of vectors never differs).
+fn boundary_strength(p: &MbInfo, q: &MbInfo, mb_edge: bool, blk_p: usize, blk_q: usize) -> u8 {
+    if p.kind.is_intra() || q.kind.is_intra() {
+        return if mb_edge { 4 } else { 3 };
     }
+    let coded = |m: &MbInfo, b: usize| m.total_coeff.get(b).is_some_and(|&t| t > 0);
+    if coded(p, blk_p) || coded(q, blk_q) {
+        return 2;
+    }
+    let (Some(mp), Some(mq)) = (p.mv.get(blk_p), q.mv.get(blk_q)) else {
+        return 0;
+    };
+    let far = mp
+        .iter()
+        .zip(mq)
+        .any(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() >= 4);
+    u8::from(far || p.ref_id.get(blk_p / 4) != q.ref_id.get(blk_q / 4))
+}
+
+/// The bS of each 4-sample segment of luma edge `n` (0..4), vertical or horizontal, of `q`;
+/// `p` is the left or upper macroblock for `n` 0 and `q` itself otherwise.
+fn edge_bs(p: &MbInfo, q: &MbInfo, vertical: bool, n: usize) -> [u8; 4] {
+    let mut bs = [0; 4];
+    for (i, s) in bs.iter_mut().enumerate() {
+        let (qx, qy) = if vertical {
+            (4 * n, 4 * i)
+        } else {
+            (4 * i, 4 * n)
+        };
+        let (px, py) = match (n, vertical) {
+            (0, true) => (12, qy),
+            (0, false) => (qx, 12),
+            (_, true) => (qx - 4, qy),
+            (_, false) => (qx, qy - 4),
+        };
+        *s = boundary_strength(p, q, n == 0, blk_at(px, py), blk_at(qx, qy));
+    }
+    bs
 }
 
 /// qPp or qPq of plane `c`.
@@ -82,7 +115,7 @@ fn plane_qp(m: &MbInfo, c: usize) -> u8 {
 /// The left (`left`) or upper neighbour of macroblock `(mx, my)` when its edge is filtered:
 /// decoded, and in the same slice when `cur.filter_idc` is 2 (filterLeftMbEdgeFlag and
 /// filterTopMbEdgeFlag, 8.7).
-fn neighbour(f: &Frame<'_>, mx: usize, my: usize, left: bool, cur: &MbInfo) -> Option<MbInfo> {
+fn neighbour(f: &Frame, mx: usize, my: usize, left: bool, cur: &MbInfo) -> Option<MbInfo> {
     let (x, y) = if left {
         (mx.checked_sub(1)?, my)
     } else {
@@ -194,14 +227,14 @@ fn filter_edge(plane: &mut [u8], stride: usize, x: usize, y: usize, e: &Edge) {
 ///   current macroblock's `filter_idc` is 1, or when it is 2 and the neighbour's `slice`
 ///   differs; internal edges are filtered unless `filter_idc` is 1.
 /// - bS (8.7.2.1, frames): 4 on a macroblock edge when either side is intra, 3 on an internal
-///   edge of an intra macroblock; for later inter macroblocks 2 when either 4x4 block has
-///   `total_coeff` > 0, else motion rules (M1b).
+///   edge of an intra macroblock; for inter macroblocks 2 when either 4x4 block has
+///   `total_coeff` > 0, else 1 on different reference pictures or a motion difference >= 4.
 /// - filterOffsetA/B: `filter_offset_a`/`filter_offset_b` of the macroblock containing q0
 ///   (the current one). qPp/qPq: `qp_y` for luma, `qp_c[0]`/`qp_c[1]` for Cb/Cr, of the
 ///   macroblock on each side (I_PCM already stored as described there).
 /// - Chroma (4:2:0): edges 0 and 2 of the 4x4 luma grid, i.e. chroma x or y = 0 and 4 of each
 ///   macroblock, with the bS of the luma edge at the matching position (8.7.2).
-pub(crate) fn deblock_frame(f: &mut Frame<'_>) {
+pub(crate) fn deblock_frame(f: &mut Frame) {
     let width = f.width_mbs.max(1);
     let stride = f.stride;
     for addr in 0..f.mbs.len() {
@@ -212,25 +245,35 @@ pub(crate) fn deblock_frame(f: &mut Frame<'_>) {
         let (mx, my) = (addr % width, addr / width);
         let left = neighbour(f, mx, my, true, &cur);
         let top = neighbour(f, mx, my, false, &cur);
+        // Per direction and luma edge: the p macroblock and the bS of its four segments,
+        // computed once and shared by all three planes.
+        let mut edges = [[None; 4]; 2];
+        for (vertical, row) in [true, false].into_iter().zip(edges.iter_mut()) {
+            for (n, slot) in row.iter_mut().enumerate() {
+                let side = if n > 0 {
+                    Some(cur)
+                } else if vertical {
+                    left
+                } else {
+                    top
+                };
+                *slot = side.map(|p| (p, edge_bs(&p, &cur, vertical, n)));
+            }
+        }
         for (c, (plane, &stride)) in f.planes.iter_mut().zip(&stride).enumerate() {
             let chroma = c > 0;
             let size = if chroma { 8 } else { 16 };
-            let edges = if chroma { 2 } else { 4 };
-            for vertical in [true, false] {
-                for n in 0..edges {
-                    let side = if n > 0 {
-                        Some(cur)
-                    } else if vertical {
-                        left
-                    } else {
-                        top
+            let count = if chroma { 2 } else { 4 };
+            for (vertical, row) in [true, false].into_iter().zip(&edges) {
+                for n in 0..count {
+                    // Chroma edge n takes the bS of luma edge 2n (8.7.2).
+                    let Some(&Some((p, bs))) = row.get(if chroma { 2 * n } else { n }) else {
+                        continue;
                     };
-                    let Some(p) = side else { continue };
-                    let bs = boundary_strength(&p, &cur, n == 0);
                     let e = Edge {
                         vertical,
                         chroma,
-                        bs: [bs; 4],
+                        bs,
                         qp_p: plane_qp(&p, c),
                         qp_q: plane_qp(&cur, c),
                         offset_a: cur.filter_offset_a,
@@ -253,8 +296,9 @@ pub(crate) fn deblock_frame(f: &mut Frame<'_>) {
 mod tests {
     use super::*;
     use crate::ledger::Ledger;
+    use std::sync::Arc;
 
-    fn frame(l: &Ledger, w: u32, kind: MbKind, qp: u8, idc: u8) -> Frame<'_> {
+    fn frame(l: &Arc<Ledger>, w: u32, kind: MbKind, qp: u8, idc: u8) -> Frame {
         l.reset(1 << 20).unwrap();
         let mut f = Frame::new(w, 1, l).unwrap();
         for m in &mut f.mbs {
@@ -267,7 +311,7 @@ mod tests {
     }
 
     /// Luma rows are `lo` left of `x` and `hi` from `x` on.
-    fn step(f: &mut Frame<'_>, x: usize, lo: u8, hi: u8) {
+    fn step(f: &mut Frame, x: usize, lo: u8, hi: u8) {
         let stride = f.stride[0];
         for row in f.planes[0].chunks_mut(stride) {
             for (i, s) in row.iter_mut().enumerate() {
@@ -287,7 +331,7 @@ mod tests {
 
     #[test]
     fn strong_filter_on_a_macroblock_edge() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 2, MbKind::I16x16, 40, 0);
         step(&mut f, 16, 100, 110);
         deblock_frame(&mut f);
@@ -302,7 +346,7 @@ mod tests {
 
     #[test]
     fn normal_filter_on_an_internal_edge() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 1, MbKind::I4x4, 40, 0);
         step(&mut f, 8, 100, 110);
         deblock_frame(&mut f);
@@ -313,7 +357,7 @@ mod tests {
 
     #[test]
     fn idc_1_and_idc_2_across_slices_do_nothing() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 2, MbKind::I16x16, 40, 1);
         step(&mut f, 16, 100, 110);
         let before = f.planes[0].clone();
@@ -329,7 +373,7 @@ mod tests {
 
     #[test]
     fn pcm_side_uses_qp_zero() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 2, MbKind::Pcm, 0, 0);
         step(&mut f, 16, 100, 110);
         let before = f.planes[0].clone();
@@ -339,7 +383,7 @@ mod tests {
 
     #[test]
     fn chroma_uses_the_chroma_filter() {
-        let l = Ledger::default();
+        let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 2, MbKind::I16x16, 40, 0);
         let stride = f.stride[1];
         for row in f.planes[1].chunks_mut(stride) {
@@ -350,5 +394,80 @@ mod tests {
         deblock_frame(&mut f);
         // bS 4, chroma style: p0' = (2*p1 + p0 + q1 + 2) >> 2, q0' = (2*q1 + q0 + p1 + 2) >> 2.
         assert_eq!(f.planes[1][5..11], [100, 100, 103, 108, 110, 110]);
+    }
+
+    fn inter(mv: [i16; 2], ref_id: u8) -> MbInfo {
+        MbInfo {
+            kind: MbKind::Inter,
+            mv: [mv; 16],
+            ref_id: [ref_id; 4],
+            ..MbInfo::default()
+        }
+    }
+
+    #[test]
+    fn coefficients_on_one_side_give_bs_2() {
+        let p = inter([0, 0], 0);
+        let mut q = inter([0, 0], 0);
+        // q blocks left to right at rows 0..4 are 0, 2, 8, 10.
+        q.total_coeff[2] = 1;
+        assert_eq!(edge_bs(&p, &q, true, 0), [0, 2, 0, 0]);
+        // The same block seen from the p side (its right column is 5, 7, 13, 15).
+        let mut p2 = p;
+        p2.total_coeff[13] = 3;
+        assert_eq!(edge_bs(&p2, &inter([0, 0], 0), true, 0), [0, 0, 2, 0]);
+        // Horizontal internal edge 1: p block above is 0..4, q below 2, 3, 6, 7.
+        let mut m = inter([0, 0], 0);
+        m.total_coeff[6] = 1;
+        assert_eq!(edge_bs(&m, &m, false, 1), [0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn motion_difference_threshold_is_4_quarter_samples() {
+        let p = inter([0, 0], 0);
+        assert_eq!(edge_bs(&p, &inter([3, 0], 0), true, 0), [0; 4]);
+        assert_eq!(edge_bs(&p, &inter([4, 0], 0), true, 0), [1; 4]);
+        assert_eq!(edge_bs(&p, &inter([0, -4], 0), false, 0), [1; 4]);
+        assert_eq!(edge_bs(&p, &inter([-3, 3], 0), false, 0), [0; 4]);
+        // The extremes do not overflow.
+        let (lo, hi) = (inter([i16::MIN; 2], 0), inter([i16::MAX; 2], 0));
+        assert_eq!(edge_bs(&lo, &hi, true, 0), [1; 4]);
+    }
+
+    #[test]
+    fn different_reference_pictures_give_bs_1() {
+        let (p, q) = (inter([0, 0], 3), inter([0, 0], 4));
+        assert_eq!(edge_bs(&p, &q, true, 0), [1; 4]);
+        assert_eq!(edge_bs(&p, &inter([0, 0], 3), true, 0), [0; 4]);
+        // Per 8x8 quadrant: only the lower left quadrant of q differs.
+        let mut q = inter([0, 0], 3);
+        q.ref_id[2] = 5;
+        assert_eq!(edge_bs(&q, &q, false, 2), [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn internal_edges_of_a_16x8_macroblock() {
+        let mut m = inter([0, 0], 0);
+        for v in &mut m.mv[8..] {
+            *v = [0, 8];
+        }
+        assert_eq!(edge_bs(&m, &m, false, 1), [0; 4]);
+        assert_eq!(edge_bs(&m, &m, false, 2), [1; 4]);
+        assert_eq!(edge_bs(&m, &m, false, 3), [0; 4]);
+        for n in 1..4 {
+            assert_eq!(edge_bs(&m, &m, true, n), [0; 4]);
+        }
+    }
+
+    #[test]
+    fn intra_beside_inter_is_still_4_or_3() {
+        let i = MbInfo {
+            kind: MbKind::I4x4,
+            ..MbInfo::default()
+        };
+        let p = inter([0, 0], 0);
+        assert_eq!(edge_bs(&i, &p, true, 0), [4; 4]);
+        assert_eq!(edge_bs(&p, &i, false, 0), [4; 4]);
+        assert_eq!(edge_bs(&i, &i, true, 2), [3; 4]);
     }
 }

@@ -1,10 +1,12 @@
 //! H.264 (ITU-T H.264, AVC) decoding under strict resource limits, written from the
 //! Recommendation. The build plan is `docs/design.md`.
 //!
-//! Status: milestone M1a is in progress: CAVLC I slices (Intra_4x4, Intra_16x16, I_PCM, the
-//! 4x4 transform, 4x4 scaling lists), deblocking and cropping. P and B slices, CABAC and the 8x8
-//! transform are [`Error::Unsupported`] for now. Milestone 1 covers progressive frames, 8-bit
-//! 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO, other chroma formats, other bit
+//! Status: milestone M1b: CAVLC I and P slices (Intra_4x4, Intra_16x16, I_PCM, P_Skip and the
+//! P macroblock types, quarter-sample motion compensation, the 4x4 transform, 4x4 scaling
+//! lists), multi-slice pictures, deblocking, cropping, reference picture marking, frame_num
+//! gaps and output in C.4 bumping order through the decoded picture buffer. B slices, CABAC,
+//! weighted prediction and the 8x8 transform are [`Error::Unsupported`] for now. Milestone 1
+//! covers progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO, other chroma formats, other bit
 //! depths, SP/SI slices and data partitioning are rejected with [`Error::Unsupported`].
 //!
 //! # Resource limits
@@ -13,15 +15,16 @@
 //!
 //! | Field | Default | Unit | Over it |
 //! |---|---|---|---|
-//! | `max_alloc` | 1 GiB | bytes, peak of one call | [`Error::AllocLimit`] ([`Error::OutOfMemory`] if the allocator fails) |
+//! | `max_alloc` | 1 GiB | bytes, peak over a decoder's life | [`Error::AllocLimit`] ([`Error::OutOfMemory`] if the allocator fails) |
 //! | `max_width` | 16384 | luma samples | [`Error::WidthLimit`] |
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
-//! | `max_pictures` | 4096 | decoded pictures per call | [`Error::PictureLimit`] |
+//! | `max_pictures` | 4096 | decoded pictures per decoder | [`Error::PictureLimit`] |
 //!
-//! `max_alloc` is charged before each allocation and released on drop. The decode entry point
-//! reads the cancel flag before every NAL unit; when it is set the call returns
-//! [`Error::Cancelled`].
+//! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
+//! [`Decoder`] with [`Decoder::next_picture`] is released then; pictures of [`decode_into`]
+//! count until it returns). The decode entry points read the cancel flag before every NAL
+//! unit; when it is set the call returns [`Error::Cancelled`].
 //!
 //! ```
 //! use h264::{Error, Limits, Options};
@@ -71,23 +74,28 @@ mod bits;
 mod cavlc;
 mod deblock;
 mod decoder;
+mod dpb;
 mod error;
 mod frame;
 mod intra;
 mod ledger;
 mod limits;
 mod mb;
+mod mc;
+mod mvpred;
 mod nal;
+mod poc;
 mod ps;
+mod reflist;
 mod slice;
 mod transform;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use error::Error;
 pub use limits::Limits;
 
-use decoder::Decoder;
 use error::Result;
 use ledger::Ledger;
 
@@ -157,7 +165,7 @@ pub struct Picture {
 /// [`Error::NoPicture`] when the stream has no SPS; [`Error::InvalidData`],
 /// [`Error::Unsupported`], the limit errors and [`Error::OutOfMemory`].
 pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
-    let ledger = Ledger::default();
+    let ledger = Arc::new(Ledger::default());
     ledger.reset(limits.max_alloc)?;
     for nal in nal::annexb(stream) {
         let nal = nal?;
@@ -169,6 +177,63 @@ pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
     Err(Error::NoPicture)
 }
 
+/// A streaming decoder: NAL units in decoding order in, pictures in output order out, so a
+/// long video can be decoded one picture at a time. [`decode_into`] is this decoder run over a
+/// whole Annex B stream.
+///
+/// Limits apply to the decoder's whole life: `max_alloc` caps its working memory (parameter
+/// sets, the frames of the decoded picture buffer, pictures waiting to be taken), and
+/// `max_pictures` the pictures it decodes. A picture returned by [`Decoder::next_picture`]
+/// no longer counts against `max_alloc`.
+pub struct Decoder {
+    inner: decoder::Decoder,
+}
+
+impl Decoder {
+    /// A decoder with the given switches and limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocLimit`] when `limits.max_alloc` is below the fixed reserve of a call.
+    pub fn new(options: Options, limits: Limits) -> Result<Self> {
+        Ok(Self {
+            inner: decoder::Decoder::new(&options, &limits)?,
+        })
+    }
+
+    /// Decodes one NAL unit: the bytes from the NAL header on, without a start code or length
+    /// prefix, still escaped (emulation prevention bytes in place). The cancel flag is read
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`decode_into`]. After an error the picture being decoded is dropped, the
+    /// pictures finished before it stay available, and the decoder can take more NAL units
+    /// (decoding is clean again from the next IDR picture).
+    pub fn push_nal(&mut self, nal: &[u8], cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let nal = nal::header(nal)?;
+        self.inner.push_nal(&nal)
+    }
+
+    /// The next picture in output order, when one is ready.
+    pub fn next_picture(&mut self) -> Option<Picture> {
+        self.inner.pop_output().map(|(pic, _held)| pic)
+    }
+
+    /// Ends the stream: finishes the last picture and makes every picture still held for
+    /// reordering available to [`Decoder::next_picture`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`decode_into`] for the last picture (which is then dropped).
+    pub fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Decodes an Annex B byte stream and appends the pictures to `out` in output order. After an
 /// error, the pictures completed before it are still appended (in output order) and the
 /// picture being decoded is dropped.
@@ -178,9 +243,9 @@ pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
 ///
 /// # Errors
 ///
-/// [`Error::NoPicture`] when the stream has no picture; [`Error::Unsupported`] for P and B
-/// slices, CABAC and transform_8x8_mode_flag (not yet decoded) and the features outside
-/// milestone 1; [`Error::InvalidData`], the limit errors, [`Error::OutOfMemory`] and
+/// [`Error::NoPicture`] when the stream has no picture; [`Error::Unsupported`] for B slices,
+/// CABAC, weighted prediction and transform_8x8_mode_flag (not yet decoded) and the features
+/// outside milestone 1; [`Error::InvalidData`], the limit errors, [`Error::OutOfMemory`] and
 /// [`Error::Cancelled`].
 pub fn decode_into(
     stream: &[u8],
@@ -189,14 +254,20 @@ pub fn decode_into(
     cancel: &AtomicBool,
     out: &mut Vec<Picture>,
 ) -> Result<()> {
-    let ledger = Ledger::default();
-    ledger.reset(limits.max_alloc)?;
     let before = out.len();
-    let mut dec = Decoder::new(&ledger, limits, options);
+    let mut dec = decoder::Decoder::new(options, limits)?;
     let fed = feed(&mut dec, stream, cancel);
-    let finished = dec.finish(fed.is_ok(), out);
+    if fed.is_err() {
+        dec.drop_picture();
+    }
+    let flushed = dec.flush();
+    while let Some((pic, held)) = dec.pop_output() {
+        // The output counts against max_alloc until the call returns, as before M1b.
+        held.keep();
+        out.push(pic);
+    }
     fed?;
-    finished?;
+    flushed?;
     if out.len() == before {
         return Err(Error::NoPicture);
     }
@@ -204,7 +275,7 @@ pub fn decode_into(
 }
 
 /// Passes every NAL unit of `stream` to `dec`.
-fn feed(dec: &mut Decoder<'_>, stream: &[u8], cancel: &AtomicBool) -> Result<()> {
+fn feed(dec: &mut decoder::Decoder, stream: &[u8], cancel: &AtomicBool) -> Result<()> {
     for nal in nal::annexb(stream) {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
