@@ -17,8 +17,10 @@ pub struct Limits {
     /// Most `width * height` luma samples of the coded picture (default `1 << 28`). More is
     /// [`Error::PixelLimit`](crate::Error::PixelLimit).
     pub max_pixels: u64,
-    /// Most pictures decoded in one call (default 4096). More is
-    /// [`Error::PictureLimit`](crate::Error::PictureLimit).
+    /// Most pictures decoded in one call or by one [`Decoder`](crate::Decoder) (default
+    /// `1 << 20`, over nine hours at 30 pictures per second). More is
+    /// [`Error::PictureLimit`](crate::Error::PictureLimit). It does not bound memory;
+    /// `max_alloc` does.
     pub max_pictures: usize,
 }
 
@@ -29,7 +31,7 @@ impl Default for Limits {
             max_width: 16384,
             max_height: 16384,
             max_pixels: 1 << 28,
-            max_pictures: 4096,
+            max_pictures: 1 << 20,
         }
     }
 }

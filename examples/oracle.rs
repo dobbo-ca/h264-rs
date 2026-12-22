@@ -3,24 +3,40 @@
 //! `oracle <stream>` decodes an Annex B stream and prints one ffmpeg framemd5-style line per
 //! output picture, `0, <n>, <n>, 1, <size>, <md5>`, where the md5 is over the cropped Y, then
 //! Cb, then Cr plane, tightly packed. `oracle --raw <stream>` writes those bytes to stdout
-//! instead. After a decode error the pictures decoded before it are still written and the exit
-//! status is 1; bad usage or an unreadable file is 2.
+//! instead. `--frames` only decodes and prints the number of pictures (for speed measurement).
+//! `--peak` also prints `peak_alloc <bytes>` to stderr at the end. Pictures are taken from the
+//! streaming decoder and written as they come out. After a decode error the pictures decoded
+//! before it are still written and the exit status is 1; bad usage or an unreadable file is 2.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+/// What to write for each picture.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Md5,
+    Raw,
+    Frames,
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (raw, path) = match args.as_slice() {
-        [path] => (false, path),
-        [flag, path] if flag == "--raw" => (true, path),
-        _ => {
-            eprintln!("usage: oracle [--raw] <stream>");
-            return ExitCode::from(2);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let path = args.pop();
+    let (mut mode, mut peak, mut bad) = (Mode::Md5, false, false);
+    for flag in &args {
+        match flag.as_str() {
+            "--raw" if mode == Mode::Md5 => mode = Mode::Raw,
+            "--frames" if mode == Mode::Md5 => mode = Mode::Frames,
+            "--peak" => peak = true,
+            _ => bad = true,
         }
+    }
+    let Some(path) = path.filter(|_| !bad) else {
+        eprintln!("usage: oracle [--raw | --frames] [--peak] <stream>");
+        return ExitCode::from(2);
     };
-    let data = match std::fs::read(path) {
+    let data = match std::fs::read(&path) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("oracle: {path}: {e}");
@@ -28,46 +44,91 @@ fn main() -> ExitCode {
         }
     };
     let (opts, limits) = (h264::Options::default(), h264::Limits::default());
-    let cancel = AtomicBool::new(false);
-    let mut pics = Vec::new();
-    let r = h264::decode_into(&data, &opts, &limits, &cancel, &mut pics);
-    if let Err(e) = write(&pics, raw) {
-        eprintln!("oracle: {e}");
-        return ExitCode::FAILURE;
-    }
-    match r {
-        Ok(()) => ExitCode::SUCCESS,
+    let mut dec = match h264::Decoder::new(opts, limits) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("oracle: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = run(&mut dec, &data, mode);
+    let code = match r {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            eprintln!("oracle: {e}");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("oracle: {e}");
             ExitCode::FAILURE
         }
+    };
+    if peak {
+        eprintln!("peak_alloc {}", dec.peak_alloc());
     }
+    code
 }
 
-fn write(pics: &[h264::Picture], raw: bool) -> io::Result<()> {
+/// Decodes `data` and writes each picture as it comes out. The outer error is a failed write,
+/// the inner one the decode result, with the same precedence as [`h264::decode_into`].
+fn run(dec: &mut h264::Decoder, data: &[u8], mode: Mode) -> io::Result<Result<(), h264::Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    for (n, p) in pics.iter().enumerate() {
-        if raw {
-            for plane in &p.planes {
-                out.write_all(&plane.data)?;
-            }
-            continue;
+    let cancel = AtomicBool::new(false);
+    let mut n = 0;
+    let mut fed = Ok(());
+    for nal in h264::nal_units(data) {
+        fed = dec.push_nal(nal, &cancel);
+        if fed.is_err() {
+            dec.drop_picture();
         }
-        let mut md5 = Md5::new();
-        let mut size = 0;
-        for plane in &p.planes {
-            for &b in &plane.data {
-                md5.update(b);
-            }
-            size += plane.data.len();
+        drain(dec, &mut out, mode, &mut n)?;
+        if fed.is_err() {
+            break;
         }
-        write!(out, "0, {n}, {n}, 1, {size}, ")?;
-        for b in md5.finish() {
-            write!(out, "{b:02x}")?;
-        }
-        writeln!(out)?;
     }
-    out.flush()
+    let flushed = dec.flush();
+    drain(dec, &mut out, mode, &mut n)?;
+    if mode == Mode::Frames {
+        writeln!(out, "{n}")?;
+    }
+    out.flush()?;
+    let any = if n == 0 {
+        Err(h264::Error::NoPicture)
+    } else {
+        Ok(())
+    };
+    Ok(fed.and(flushed).and(any))
+}
+
+/// Writes the pictures that are ready, numbering them from `n`.
+fn drain(dec: &mut h264::Decoder, out: &mut impl Write, mode: Mode, n: &mut u64) -> io::Result<()> {
+    while let Some(p) = dec.next_picture() {
+        match mode {
+            Mode::Frames => {}
+            Mode::Raw => {
+                for plane in &p.planes {
+                    out.write_all(&plane.data)?;
+                }
+            }
+            Mode::Md5 => {
+                let mut md5 = Md5::new();
+                let mut size = 0;
+                for plane in &p.planes {
+                    for &b in &plane.data {
+                        md5.update(b);
+                    }
+                    size += plane.data.len();
+                }
+                write!(out, "0, {n}, {n}, 1, {size}, ")?;
+                for b in md5.finish() {
+                    write!(out, "{b:02x}")?;
+                }
+                writeln!(out)?;
+            }
+        }
+        *n += 1;
+    }
+    Ok(())
 }
 
 /// MD5 (RFC 1321), byte at a time: each picture is hashed once, speed is not the point.

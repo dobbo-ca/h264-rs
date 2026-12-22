@@ -1,0 +1,39 @@
+name: corpus
+on:
+  pull_request:
+    paths: ['src/**', 'examples/**', 'tests/phone/**', '.github/workflows/corpus.yml']
+  push: { branches: [main] }
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - name: Install ffmpeg and GNU time
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg time
+          echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build the oracle
+        run: cargo build --locked --release --example oracle
+      # The clips are never cached or uploaded (docs/parity.md).
+      - name: Compare the phone clips with ffmpeg
+        env:
+          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
+        run: sh tests/phone/run.sh
+      - name: Report speed and memory
+        if: success() || failure()
+        env:
+          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
+        run: sh tests/phone/speed.sh

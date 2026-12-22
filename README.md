@@ -25,7 +25,7 @@ Every call takes a `Limits`. There is no unlimited entry point.
 | `max_width` | 16384 luma samples | `Error::WidthLimit` |
 | `max_height` | 16384 luma rows | `Error::HeightLimit` |
 | `max_pixels` | `1 << 28` (coded width x height) | `Error::PixelLimit` |
-| `max_pictures` | 4096 pictures per call | `Error::PictureLimit` |
+| `max_pictures` | `1 << 20` pictures per decoder | `Error::PictureLimit` |
 
 ## License
 

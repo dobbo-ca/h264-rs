@@ -21,12 +21,12 @@
 //! | `max_width` | 16384 | luma samples | [`Error::WidthLimit`] |
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
-//! | `max_pictures` | 4096 | decoded pictures per decoder | [`Error::PictureLimit`] |
+//! | `max_pictures` | 1 048 576 (`1 << 20`) | decoded pictures per decoder | [`Error::PictureLimit`] |
 //!
 //! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
 //! [`Decoder`] with [`Decoder::next_picture`] is released then; pictures of [`decode_into`]
 //! count until it returns). The decode entry points read the cancel flag before every NAL
-//! unit; when it is set the call returns [`Error::Cancelled`].
+//! unit and every macroblock; when it is set the call returns [`Error::Cancelled`].
 //!
 //! ```
 //! use h264::{Error, Limits, Options};
@@ -183,6 +183,13 @@ pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
     Err(Error::NoPicture)
 }
 
+/// The NAL units of an Annex B byte stream, as [`Decoder::push_nal`] takes them: without start
+/// code and trailing zeros, empty ones skipped. Bytes before the first start code are ignored.
+pub fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut units = nal::annexb(stream);
+    std::iter::from_fn(move || units.next_unit())
+}
+
 /// A streaming decoder: NAL units in decoding order in, pictures in output order out, so a
 /// long video can be decoded one picture at a time. [`decode_into`] is this decoder run over a
 /// whole Annex B stream.
@@ -209,7 +216,7 @@ impl Decoder {
 
     /// Decodes one NAL unit: the bytes from the NAL header on, without a start code or length
     /// prefix, still escaped (emulation prevention bytes in place). The cancel flag is read
-    /// first.
+    /// first and before every macroblock.
     ///
     /// # Errors
     ///
@@ -221,7 +228,19 @@ impl Decoder {
             return Err(Error::Cancelled);
         }
         let nal = nal::header(nal)?;
-        self.inner.push_nal(&nal)
+        self.inner.push_nal(&nal, cancel)
+    }
+
+    /// Drops the picture being decoded, if any, for a caller that gives up on it after an
+    /// error instead of having [`Decoder::flush`] finish it.
+    pub fn drop_picture(&mut self) {
+        self.inner.drop_picture();
+    }
+
+    /// The most bytes booked against `max_alloc` at once since [`Decoder::new`], the fixed
+    /// reserve included.
+    pub fn peak_alloc(&self) -> usize {
+        self.inner.peak_alloc()
     }
 
     /// The next picture in output order, when one is ready.
@@ -245,7 +264,7 @@ impl Decoder {
 /// picture being decoded is dropped.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels` and `max_pictures`.
-/// The cancel flag is read before every NAL unit.
+/// The cancel flag is read before every NAL unit and every macroblock.
 ///
 /// # Errors
 ///
@@ -285,7 +304,7 @@ fn feed(dec: &mut decoder::Decoder, stream: &[u8], cancel: &AtomicBool) -> Resul
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        dec.push_nal(&nal?)?;
+        dec.push_nal(&nal?, cancel)?;
     }
     Ok(())
 }

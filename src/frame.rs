@@ -353,7 +353,9 @@ impl Frame {
     ) -> Result<(Picture, Held)> {
         let [left, _, top, _] = crop;
         let luma = info.width as usize * info.height as usize;
-        let held = ledger.charge(luma + luma / 2 + size_of::<Picture>())?;
+        // The samples, the three plane records and the entry in the output queue.
+        let records = size_of::<(Picture, Held)>() + 3 * size_of::<Plane>();
+        let held = ledger.charge(luma + luma / 2 + records)?;
         let mut planes = Vec::with_capacity(3);
         for (c, (src, stride)) in self.planes.iter().zip(self.stride).enumerate() {
             let sub = if c == 0 { 1 } else { 2 };

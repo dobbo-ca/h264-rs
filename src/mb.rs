@@ -33,6 +33,7 @@ use crate::ps::Pps;
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8, ListScale, ListScale8};
 use crate::weight;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the macroblock layer needs from its slice and picture.
 pub(crate) struct SliceCtx<'a> {
@@ -78,19 +79,28 @@ pub(crate) struct SliceCtx<'a> {
 /// value out of range (mb_type > 25 in I, > 30 in P or > 48 in B slices, sub_mb_type > 3 (B: 12),
 /// ref_idx_lX above num_ref_idx_active - 1 or naming no picture, coded_block_pattern > 47,
 /// mb_qp_delta out of the range -26..=25, intra mode needing unavailable samples), truncated
-/// data; whatever [`crate::cavlc`] and [`crate::intra`] return.
-pub(crate) fn decode_slice(r: &mut BitReader<'_>, s: &SliceCtx<'_>, f: &mut Frame) -> Result<()> {
+/// data; whatever [`crate::cavlc`] and [`crate::intra`] return. `cancel` is read before every
+/// macroblock ([`Error::Cancelled`]).
+pub(crate) fn decode_slice(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut qp = u8::try_from(s.header.slice_qp)
         .ok()
         .filter(|&q| q <= 51)
         .ok_or(Error::InvalidData("slice QP"))?;
     if s.pps.cabac {
-        return decode_slice_cabac(r, s, f, qp);
+        return decode_slice_cabac(r, s, f, qp, cancel);
     }
     let mut addr = s.header.first_mb_in_slice as usize;
     let stop = r.stop_bit().unwrap_or(0);
     let inter = s.header.slice_type != SliceType::I;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         if inter {
             // mb_skip_run (7.3.4): that many P_Skip or B_Skip macroblocks, then more data or
             // the end.
@@ -100,6 +110,9 @@ pub(crate) fn decode_slice(r: &mut BitReader<'_>, s: &SliceCtx<'_>, f: &mut Fram
                 .filter(|&e| e <= f.mbs.len())
                 .ok_or(Error::InvalidData("mb_skip_run"))?;
             while addr < end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
                 skip_mb(s, f, addr, qp)?;
                 addr += 1;
             }
@@ -123,6 +136,7 @@ fn decode_slice_cabac(
     s: &SliceCtx<'_>,
     f: &mut Frame,
     mut qp: u8,
+    cancel: &AtomicBool,
 ) -> Result<()> {
     while !r.pos().is_multiple_of(8) {
         if !r.flag()? {
@@ -135,6 +149,9 @@ fn decode_slice_cabac(
     let mut prev_dqp = false;
     let mut addr = s.header.first_mb_in_slice as usize;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         let (mb_x, mb_y) = mb_pos(f, addr)?;
         let skipped = ty != SliceType::I && {
             let a = f.avail(mb_x, mb_y, -1, 0, s.slice_num).copied();
@@ -1740,7 +1757,32 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut BitReader::new(&bytes), &s, f)
+        decode_slice(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_the_slice() {
+        let pps = crate::ps::parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        let header = p_header(0);
+        let scale = transform::level_scale(&crate::ps::ScalingMatrix {
+            l4: [[16; 16]; 6],
+            l8: [[16; 64]; 2],
+        });
+        let s = SliceCtx {
+            header: &header,
+            pps: &pps,
+            slice_num: 0,
+            scale: &scale,
+            scale8: &[[[0; 64]; 6]; 2],
+            refs: &[],
+            refs_l1: &[],
+            poc: 0,
+            direct_8x8_inference: true,
+        };
+        let mut cur = frame(1, 1);
+        let mut r = BitReader::new(&[0x80]);
+        let got = decode_slice(&mut r, &s, &mut cur, &AtomicBool::new(true));
+        assert_eq!(got, Err(Error::Cancelled));
     }
 
     #[test]
@@ -1927,7 +1969,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut r, &s, f)
+        decode_slice(&mut r, &s, f, &AtomicBool::new(false))
     }
 
     fn bins(e: &mut Encoder, v: &[(usize, bool)]) {
@@ -2125,7 +2167,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference,
         };
-        decode_slice(&mut BitReader::new(&bytes), &s, f)
+        decode_slice(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
     }
 
     fn untouched(_: &mut Pps, _: &mut SliceHeader) {}
@@ -2427,7 +2469,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut r, &s, f)
+        decode_slice(&mut r, &s, f, &AtomicBool::new(false))
     }
 
     #[test]
