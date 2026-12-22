@@ -51,7 +51,11 @@
 //! assert_eq!(r.unwrap_err(), Error::AllocLimit);
 //! ```
 
-#![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+#![deny(
+    unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks
+)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
