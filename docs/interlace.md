@@ -394,7 +394,7 @@ the check that is new in each. A pull request that passes a gate appends it to `
 |---|---|---|
 | 1 | The 73 `corpus.toml` entries; a report column "ffmpeg vs JVT yuv" in `run.sh`; a `base` input for `profile.yml`; correct `parity.md` | `parity.yml` dispatched for all interlace gates: the new column is ok for all 73, before any decoder code |
 | 2 | SPS and slice header fields, crop unit, index and PicNum ranges; `Unsupported` moves to the picture | unit tests on written headers; the 73 streams give `Unsupported`, no panic |
-| 3 | POC pair; field marking in the DPB; `RefPic` parity; field lists | unit tests per clause of 8.2.1, 8.2.4 and 8.2.5; no output change |
+| 3 | POC pair; field marking in the DPB; `RefPic` parity; field lists | unit tests per clause of 8.2.1, 8.2.4 and 8.2.5, with equal field POCs and a long-term first field; no output change |
 | 4 | Field pairs: scratch frame, weaving, output, push tag, 4x4 field scan, field deblocking; I slices; `FI1_Sony_E` as a fuzz seed | **gate i1a**; unit tests for the tag and for both sample layouts; unpaired field test against ffmpeg, with its decision record |
 | 5 | P fields: field references, chroma vector shift; a P field fuzz seed | **gate i1** (appends `i1b`); unit tests of explicit weights in fields |
 | 6 | B fields: both direct modes, implicit weights by field POC | **gate i2**; unit tests of implicit weights in fields |
