@@ -98,20 +98,52 @@ impl<'a> AnnexB<'a> {
 
 /// Splits data made of NAL units, each preceded by a big-endian length of `len_size` bytes
 /// (1, 2 or 4), as in the AVC sample format of ISO/IEC 14496-15.
-#[allow(
-    dead_code,
-    reason = "input of the container entry points, not wired up yet"
-)]
 pub(crate) struct LengthPrefixed<'a> {
     data: &'a [u8],
     len_size: usize,
     done: bool,
 }
 
-#[allow(
-    dead_code,
-    reason = "input of the container entry points, not wired up yet"
-)]
+/// The NAL length size and the parameter set NAL units (header byte included, the SPS then the
+/// PPS) of an `avcC` record.
+pub(crate) struct AvcC<'a> {
+    pub length_size: usize,
+    pub nals: Vec<&'a [u8]>,
+}
+
+/// Parses an AVCDecoderConfigurationRecord (ISO/IEC 14496-15, 5.3.3.1): configurationVersion
+/// (must be 1), three profile and level bytes (skipped), lengthSizeMinusOne, then the SPS and
+/// the PPS, each list a count followed by 2-byte-length NAL units. What follows (the High
+/// profile fields) is not read. The counts bound the list at 31 + 255 entries.
+pub(crate) fn parse_avcc(config: &[u8]) -> Result<AvcC<'_>> {
+    const SHORT: Error = Error::InvalidData("truncated avcC");
+    let [version, _, _, _, len_byte, rest @ ..] = config else {
+        return Err(SHORT);
+    };
+    if *version != 1 {
+        return Err(Error::InvalidData("avcC configurationVersion is not 1"));
+    }
+    let length_size = usize::from(len_byte & 3) + 1;
+    if length_size == 3 {
+        return Err(Error::InvalidData("avcC lengthSizeMinusOne is 2"));
+    }
+    let mut rest = rest;
+    let mut nals = Vec::new();
+    // numOfSequenceParameterSets is 5 bits, numOfPictureParameterSets 8.
+    for mask in [0x1F, 0xFF] {
+        let (&count, tail) = rest.split_first().ok_or(SHORT)?;
+        rest = tail;
+        for _ in 0..count & mask {
+            let (len, tail) = rest.split_first_chunk::<2>().ok_or(SHORT)?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            let (nal, tail) = tail.split_at_checked(len).ok_or(SHORT)?;
+            nals.push(nal);
+            rest = tail;
+        }
+    }
+    Ok(AvcC { length_size, nals })
+}
+
 pub(crate) fn length_prefixed(data: &[u8], len_size: usize) -> LengthPrefixed<'_> {
     LengthPrefixed {
         data,
@@ -291,6 +323,38 @@ mod tests {
             assert_eq!(got[0].kind, 7);
             assert_eq!(got[1].payload, [0xBB]);
         }
+    }
+
+    #[test]
+    fn avcc_records() {
+        for len_size in [1u8, 2, 4] {
+            let record = [
+                1,
+                66,
+                0,
+                40,
+                0xFC | (len_size - 1),
+                0xE1, // one SPS
+                0,
+                2,
+                0x67,
+                0xAA,
+                1, // one PPS
+                0,
+                1,
+                0x68,
+                0xFF, // trailing bytes are not read
+            ];
+            let c = parse_avcc(&record).unwrap();
+            assert_eq!(c.length_size, usize::from(len_size));
+            assert_eq!(c.nals, [&[0x67, 0xAA][..], &[0x68][..]]);
+            // Every truncation before the trailing byte is an error.
+            for n in 0..record.len() - 1 {
+                assert!(parse_avcc(&record[..n]).is_err(), "{n} bytes");
+            }
+        }
+        assert!(parse_avcc(&[1, 66, 0, 40, 0xFE, 0xE0, 0]).is_err()); // length size 3
+        assert!(parse_avcc(&[0, 66, 0, 40, 0xFF, 0xE0, 0]).is_err()); // version
     }
 
     #[test]

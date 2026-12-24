@@ -19,6 +19,13 @@ Scope of milestone 1: progressive frames, 8-bit 4:2:0, profiles 66, 77, 88 and 1
 CABAC. Interlace, FMO/ASO, other chroma formats, other bit depths, SP/SI slices and data
 partitioning give `Error::Unsupported`.
 
+## Input
+
+Annex B streams (`decode`, `decode_into`), single NAL units (`Decoder::push_nal`), or MP4 samples:
+`Decoder::with_avcc` takes the `avcC` record, `push(sample, tag, cancel)` one sample at a time, and
+`pull()` returns each picture in output order with the tag of its sample. `probe_avcc` reads the
+record alone. `push` refuses a picture that its slices do not cover, and SVC and MVC NAL units.
+
 ## Limits
 
 Every call takes a `Limits`. There is no unlimited entry point.

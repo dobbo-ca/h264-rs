@@ -48,16 +48,20 @@ fetch() {
 # stream full range; -pix_fmt yuv420p would rescale it.
 check() {
   "$H264_ORACLE" "$2" > "$w/ours" 2> /dev/null < /dev/null; rc1=$?
+  "$H264_ORACLE" --avcc "$2" > "$w/avcc" 2> /dev/null < /dev/null; rc3=$?
   ffmpeg -nostdin -v error -flags unaligned -i "$2" -fps_mode passthrough \
     -vf 'format=pix_fmts=yuv420p|yuvj420p' -f framemd5 - > "$w/theirs" 2> /dev/null; rc2=$?
   cut -d, -f6 "$w/ours" | tr -d ' ' > "$w/ours.md5"
+  cut -d, -f6 "$w/avcc" | tr -d ' ' > "$w/avcc.md5"
   grep -v '^#' "$w/theirs" | cut -d, -f6 | tr -d ' ' > "$w/theirs.md5"
   ours=$(($(wc -l < "$w/ours.md5"))) theirs=$(($(wc -l < "$w/theirs.md5")))
   result=FAIL
-  if [ $rc1 = 0 ] && [ $rc2 = 0 ] && [ $theirs -gt 0 ] && cmp -s "$w/ours.md5" "$w/theirs.md5"; then
+  if [ $rc1 = 0 ] && [ $rc2 = 0 ] && [ $rc3 = 0 ] && [ $theirs -gt 0 ] &&
+    cmp -s "$w/ours.md5" "$w/theirs.md5" && cmp -s "$w/avcc.md5" "$w/theirs.md5"; then
     result=ok
   fi
   echo "$1: $result, frames ours $ours ffmpeg $theirs, exit ours $rc1 ffmpeg $rc2," \
+    "as MP4 samples exit $rc3 frames $(($(wc -l < "$w/avcc.md5")))," \
     "md5 of md5s ours $(md5sum < "$w/ours.md5" | cut -d' ' -f1)" \
     "ffmpeg $(md5sum < "$w/theirs.md5" | cut -d' ' -f1)"
 }

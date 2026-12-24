@@ -28,7 +28,7 @@ The pool holds at most 17 frames (a DPB of 16 and the picture being decoded).
 
 The fixed reserve covers what the syntax bounds and so is not charged one by one: the lists of a
 slice header, the POC cycle offsets of the sequence parameter sets (255 entries, 32 sets), the
-reference picture lists and the DPB entries.
+reference picture lists, the DPB entries and the NAL unit list of an `avcC` record (286 entries).
 
 Not charged: the input stream (the caller's), the caller's own vector of pictures, spare capacity
 of the output queue and of the `decode_into` vector, and allocator overhead.

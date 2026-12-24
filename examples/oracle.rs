@@ -7,6 +7,8 @@
 //! `--peak` also prints `peak_alloc <bytes>` to stderr at the end. Pictures are taken from the
 //! streaming decoder and written as they come out. After a decode error the pictures decoded
 //! before it are still written and the exit status is 1; bad usage or an unreadable file is 2.
+//! `--avcc` first rewraps the stream as an `avcC` record and MP4 samples and decodes those
+//! (`Decoder::with_avcc` and `push`); the output is the same.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -24,16 +26,18 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let path = args.pop();
     let (mut mode, mut peak, mut bad) = (Mode::Md5, false, false);
+    let mut avcc = false;
     for flag in &args {
         match flag.as_str() {
             "--raw" if mode == Mode::Md5 => mode = Mode::Raw,
             "--frames" if mode == Mode::Md5 => mode = Mode::Frames,
             "--peak" => peak = true,
+            "--avcc" => avcc = true,
             _ => bad = true,
         }
     }
     let Some(path) = path.filter(|_| !bad) else {
-        eprintln!("usage: oracle [--raw | --frames] [--peak] <stream>");
+        eprintln!("usage: oracle [--raw | --frames] [--peak] [--avcc] <stream>");
         return ExitCode::from(2);
     };
     let data = match std::fs::read(&path) {
@@ -44,14 +48,24 @@ fn main() -> ExitCode {
         }
     };
     let (opts, limits) = (h264::Options::default(), h264::Limits::default());
-    let mut dec = match h264::Decoder::new(opts, limits) {
+    let mp4 = avcc.then(|| rewrap(&data));
+    let made = match &mp4 {
+        Some((record, _)) => h264::Decoder::with_avcc(record, &opts, &limits),
+        None => h264::Decoder::new(opts, limits),
+    };
+    let mut dec = match made {
         Ok(d) => d,
         Err(e) => {
             eprintln!("oracle: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let r = run(&mut dec, &data, mode);
+    // What to push: the samples of `rewrap`, else the NAL units of the stream.
+    let units: Box<dyn Iterator<Item = &[u8]> + '_> = match &mp4 {
+        Some((_, samples)) => Box::new(samples.iter().map(Vec::as_slice)),
+        None => Box::new(h264::nal_units(&data)),
+    };
+    let r = run(&mut dec, units, avcc, mode);
     let code = match r {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(e)) => {
@@ -69,15 +83,76 @@ fn main() -> ExitCode {
     code
 }
 
-/// Decodes `data` and writes each picture as it comes out. The outer error is a failed write,
-/// the inner one the decode result, with the same precedence as [`h264::decode_into`].
-fn run(dec: &mut h264::Decoder, data: &[u8], mode: Mode) -> io::Result<Result<(), h264::Error>> {
+/// Rewraps an Annex B stream as an `avcC` record and samples with 4-byte NAL lengths. The
+/// parameter sets before the first slice go into the record (up to the 31 SPS and 255 PPS it
+/// holds); everything else stays in the samples. A sample starts at each slice with
+/// first_mb_in_slice 0, together with the NAL units between it and the slice before.
+fn rewrap(stream: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let (mut sps, mut pps) = (Vec::new(), Vec::new());
+    let (mut samples, mut sample, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
+    let mut sliced = false;
+    for nal in h264::nal_units(stream) {
+        let kind = nal.first().map_or(0, |b| b & 0x1F);
+        if !sliced {
+            match kind {
+                7 if sps.len() < 31 => {
+                    sps.push(nal);
+                    continue;
+                }
+                8 if pps.len() < 255 => {
+                    pps.push(nal);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let slice = matches!(kind, 1 | 5);
+        // first_mb_in_slice is the first ue(v) of the slice header: 0 is a single 1 bit.
+        if slice && sliced && nal.get(1).is_some_and(|b| b & 0x80 != 0) {
+            samples.push(std::mem::take(&mut sample));
+        }
+        waiting.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        waiting.extend_from_slice(nal);
+        if slice {
+            sample.append(&mut waiting);
+            sliced = true;
+        }
+    }
+    sample.append(&mut waiting);
+    samples.push(sample);
+    // Version 1; profile, compatibility and level of the first SPS; 4-byte lengths.
+    let mut record = vec![1];
+    record.extend_from_slice(sps.first().and_then(|s| s.get(1..4)).unwrap_or(&[0; 3]));
+    record.push(0xFF);
+    for (reserved, sets) in [(0xE0, sps), (0, pps)] {
+        record.push(reserved | sets.len() as u8);
+        for set in sets {
+            record.extend_from_slice(&(set.len() as u16).to_be_bytes());
+            record.extend_from_slice(set);
+        }
+    }
+    (record, samples)
+}
+
+/// Decodes `units` (samples when `avcc`, tagged with their index, else NAL units) and writes
+/// each picture as it comes out. The outer error is a failed write, the inner one the decode
+/// result, with the same precedence as [`h264::decode_into`].
+fn run<'a>(
+    dec: &mut h264::Decoder,
+    units: impl Iterator<Item = &'a [u8]>,
+    avcc: bool,
+    mode: Mode,
+) -> io::Result<Result<(), h264::Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     let cancel = AtomicBool::new(false);
     let mut n = 0;
     let mut fed = Ok(());
-    for nal in h264::nal_units(data) {
-        fed = dec.push_nal(nal, &cancel);
+    for (tag, unit) in (0..).zip(units) {
+        fed = if avcc {
+            dec.push(unit, tag, &cancel)
+        } else {
+            dec.push_nal(unit, &cancel)
+        };
         if fed.is_err() {
             dec.drop_picture();
         }

@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [annexb, nal, tiers]
+        target: [annexb, avcc, nal, tiers]
         runner: [ubuntu-24.04]
         # The NEON kernels only run on arm64.
         include:
@@ -72,6 +72,9 @@ jobs:
           if [ "$TARGET" = nal ]; then
             seeds=nal-seeds
             cargo +nightly run --manifest-path tests/fuzz/Cargo.toml --example seeds -- fuzz-seeds "$seeds"
+          elif [ "$TARGET" = avcc ]; then
+            seeds=avcc-seeds
+            cargo +nightly run --manifest-path tests/fuzz/Cargo.toml --example seeds -- --avcc fuzz-seeds "$seeds"
           fi
           mkdir -p "tests/fuzz/corpus/$TARGET"
           cargo +nightly fuzz run --fuzz-dir tests/fuzz "$TARGET" "tests/fuzz/corpus/$TARGET" "$seeds" -- \

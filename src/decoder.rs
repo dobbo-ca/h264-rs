@@ -10,7 +10,7 @@
 use crate::bits::BitReader;
 use crate::dpb::{Decoded, Dpb, OutQueue};
 use crate::error::{Error, Result};
-use crate::frame::Frame;
+use crate::frame::{Frame, MbKind};
 use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
 use crate::poc::PocState;
@@ -19,7 +19,7 @@ use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
 use crate::{Info, Limits, Options, Picture, deblock, mb, reflist};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The slice header fields that 7.4.1.2.4 compares to find the first slice of a new picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +88,8 @@ pub(crate) struct Decoder {
     count: usize,
     /// Pictures in output order, until [`Decoder::pop_output`] takes them.
     out: OutQueue,
+    /// The tag of the [`Decoder::push_data`] in progress; None between calls.
+    tag: Option<u64>,
 }
 
 impl Decoder {
@@ -108,7 +110,39 @@ impl Decoder {
             cur: None,
             count: 0,
             out: OutQueue::new(),
+            tag: None,
         })
+    }
+
+    /// Decodes the NAL units of whole access units ([`crate::Decoder::push`]) and finishes the
+    /// last picture. Unlike [`Decoder::push_nal`] it refuses a picture that its slices do not
+    /// cover and the NAL units of pictures this decoder would ignore, and it stops at the first
+    /// error, which drops the picture under construction.
+    pub(crate) fn push_data<'a>(
+        &mut self,
+        mut nals: impl Iterator<Item = Result<Nal<'a>>>,
+        tag: u64,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.tag = Some(tag);
+        let r = nals
+            .try_for_each(|nal| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                let nal = nal?;
+                // 14, 15 and 20: SVC and MVC; 19: auxiliary picture; 21: 3D-AVC.
+                if matches!(nal.kind, 14 | 15 | 19..=21) {
+                    return Err(Error::Unsupported("SVC, MVC or auxiliary picture"));
+                }
+                self.push_nal(&nal, cancel)
+            })
+            .and_then(|()| self.finish_picture());
+        if r.is_err() {
+            self.drop_picture();
+        }
+        self.tag = None;
+        r
     }
 
     /// Decodes one NAL unit. After an error in this NAL's own work the picture under
@@ -129,7 +163,7 @@ impl Decoder {
     }
 
     /// The next picture in output order, with its ledger charge.
-    pub(crate) fn pop_output(&mut self) -> Option<(Picture, Held)> {
+    pub(crate) fn pop_output(&mut self) -> Option<(Picture, Held, u64)> {
         self.out.pop_front()
     }
 
@@ -273,6 +307,10 @@ impl Decoder {
         let Some(mut cur) = self.cur.take() else {
             return Ok(());
         };
+        if self.tag.is_some() && cur.frame.mbs.iter().any(|m| m.kind == MbKind::NotDecoded) {
+            return Err(Error::InvalidData("picture not covered by its slices"));
+        }
+        cur.frame.tag = self.tag.unwrap_or(0);
         cur.frame.zero_undecoded();
         if self.options.deblocking {
             deblock::deblock_frame(&mut cur.frame);
@@ -605,6 +643,146 @@ mod tests {
         let [sps, _] = param_sets(false);
         let r = api().push_nal(&sps, &AtomicBool::new(true));
         assert_eq!(r, Err(Error::Cancelled));
+    }
+
+    /// An `avcC` record with lengths of `len_size` bytes around one SPS and one PPS.
+    fn avcc(len_size: usize, [sps, pps]: &[Vec<u8>; 2]) -> Vec<u8> {
+        let mut v = vec![1, 0, 0, 0, 0xFC | (len_size as u8 - 1), 0xE1];
+        v.extend((sps.len() as u16).to_be_bytes());
+        v.extend_from_slice(sps);
+        v.push(1);
+        v.extend((pps.len() as u16).to_be_bytes());
+        v.extend_from_slice(pps);
+        v
+    }
+
+    /// An MP4 sample: each NAL unit behind its length of `len_size` bytes.
+    fn sample(len_size: usize, nals: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for n in nals {
+            v.extend_from_slice(&(n.len() as u32).to_be_bytes()[4 - len_size..]);
+            v.extend_from_slice(n);
+        }
+        v
+    }
+
+    fn mp4(len_size: usize, sets: &[Vec<u8>; 2]) -> Api {
+        let record = avcc(len_size, sets);
+        Api::with_avcc(&record, &Options::default(), &Limits::default()).unwrap()
+    }
+
+    fn pull_all(dec: &mut Api) -> Vec<(u64, i32)> {
+        std::iter::from_fn(|| dec.pull())
+            .map(|(tag, p)| (tag, p.poc))
+            .collect()
+    }
+
+    #[test]
+    fn tags_follow_mp4_samples_through_reordering() {
+        let sets = param_sets_for(77, (1, 1), false);
+        let pictures = [
+            idr(1),
+            p_pic(1, 8, 2, 1, false),
+            b_pic(2, 4, 0, false, false),
+            b_pic(2, 2, 0, false, false),
+        ];
+        let cancel = AtomicBool::new(false);
+        for len_size in [1, 2, 4] {
+            let mut dec = mp4(len_size, &sets);
+            let mut got = Vec::new();
+            for (tag, nal) in (10..).zip(&pictures) {
+                let data = sample(len_size, std::slice::from_ref(nal));
+                dec.push(&data, tag, &cancel).unwrap();
+                got.extend(pull_all(&mut dec));
+            }
+            dec.flush().unwrap();
+            got.extend(pull_all(&mut dec));
+            assert_eq!(
+                got,
+                [(10, 0), (13, 2), (12, 4), (11, 8)],
+                "length size {len_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_push_refuses_a_picture_that_its_slices_do_not_cover() {
+        let sets = param_sets_for(77, (3, 1), false);
+        let slices = |first_mbs: &[u32]| -> Vec<u8> {
+            let nals: Vec<_> = first_mbs.iter().map(|&m| mixed_slice(7, m)).collect();
+            sample(4, &nals)
+        };
+        let cancel = AtomicBool::new(false);
+        let short = Err(Error::InvalidData("picture not covered by its slices"));
+        let mut dec = mp4(4, &sets);
+        dec.push(&sample(4, &[idr_mbs(1, 3)]), 0, &cancel).unwrap();
+        // The first, a middle and the last slice lost.
+        for kept in [[1, 2], [0, 2], [0, 1]] {
+            assert_eq!(dec.push(&slices(&kept), 1, &cancel), short);
+        }
+        dec.push(&slices(&[0, 1, 2]), 2, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(0, 0), (2, 4)]);
+
+        // push_nal keeps filling a missing macroblock.
+        let mut dec = api();
+        let mut nals = sets.to_vec();
+        nals.extend([idr_mbs(1, 3), mixed_slice(7, 0), mixed_slice(7, 2)]);
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0, 4]);
+    }
+
+    #[test]
+    fn truncated_records_and_samples_are_errors() {
+        let sets = param_sets(false);
+        let record = avcc(2, &sets);
+        let info = crate::probe_avcc(&record, &Limits::default()).unwrap();
+        assert_eq!((info.width, info.height), (16, 16));
+        for n in 0..record.len() {
+            let r = Api::with_avcc(&record[..n], &Options::default(), &Limits::default());
+            assert!(r.is_err(), "{n} bytes");
+        }
+        let cancel = AtomicBool::new(false);
+        let mut dec = mp4(2, &sets);
+        let whole = sample(2, &[idr(1)]);
+        for n in 1..whole.len() {
+            assert!(dec.push(&whole[..n], 0, &cancel).is_err(), "{n} bytes");
+        }
+        // Decoding goes on.
+        dec.push(&whole, 1, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_push_refuses_svc_and_mvc_nal_units_and_reads_the_cancel_flag() {
+        let sets = param_sets(false);
+        let cancel = AtomicBool::new(false);
+        let unsupported = Err(Error::Unsupported("SVC, MVC or auxiliary picture"));
+        for kind in [14, 15, 19, 20, 21] {
+            let mut dec = mp4(4, &sets);
+            let data = sample(4, &[idr(1), vec![kind, 0x80]]);
+            assert_eq!(dec.push(&data, 0, &cancel), unsupported);
+            // push_nal keeps ignoring them.
+            assert_eq!(dec.push_nal(&[kind, 0x80], &cancel), Ok(()));
+        }
+        let data = sample(4, &[idr(1)]);
+        let r = mp4(4, &sets).push(&data, 0, &AtomicBool::new(true));
+        assert_eq!(r, Err(Error::Cancelled));
+    }
+
+    #[test]
+    fn a_decoder_of_new_pushes_annex_b_access_units() {
+        let [sps, pps] = param_sets(false);
+        let unit: Vec<u8> = [sps, pps, idr(1)]
+            .iter()
+            .flat_map(|n| [&[0, 0, 1][..], n].concat())
+            .collect();
+        let mut dec = api();
+        dec.push(&unit, 5, &AtomicBool::new(false)).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(5, 0)]);
     }
 
     #[test]

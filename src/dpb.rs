@@ -24,8 +24,9 @@ use std::sync::Arc;
 /// The most frames the pool holds: the largest DPB (16) and the picture being decoded.
 const MAX_SLOTS: u8 = 17;
 
-/// Pictures in output order, each with its ledger charge (released when the caller drops it).
-pub(crate) type OutQueue = VecDeque<(Picture, Held)>;
+/// Pictures in output order, each with its ledger charge (released when the caller drops it)
+/// and its [`Frame::tag`].
+pub(crate) type OutQueue = VecDeque<(Picture, Held, u64)>;
 
 /// The reference marking of a frame (8.2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,11 +572,11 @@ pub(crate) mod tests {
     }
 
     fn pocs(out: &OutQueue) -> Vec<i32> {
-        out.iter().map(|(p, _)| p.poc).collect()
+        out.iter().map(|(p, ..)| p.poc).collect()
     }
 
     fn markers(out: &OutQueue) -> Vec<u8> {
-        out.iter().map(|(p, _)| p.planes[0].data[0]).collect()
+        out.iter().map(|(p, ..)| p.planes[0].data[0]).collect()
     }
 
     /// (frame_num, marking) of every entry.
