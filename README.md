@@ -34,3 +34,10 @@ Every call takes a `Limits`. There is no unlimited entry point.
 ## License
 
 Apache-2.0; see `LICENSE` and `NOTICE`.
+
+## Patents and use
+
+H.264 (AVC) is covered by third-party patents. The Apache-2.0 licence of this code grants no rights
+under patents held by others. Anyone who uses or distributes this code, commercially in particular,
+is responsible for getting the licences they need. The author's own use is personal and
+non-commercial. This notice does not change the terms of the Apache-2.0 licence.
