@@ -24,9 +24,31 @@
 //! | `max_pictures` | 1 048 576 (`1 << 20`) | decoded pictures per decoder | [`Error::PictureLimit`] |
 //!
 //! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
-//! [`Decoder`] with [`Decoder::next_picture`] is released then; pictures of [`decode_into`]
-//! count until it returns). The decode entry points read the cancel flag before every NAL
-//! unit and every macroblock; when it is set the call returns [`Error::Cancelled`].
+//! [`Decoder`] with [`Decoder::pull`] or [`Decoder::next_picture`] is released then; pictures
+//! of [`decode_into`] count until it returns). The decode entry points read the cancel flag
+//! before every NAL unit and every macroblock; when it is set the call returns
+//! [`Error::Cancelled`].
+//!
+//! # MP4 samples
+//!
+//! [`Decoder::with_avcc`] takes the `avcC` record, [`Decoder::push`] one sample at a time with
+//! a tag, and [`Decoder::pull`] gives the pictures in output order, each with the tag of its
+//! sample.
+//!
+//! ```
+//! use h264::{Decoder, Limits, Options};
+//! use std::sync::atomic::AtomicBool;
+//!
+//! let cancel = AtomicBool::new(false);
+//! let mut d = Decoder::new(Options::default(), Limits::default()).unwrap();
+//! d.push(&[], 7, &cancel).unwrap();
+//! while let Some((tag, picture)) = d.pull() {
+//!     println!("sample {tag}: picture {}", picture.poc);
+//! }
+//! // The end of the stream: the pictures still waiting come out.
+//! d.flush().unwrap();
+//! assert!(d.pull().is_none());
+//! ```
 //!
 //! ```
 //! use h264::{Error, Limits, Options};
@@ -184,9 +206,28 @@ pub struct Picture {
 /// [`Error::NoPicture`] when the stream has no SPS; [`Error::InvalidData`],
 /// [`Error::Unsupported`], the limit errors and [`Error::OutOfMemory`].
 pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info> {
+    probe_nals(nal::annexb(stream), limits)
+}
+
+/// Like [`probe`] for the parameter sets of an `avcC` record.
+///
+/// Limits enforced and errors: those of [`probe`].
+///
+/// # Errors
+///
+/// Those of [`probe`].
+pub fn probe_avcc(config: &[u8], limits: &Limits) -> Result<Info> {
+    let avcc = nal::parse_avcc(config)?;
+    probe_nals(avcc.nals.iter().copied().map(nal::header), limits)
+}
+
+fn probe_nals<'a>(
+    nals: impl Iterator<Item = Result<nal::Nal<'a>>>,
+    limits: &Limits,
+) -> Result<Info> {
     let ledger = Arc::new(Ledger::default());
     ledger.reset(limits.max_alloc)?;
-    for nal in nal::annexb(stream) {
+    for nal in nals {
         let nal = nal?;
         if nal.kind == 7 {
             let (_held, rbsp) = nal::unescape(nal.payload, &ledger)?;
@@ -207,12 +248,17 @@ pub fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// long video can be decoded one picture at a time. [`decode_into`] is this decoder run over a
 /// whole Annex B stream.
 ///
+/// Input is one NAL unit at a time ([`Decoder::push_nal`]) or whole access units
+/// ([`Decoder::push`]: Annex B, or MP4 samples with [`Decoder::with_avcc`]).
+///
 /// Limits apply to the decoder's whole life: `max_alloc` caps its working memory (parameter
 /// sets, the frames of the decoded picture buffer, pictures waiting to be taken), and
-/// `max_pictures` the pictures it decodes. A picture returned by [`Decoder::next_picture`]
-/// no longer counts against `max_alloc`.
+/// `max_pictures` the pictures it decodes. A picture returned by [`Decoder::pull`] or
+/// [`Decoder::next_picture`] no longer counts against `max_alloc`.
 pub struct Decoder {
     inner: decoder::Decoder,
+    /// None: Annex B; else the NAL length size of the `avcC` record.
+    len_size: Option<usize>,
 }
 
 impl Decoder {
@@ -224,7 +270,30 @@ impl Decoder {
     pub fn new(options: Options, limits: Limits) -> Result<Self> {
         Ok(Self {
             inner: decoder::Decoder::new(&options, &limits)?,
+            len_size: None,
         })
+    }
+
+    /// A decoder for MP4 samples: `config` is the `avcC` box payload, whose parameter sets are
+    /// read now; every [`Decoder::push`] then holds NAL units with the record's length size.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidData`] for a bad record or a bad parameter set in it,
+    /// [`Error::Unsupported`], the limit errors and [`Error::OutOfMemory`].
+    pub fn with_avcc(config: &[u8], options: &Options, limits: &Limits) -> Result<Self> {
+        let avcc = nal::parse_avcc(config)?;
+        let mut dec = Self::new(*options, *limits)?;
+        // No cancel flag to take: parameter sets only, no picture is decoded here.
+        let never = AtomicBool::new(false);
+        for &unit in &avcc.nals {
+            let unit = nal::header(unit)?;
+            if matches!(unit.kind, 7 | 8) {
+                dec.inner.push_nal(&unit, &never)?;
+            }
+        }
+        dec.len_size = Some(avcc.length_size);
+        Ok(dec)
     }
 
     /// Decodes one NAL unit: the bytes from the NAL header on, without a start code or length
@@ -256,9 +325,42 @@ impl Decoder {
         self.inner.peak_alloc()
     }
 
-    /// The next picture in output order, when one is ready.
+    /// Decodes `data`: one or more whole access units (an MP4 sample is one), Annex B for a
+    /// decoder of [`Decoder::new`], length-prefixed for one of [`Decoder::with_avcc`]. `tag` (a
+    /// sample index or a timestamp) comes back from [`Decoder::pull`] with every picture these
+    /// access units produce, in output order. The last picture of `data` is complete when the
+    /// call returns. The cancel flag is read before every NAL unit and every macroblock.
+    ///
+    /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
+    /// such a picture is [`Error::InvalidData`] (so is a picture split over two calls, and a
+    /// CAVLC slice read past its rbsp_stop_one_bit), and a NAL unit of SVC, MVC, 3D-AVC or an
+    /// auxiliary picture is [`Error::Unsupported`].
+    ///
+    /// A failing push drops the picture it fails on and reads no further NAL unit of `data`.
+    /// The pictures finished before it and the parameter sets stay, and the next push goes on;
+    /// later pictures that referred to the dropped one may be wrong until the next IDR picture.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`decode_into`] except [`Error::NoPicture`]: a push with no picture is `Ok`.
+    pub fn push(&mut self, data: &[u8], tag: u64, cancel: &AtomicBool) -> Result<()> {
+        match self.len_size {
+            None => self.inner.push_data(nal::annexb(data), tag, cancel),
+            Some(n) => self
+                .inner
+                .push_data(nal::length_prefixed(data, n), tag, cancel),
+        }
+    }
+
+    /// The next picture in output order, when one is ready, with the tag of the
+    /// [`Decoder::push`] that decoded it (0 for pictures of [`Decoder::push_nal`]).
+    pub fn pull(&mut self) -> Option<(u64, Picture)> {
+        self.inner.pop_output().map(|(pic, _held, tag)| (tag, pic))
+    }
+
+    /// The next picture in output order, when one is ready: [`Decoder::pull`] without the tag.
     pub fn next_picture(&mut self) -> Option<Picture> {
-        self.inner.pop_output().map(|(pic, _held)| pic)
+        self.pull().map(|(_, pic)| pic)
     }
 
     /// Ends the stream: finishes the last picture and makes every picture still held for
@@ -298,7 +400,7 @@ pub fn decode_into(
         dec.drop_picture();
     }
     let flushed = dec.flush();
-    while let Some((pic, held)) = dec.pop_output() {
+    while let Some((pic, held, _)) = dec.pop_output() {
         // The output counts against max_alloc until the call returns, as before M1b.
         held.keep();
         out.push(pic);

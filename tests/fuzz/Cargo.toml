@@ -34,3 +34,10 @@ path = "fuzz_targets/tiers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "avcc"
+path = "fuzz_targets/avcc.rs"
+test = false
+doc = false
+bench = false

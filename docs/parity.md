@@ -26,6 +26,11 @@ locally and nothing here ships.
 (`0, pts, pts, 1, size, md5`); only the md5 column is compared. `oracle --raw <bitstream>` writes
 the decoded pictures as raw yuv420p to stdout.
 
+`oracle --avcc <bitstream>` (with or without `--raw`) rewraps the stream as an `avcC` record and
+MP4 samples, a new sample at each slice with `first_mb_in_slice` 0, and decodes those with
+`Decoder::with_avcc` and `push`. `run.sh` and the phone clip scripts hold its output to the same
+md5s.
+
 ## The two oracles
 
 1. **ffmpeg** (installed from the Ubuntu archive in CI): `ffmpeg -flags unaligned -i <bitstream> -f framemd5
@@ -38,7 +43,8 @@ the decoded pictures as raw yuv420p to stdout.
    repeats fields and frames as the picture timing SEI asks. For `CVFC1_Sony_C` it is the cropped
    `_nogray.yuv`, because the plain yuv is not cropped.
 
-A stream passes when both match. `summary.md` lists each stream with `ok` or `FAIL` for both.
+A stream passes when both match, as Annex B and as MP4 samples. `summary.md` lists each stream
+with `ok` or `FAIL` for the two oracles and for the MP4 samples.
 
 ## Gates
 

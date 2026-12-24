@@ -280,6 +280,9 @@ pub(crate) struct Frame {
     pub stride: [usize; 3],
     /// One record per macroblock, by CurrMbAddr.
     pub mbs: Vec<MbInfo>,
+    /// The caller's tag of the access unit that decoded the picture ([`crate::Decoder::push`]),
+    /// 0 for NAL units pushed one by one.
+    pub tag: u64,
     _held: Held,
 }
 
@@ -308,6 +311,7 @@ impl Frame {
             planes: [filled(luma, 0)?, filled(chroma, 0)?, filled(chroma, 0)?],
             stride: [16 * w, 8 * w, 8 * w],
             mbs: filled(n, MbInfo::default())?,
+            tag: 0,
             _held: held,
         })
     }
@@ -372,11 +376,11 @@ impl Frame {
         crop: [u32; 4],
         poc: i32,
         ledger: &Arc<Ledger>,
-    ) -> Result<(Picture, Held)> {
+    ) -> Result<(Picture, Held, u64)> {
         let [left, _, top, _] = crop;
         let luma = info.width as usize * info.height as usize;
         // The samples, the three plane records and the entry in the output queue.
-        let records = size_of::<(Picture, Held)>() + 3 * size_of::<Plane>();
+        let records = size_of::<(Picture, Held, u64)>() + 3 * size_of::<Plane>();
         let held = ledger.charge(luma + luma / 2 + records)?;
         let mut planes = Vec::with_capacity(3);
         for (c, (src, stride)) in self.planes.iter().zip(self.stride).enumerate() {
@@ -406,7 +410,7 @@ impl Frame {
             planes,
             poc,
         };
-        Ok((pic, held))
+        Ok((pic, held, self.tag))
     }
 }
 
@@ -452,7 +456,7 @@ mod tests {
             chroma_format_idc: 1,
             bit_depth: 8,
         };
-        let (p, _held) = f.output(&info, [2, 4, 2, 0], 7, &l).unwrap();
+        let (p, ..) = f.output(&info, [2, 4, 2, 0], 7, &l).unwrap();
         assert_eq!(p.poc, 7);
         assert_eq!((p.planes[0].width, p.planes[0].height), (26, 14));
         assert_eq!(p.planes[0].data.len(), 26 * 14);
