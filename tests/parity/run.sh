@@ -5,6 +5,7 @@
 #   1. its framemd5 md5 column with ffmpeg's framemd5 of the same bitstream, and
 #   2. the md5 of its raw yuv420p output (--raw) with the md5 of the JVT reference yuv,
 # and both again for the stream rewrapped as an avcC record and MP4 samples (--avcc).
+# It also compares the two oracles, ffmpeg's frames with the JVT yuv (report only).
 # Writes <report-dir>/summary.md, <report-dir>/diff/<stream>.txt (capped) and <report-dir>/status
 # (1 if any requested stream fails, else 0). Prints only stream names, md5s and counts. CI only.
 set -u
@@ -17,8 +18,8 @@ mkdir -p "$rep/diff" "$rep/w"
 w=$rep/w
 fail=0 n=0
 {
-  echo "| stream | gate | vs ffmpeg | vs JVT yuv | as MP4 samples | notes |"
-  echo "|---|---|---|---|---|---|"
+  echo "| stream | gate | vs ffmpeg | vs JVT yuv | as MP4 samples | ffmpeg vs JVT yuv | notes |"
+  echo "|---|---|---|---|---|---|---|"
 } > "$rep/summary.md"
 awk -F' = ' -v OFS='\t' '
   function emit() { if (p != "") print p, g, b, y, t; p = g = b = y = t = "" }
@@ -38,7 +39,19 @@ while IFS=$tab read -r path gate bit yuv note; do
   "$H264_ORACLE" --raw "$b" > "$w/ours.yuv" < /dev/null 2> /dev/null; rc2=$?
   cut -d, -f6 "$w/ours.framemd5" | tr -d ' ' > "$w/ours.md5s"
   # ffmpeg.
-  ffmpeg -nostdin -v error -flags unaligned -i "$b" -f framemd5 -pix_fmt yuv420p - 2> /dev/null | grep -v '^#' | cut -d, -f6 | tr -d ' ' > "$w/ff.md5s"
+  ffmpeg -nostdin -v error -flags unaligned -i "$b" -f framemd5 -pix_fmt yuv420p - 2> /dev/null | grep -v '^#' > "$w/ff.framemd5"
+  cut -d, -f6 "$w/ff.framemd5" | tr -d ' ' > "$w/ff.md5s"
+  # ffmpeg against the JVT yuv, cut into frames of ffmpeg's frame size.
+  size=$(head -n 1 "$w/ff.framemd5" | cut -d, -f5 | tr -d ' ')
+  : > "$w/jvt.md5s"
+  [ -z "$size" ] || split -b "$size" --filter=md5sum "$y" | cut -d' ' -f1 > "$w/jvt.md5s"
+  if [ -s "$w/ff.md5s" ] && cmp -s "$w/ff.md5s" "$w/jvt.md5s"; then
+    fj=ok
+  else
+    fj=FAIL
+    notes="$notes frames ffmpeg $(wc -l < "$w/ff.md5s") jvt $(wc -l < "$w/jvt.md5s");"
+    diff "$w/ff.md5s" "$w/jvt.md5s" | head -n 40 > "$rep/diff/$name.ffmpeg-jvt.txt"
+  fi
   if [ "$rc1" = 0 ] && [ -s "$w/ff.md5s" ] && cmp -s "$w/ours.md5s" "$w/ff.md5s"; then
     ffr=ok
   else
@@ -66,8 +79,8 @@ while IFS=$tab read -r path gate bit yuv note; do
     notes="$notes avcc exit $rc3 $rc4, frames $(wc -l < "$w/avcc.md5s") $(head -n 1 "$w/avcc.err");"
   fi
   [ "$ffr" = ok ] && [ "$jr" = ok ] && [ "$mr" = ok ] || fail=1
-  echo "| $name | $gate | $ffr | $jr | $mr | $notes |" >> "$rep/summary.md"
-  echo "$name $gate ffmpeg=$ffr jvt=$jr avcc=$mr"
+  echo "| $name | $gate | $ffr | $jr | $mr | $fj | $notes |" >> "$rep/summary.md"
+  echo "$name $gate ffmpeg=$ffr jvt=$jr avcc=$mr ffmpeg-vs-jvt=$fj"
 done < "$w/list.tsv"
 rm -rf "$w"
 echo "streams: $n, status: $fail"

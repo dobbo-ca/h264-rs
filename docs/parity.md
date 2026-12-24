@@ -6,9 +6,9 @@ locally and nothing here ships.
 
 ## Pieces
 
-- `tests/parity/corpus.toml`: one `[[file]]` per conformance zip (100 progressive, 8-bit 4:2:0
-  streams): `path`, `url`, `size`, `sha256`, `gate` (`m1a` .. `m1e`), `bitstream` and `yuv` (member
-  names inside the zip) and an optional `note`.
+- `tests/parity/corpus.toml`: one `[[file]]` per conformance zip (173 8-bit 4:2:0 streams: 100
+  progressive and 73 interlaced): `path`, `url`, `size`, `sha256`, `gate` (`m1a` .. `m1e`, `i1a` ..
+  `i9`), `bitstream` and `yuv` (member names inside the zip) and an optional `note`.
 - `tests/parity/gates`: one line, the gates the job runs (for example `m1a`). Each milestone PR
   moves it. A manual run can override it with the `gates` input.
 - `tests/parity/fetch.sh <cache-dir> [gates]`: downloads the zips of the gates (browser user
@@ -46,6 +46,10 @@ md5s.
 A stream passes when both match, as Annex B and as MP4 samples. `summary.md` lists each stream
 with `ok` or `FAIL` for the two oracles and for the MP4 samples.
 
+The column `ffmpeg vs JVT yuv` compares the oracles with each other, without our decoder: the
+reference yuv, cut into frames of ffmpeg's frame size, must give ffmpeg's md5 sequence. It is a
+report only and does not change the status. Where the two disagree, the JVT yuv wins.
+
 ## Gates
 
 - `m1a`: Baseline CAVLC basics (BA, NL, SVA, PCM streams).
@@ -54,23 +58,38 @@ with `ok` or `FAIL` for the two oracles and for the MP4 samples.
 - `m1c`: Main profile CABAC, I and P.
 - `m1d`: Main profile B pictures, weighted prediction, multi-frame motion and the large motion
   streams.
-- `m1e`: every FRExt stream (High profile, 8x8 transform, scaling lists).
+- `m1e`: every progressive FRExt stream (High profile, 8x8 transform, scaling lists).
+- `i1a`, `i1b` (together gate i1): field pictures, I and P, CAVLC.
+- `i2`: B field pictures, CAVLC.
+- `i3`: CABAC field pictures.
+- `i4`: High profile field pictures.
+- `i5`: frames and field pairs in one stream.
+- `i6a`, `i6b` (together gate i6): MBAFF frames, CAVLC.
+- `i7`: MBAFF frames, CABAC.
+- `i8`: High profile MBAFF frames.
+- `i9`: field pairs and MBAFF frames in one stream.
 
-The two big zips, `MV1_BRCM_D` (264 MB, mostly a trace file) and `FRExt_MMCO4_Sony_B` (90 MB), are
-cached between runs with `actions/cache`, keyed on the hash of `corpus.toml`.
+The streams of each interlaced gate are listed in `interlace.md` section 1. A gate joins
+`tests/parity/gates` in the pull request that passes it.
+
+The interlaced zips are 1.1 GB together. All zips, among them the two big ones `MV1_BRCM_D`
+(264 MB, mostly a trace file) and `FRExt_MMCO4_Sony_B` (90 MB), are cached between runs with
+`actions/cache`, keyed on the hash of `corpus.toml` and the gates.
 
 ## Recon notes: where the sources disagree
 
 The corpus was chosen from the ITU listing of 242 zips (135 AVCv1, 69 FRExt, 38 Professional
-profiles). The criteria: frame-only coding, no field pictures, no MBAFF, no PAFF, 8-bit, 4:2:0,
-and no FMO, ASO, redundant slices, SP/SI or data partitioning. All Professional-profile zips are
-out (10/14-bit or 4:2:2/4:4:4). For each stream the recon read the H.264.1 text, the readme in the
-zip and the start of the decoder trace. Where they disagree, the trace was trusted over the readme
-and the spec:
+profiles). The criteria: 8-bit, 4:2:0, and no FMO, ASO, redundant slices, SP/SI or data
+partitioning; the progressive set takes frame-only coding, the interlaced set field pictures and
+MBAFF frames. All Professional-profile zips are out (10/14-bit or 4:2:2/4:4:4). For each stream the
+recon read the H.264.1 text, the readme in the zip and the start of the decoder trace. Where they
+disagree, the trace was trusted over the readme and the spec. For the interlaced streams the SPS,
+PPS and slice headers were parsed later, and they win (`interlace.md` section 1 lists those cases).
 
 - `HPCVFL_BRCM_A`, `HPCVFLNL_BRCM_A`: the readme says frame coded; the trace and the spec say
-  field pictures. Treated as field, so excluded.
-- `CVMP_MOT_FRM_L31_B`: the spec says MBAFF, the readme says frame, there is no trace. Excluded.
+  field pictures. In gate i4.
+- `CVMP_MOT_FRM_L31_B`: the spec says MBAFF, the readme says frame; the slice headers show only
+  field pictures. In gate i2.
 - `LS_SVA_D`: trace POC type 1; spec and readme say 0.
 - `CABA3_TOSHIBA_E`: trace POC type 2; spec says 0.
 - `CAQP1_Sony_B`: trace POC type 0; spec says 1.
@@ -85,7 +104,7 @@ Not checked by the recon: the MVC and SVC folders (out of scope); the Thomson 4:
 Sejong readmes (excluded as 4:4:4); trace heads cover only the first pictures, so weighted
 prediction, long-term and MMCO use later in a stream came from the spec or readme. There is no
 trace for the HHI `HCBP`/`HCMP`/`HCHP` streams, `cabac_mot_frm0_full`, `cavlc_mot_frm0_full_B` or
-the Sharp/VTC streams, so their frame/field status is spec plus readme. The Hi422 file-to-test-ID
+the Sharp/VTC streams, so their frame/field status was spec plus readme at the recon. The Hi422 file-to-test-ID
 mapping is uncertain. Nothing was decoded or md5-checked during recon.
 
 # Phone clips
