@@ -1,0 +1,46 @@
+# Default branch: saves the caches that /ci restores. GitHub removes a cache that nothing reads for
+# 7 days: then run this by hand. fuzz.yml saves its own caches in its weekly run.
+name: ci-cache
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, rust-toolchain.toml, tests/parity/corpus.toml, tests/parity/gates, .github/workflows/ci-cache.yml]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  target:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install
+          cargo clippy --locked --all-targets
+          cargo test --locked --no-run
+  parity-data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - id: o
+        run: echo "gates=$(cat tests/parity/gates)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: parity-data
+          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        env: { GATES: "${{ steps.o.outputs.gates }}" }
+        run: sh tests/parity/fetch.sh parity-data "$GATES"

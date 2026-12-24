@@ -1,6 +1,8 @@
 name: fuzz
 on:
-  pull_request: {}
+  workflow_call:
+    inputs:
+      ref: { description: 'PR head to check out (set by pr.yml)', type: string, required: true }
   schedule: [{ cron: '23 12 * * 3' }]
   workflow_dispatch:
     inputs:
@@ -10,8 +12,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: fuzz-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ inputs.ref != '' }}
 jobs:
   fuzz:
     name: fuzz (${{ matrix.target }}${{ matrix.runner == 'ubuntu-24.04-arm' && ', arm64' || '' }})
@@ -27,14 +29,14 @@ jobs:
           - { target: tiers, runner: ubuntu-24.04-arm }
     env:
       TARGET: ${{ matrix.target }}
-      SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
+      SECONDS_PER_TARGET: ${{ inputs.ref && '60' || inputs.seconds || '600' }}
     steps:
       - name: Check the duration
         run: |
           case "$SECONDS_PER_TARGET" in *[!0-9]*|'') echo "seconds must be a number" >&2; exit 1 ;; esac
           [ "$SECONDS_PER_TARGET" -le 3000 ] || { echo "seconds over 3000 would pass the job timeout" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false, persist-credentials: false }
+        with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
       - name: Install the nightly toolchain
         run: rustup toolchain install nightly --profile minimal
       - id: tool
@@ -44,7 +46,7 @@ jobs:
           key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
       - if: steps.tool.outputs.cache-hit != 'true'
         run: cargo +nightly install cargo-fuzz --locked
-      - if: steps.tool.outputs.cache-hit != 'true'
+      - if: steps.tool.outputs.cache-hit != 'true' && !inputs.ref && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-fuzz
@@ -61,7 +63,7 @@ jobs:
           sh tests/parity/fetch.sh fuzz-data m1a
           mkdir -p fuzz-seeds
           find fuzz-data/x -type f \( -name '*.264' -o -name '*.jsv' \) -exec cp {} fuzz-seeds/ \;
-      - if: steps.seeds.outputs.cache-hit != 'true'
+      - if: steps.seeds.outputs.cache-hit != 'true' && !inputs.ref && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz-seeds

@@ -110,8 +110,8 @@ mapping is uncertain. Nothing was decoded or md5-checked during recon.
 # Phone clips
 
 The CI job `corpus` (`.github/workflows/corpus.yml`) runs the decoder on 12 openly licensed H.264
-camera clips (Main 720p and High 1080p). It runs on pull requests that touch `src/`, `examples/`,
-`tests/phone/` or the workflow, on pushes to `main` and on manual dispatch.
+camera clips (Main 720p and High 1080p). It runs on `/ci` when the pull request touches `src/`, `examples/`,
+`tests/phone/`, `Cargo.toml`, `Cargo.lock`, the toolchain file or a workflow, and on manual dispatch.
 
 - `tests/phone/corpus.toml`: one `[[clip]]` per clip: `id`, `url`, `size`, `sha256`, `licence`,
   and `author` for the CC-BY clips (attribution in `NOTICE`).

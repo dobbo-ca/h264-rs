@@ -1,13 +1,13 @@
 name: corpus
 on:
-  pull_request:
-    paths: ['src/**', 'examples/**', 'tests/phone/**', '.github/workflows/corpus.yml']
-  push: { branches: [main] }
+  workflow_call:
+    inputs:
+      ref: { description: 'PR head to check out (set by pr.yml)', type: string, required: true }
   workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: corpus-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
   corpus:
@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false, persist-credentials: false }
+        with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
       - name: Install ffmpeg and GNU time
         run: |
           sudo apt-get update

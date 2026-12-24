@@ -1,9 +1,14 @@
 name: ci
-on: { pull_request: {}, push: { branches: [main] }, workflow_dispatch: {} }
+# PR runs come from /ci (pr.yml). ci-cache.yml saves the cache restored here.
+on:
+  workflow_call:
+    inputs:
+      ref: { description: 'PR head to check out (set by pr.yml)', type: string, required: true }
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
   test:
@@ -17,11 +22,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref }}", persist-credentials: false }
       - name: Install the toolchain from rust-toolchain.toml
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}

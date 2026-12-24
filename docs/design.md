@@ -52,8 +52,9 @@ Of the 242 JVT conformance streams, 100 are progressive 8-bit 4:2:0 (from the H.
 ## 3. CI and parity design
 
 - GitHub-hosted runners only (ubuntu-24.04). No tokens beyond GITHUB_TOKEN; the crate has no private dependencies, so no GitHub App is needed.
-- `ci.yml` (PR gate, required): `cargo fmt --check`, `clippy -D warnings`, `cargo test`, all with `--locked`. Plain jobs, no Docker, pinned toolchain (`rust-toolchain.toml`), `actions/cache` for the target dir.
-- `parity.yml` (every PR as a report, main, dispatch): `tests/parity/fetch.sh` reads `corpus.toml` (url, size, sha256), caches the zips with `actions/cache`, and checks the sums. For each stream in the active gate sets:
+- PR CI starts from a `/ci` comment (`pr.yml`), which calls the workflows below and semgrep and sets the `ci` status. `ci-cache.yml` saves the caches on `main`.
+- `ci.yml` (PR gate): `cargo fmt --check`, `clippy -D warnings`, `cargo test`, all with `--locked`. Plain jobs, no Docker, pinned toolchain (`rust-toolchain.toml`), `actions/cache` for the target dir.
+- `parity.yml` (`/ci` as a report, dispatch): `tests/parity/fetch.sh` reads `corpus.toml` (url, size, sha256), caches the zips with `actions/cache`, and checks the sums. For each stream in the active gate sets:
   1. `examples/oracle` writes our framemd5.
   2. `ffmpeg -i s.264 -f framemd5 -pix_fmt yuv420p -` writes the reference (ffmpeg pinned by apt version, printed in the report).
   3. The md5 of our concatenated output must equal the md5 of the JVT reference yuv from the zip.
