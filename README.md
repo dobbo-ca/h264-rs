@@ -5,7 +5,9 @@ Recommendation, has no dependencies and denies `unsafe` code everywhere but its 
 (`src/simd/`). `H264_SIMD=scalar|avx2|neon` forces a SIMD tier; a tier
 the CPU does not have selects the best one it has.
 
-Status: milestone 1 is complete (`docs/m1-report.md`). I, P and B slices are decoded in
+Status: milestone 1 (`docs/m1-report.md`) and milestone 2, speed (`docs/performance.md`), are
+complete: one thread decodes 1080p faster than 30 frames/s on GitHub-hosted x86_64 (AVX2) and
+arm64 (NEON) runners. I, P and B slices are decoded in
 CAVLC and CABAC (Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and the P macroblock types, the
 B macroblock types with direct spatial and temporal prediction, bi-prediction, explicit and
 implicit weighted prediction, quarter-sample motion compensation, the 4x4 and 8x8 transforms, 4x4
