@@ -837,8 +837,11 @@ mod tests {
         metadata: true,
     };
 
-    /// (tag, SEI as (payloadType, payload)) of every picture that is ready.
-    fn pull_sei(dec: &mut Api) -> Vec<(u64, Vec<(u32, Vec<u8>)>)> {
+    /// SEI messages as (payloadType, payload).
+    type Messages = Vec<(u32, Vec<u8>)>;
+
+    /// (tag, SEI messages) of every picture that is ready.
+    fn pull_sei(dec: &mut Api) -> Vec<(u64, Messages)> {
         std::iter::from_fn(|| dec.pull())
             .map(|(tag, p)| {
                 let sei = p.sei.into_iter().map(|m| (m.payload_type, m.payload));
