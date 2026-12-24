@@ -345,7 +345,9 @@ impl Decoder {
     pub fn push(&mut self, data: &[u8], tag: u64, cancel: &AtomicBool) -> Result<()> {
         match self.len_size {
             None => self.inner.push_data(nal::annexb(data), tag, cancel),
-            Some(n) => self.inner.push_data(nal::length_prefixed(data, n), tag, cancel),
+            Some(n) => self
+                .inner
+                .push_data(nal::length_prefixed(data, n), tag, cancel),
         }
     }
 
