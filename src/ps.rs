@@ -3,16 +3,16 @@
 //!
 //! Only what milestone 1 decodes is accepted: profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits,
 //! frame pictures, one slice group. Everything else is `Error::Unsupported`. The VUI (E.1.1) is
-//! parsed and range checked, but only max_num_reorder_frames and max_dec_frame_buffering of its
-//! bitstream_restriction are kept.
+//! parsed and range checked; its colour values, pic_struct_present_flag, the delay lengths of its
+//! HRD parameters and its bitstream_restriction are kept.
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
 
-use crate::Info;
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
 use crate::ledger::Ledger;
 use crate::limits::Limits;
+use crate::{Info, Vui};
 
 /// Table 7-3, Default_4x4_Intra, in scan (zig-zag) order as coded in the bitstream.
 #[rustfmt::skip]
@@ -180,6 +180,20 @@ pub(crate) struct Sps {
     pub max_num_reorder_frames: Option<u32>,
     /// max_dec_frame_buffering of the VUI bitstream_restriction (E.2.1), None when not sent.
     pub max_dec_frame_buffering: Option<u32>,
+    /// The colour values of the VUI, None without one.
+    pub vui: Option<Vui>,
+    /// Some when the VUI sets pic_struct_present_flag: the bits of cpb_removal_delay and
+    /// dpb_output_delay before pic_struct in a picture timing SEI (0 without HRD parameters).
+    pub pic_struct_after: Option<u32>,
+}
+
+/// What is kept of vui_parameters().
+#[derive(Default)]
+struct VuiKept {
+    vui: Option<Vui>,
+    max_num_reorder_frames: Option<u32>,
+    max_dec_frame_buffering: Option<u32>,
+    pic_struct_after: Option<u32>,
 }
 
 impl Sps {
@@ -242,12 +256,14 @@ impl Sps {
             // Nothing else is accepted.
             chroma_format_idc: 1,
             bit_depth: 8,
+            vui: self.vui,
         }
     }
 }
 
-/// hrd_parameters() (E.1.2): read and discarded.
-fn hrd_parameters(r: &mut BitReader) -> Result<()> {
+/// hrd_parameters() (E.1.2): read and discarded, but for the bits of cpb_removal_delay plus
+/// dpb_output_delay, which it returns.
+fn hrd_parameters(r: &mut BitReader) -> Result<u32> {
     let cpb_cnt = r.ue_max(31, "cpb_cnt_minus1")? + 1;
     r.skip(8)?; // bit_rate_scale, cpb_size_scale
     for _ in 0..cpb_cnt {
@@ -255,14 +271,24 @@ fn hrd_parameters(r: &mut BitReader) -> Result<()> {
         r.ue()?; // cpb_size_value_minus1
         r.flag()?; // cbr_flag
     }
-    // initial_cpb_removal_delay_length_minus1, cpb_removal_delay_length_minus1,
-    // dpb_output_delay_length_minus1, time_offset_length.
-    r.skip(20)
+    r.skip(5)?; // initial_cpb_removal_delay_length_minus1
+    let cpb = r.u(5)? + 1; // cpb_removal_delay_length_minus1
+    let dpb = r.u(5)? + 1; // dpb_output_delay_length_minus1
+    r.skip(5)?; // time_offset_length
+    Ok(cpb + dpb)
 }
 
-/// vui_parameters() (E.1.1), of which only the bitstream_restriction values
-/// max_num_reorder_frames and max_dec_frame_buffering are kept.
-fn vui_parameters(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
+/// vui_parameters() (E.1.1), of which the colour values, what a picture timing SEI needs and
+/// the bitstream_restriction values are kept.
+fn vui_parameters(r: &mut BitReader) -> Result<VuiKept> {
+    // E.2.1: what an absent field is inferred to be.
+    let mut vui = Vui {
+        video_full_range: false,
+        colour_primaries: 2,
+        transfer_characteristics: 2,
+        matrix_coeffs: 2,
+        chroma_sample_loc_type_top: 0,
+    };
     if r.flag()? && r.byte()? == 255 {
         r.skip(32)?; // Extended_SAR: sar_width, sar_height
     }
@@ -270,33 +296,42 @@ fn vui_parameters(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
         r.flag()?; // overscan_appropriate_flag
     }
     if r.flag()? {
-        r.skip(4)?; // video_format, video_full_range_flag
+        r.skip(3)?; // video_format
+        vui.video_full_range = r.flag()?;
         if r.flag()? {
-            r.skip(24)?; // colour_primaries, transfer_characteristics, matrix_coefficients
+            vui.colour_primaries = r.byte()?;
+            vui.transfer_characteristics = r.byte()?;
+            vui.matrix_coeffs = r.byte()?;
         }
     }
     if r.flag()? {
-        r.ue_max(5, "chroma_sample_loc_type_top_field")?;
+        vui.chroma_sample_loc_type_top = r.ue_u8(5, "chroma_sample_loc_type_top_field")?;
         r.ue_max(5, "chroma_sample_loc_type_bottom_field")?;
     }
     if r.flag()? {
         r.skip(64)?; // num_units_in_tick, time_scale
         r.flag()?; // fixed_frame_rate_flag
     }
+    // E.2.2: the delay lengths are the same in both.
+    let mut delays = 0;
     let nal_hrd = r.flag()?;
     if nal_hrd {
-        hrd_parameters(r)?;
+        delays = hrd_parameters(r)?;
     }
     let vcl_hrd = r.flag()?;
     if vcl_hrd {
-        hrd_parameters(r)?;
+        delays = hrd_parameters(r)?;
     }
     if nal_hrd || vcl_hrd {
         r.flag()?; // low_delay_hrd_flag
     }
-    r.flag()?; // pic_struct_present_flag
+    let mut kept = VuiKept {
+        vui: Some(vui),
+        pic_struct_after: r.flag()?.then_some(delays), // pic_struct_present_flag
+        ..VuiKept::default()
+    };
     if !r.flag()? {
-        return Ok((None, None));
+        return Ok(kept);
     }
     r.flag()?; // motion_vectors_over_pic_boundaries_flag
     r.ue_max(16, "max_bytes_per_pic_denom")?;
@@ -308,7 +343,9 @@ fn vui_parameters(r: &mut BitReader) -> Result<(Option<u32>, Option<u32>)> {
     if reorder > buffering {
         return Err(Error::InvalidData("max_num_reorder_frames"));
     }
-    Ok((Some(reorder), Some(buffering)))
+    kept.max_num_reorder_frames = Some(reorder);
+    kept.max_dec_frame_buffering = Some(buffering);
+    Ok(kept)
 }
 
 /// A crop offset in chroma units (2 luma samples each, for 4:2:0) as luma samples.
@@ -415,10 +452,10 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
             crop_samples(bottom)?,
         ];
     }
-    let (max_num_reorder_frames, max_dec_frame_buffering) = if r.flag()? {
+    let kept = if r.flag()? {
         vui_parameters(&mut r)?
     } else {
-        (None, None)
+        VuiKept::default()
     };
 
     Ok(Sps {
@@ -436,8 +473,10 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
         direct_8x8_inference,
         crop,
         constraint_flags,
-        max_num_reorder_frames,
-        max_dec_frame_buffering,
+        max_num_reorder_frames: kept.max_num_reorder_frames,
+        max_dec_frame_buffering: kept.max_dec_frame_buffering,
+        vui: kept.vui,
+        pic_struct_after: kept.pic_struct_after,
     })
 }
 
@@ -610,6 +649,20 @@ pub(crate) mod tests {
         crop: Option<[u32; 4]>,
         scaling: impl FnOnce(&mut BitWriter),
     ) -> Vec<u8> {
+        let mut w = sps_bits(profile, poc_type, size_mbs, frame_mbs_only, crop, scaling);
+        w.flag(false); // vui_parameters_present_flag
+        w.finish()
+    }
+
+    /// [`sps_rbsp`] up to vui_parameters_present_flag.
+    pub(crate) fn sps_bits(
+        profile: u32,
+        poc_type: u32,
+        size_mbs: (u32, u32),
+        frame_mbs_only: bool,
+        crop: Option<[u32; 4]>,
+        scaling: impl FnOnce(&mut BitWriter),
+    ) -> BitWriter {
         let mut w = BitWriter::default();
         w.u(8, profile);
         w.u(8, 0);
@@ -655,8 +708,7 @@ pub(crate) mod tests {
             }
             None => w.flag(false),
         }
-        w.flag(false); // vui_parameters_present_flag
-        w.finish()
+        w
     }
 
     /// A PPS RBSP: 3 reference indices by default for list 0, pic_init_qp 23, chroma offset 2,
@@ -757,6 +809,7 @@ pub(crate) mod tests {
             level_idc: 40,
             chroma_format_idc: 1,
             bit_depth: 8,
+            vui: None,
         };
         assert_eq!(sps.info(), want);
     }
@@ -1034,6 +1087,69 @@ pub(crate) mod tests {
         assert_eq!(sps.max_num_reorder_frames, Some(1));
         assert_eq!(sps.max_dec_frame_buffering, Some(4));
         assert_eq!(sps.dpb_frames(), 4);
+        let vui = Vui {
+            video_full_range: false,
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coeffs: 1,
+            chroma_sample_loc_type_top: 1,
+        };
+        assert_eq!(sps.info().vui, Some(vui));
+        assert_eq!(sps.pic_struct_after, None);
+    }
+
+    #[test]
+    fn vui_colour_values_and_picture_timing_lengths() {
+        let rbsp = sps_with_vui(|w| {
+            w.flag(false); // aspect
+            w.flag(false); // overscan
+            w.flag(true); // video_signal_type_present_flag
+            w.u(3, 5);
+            w.flag(true); // video_full_range_flag
+            w.flag(true); // colour_description_present_flag
+            w.u(8, 9);
+            w.u(8, 16);
+            w.u(8, 10);
+            w.flag(false); // chroma loc
+            w.flag(false); // timing
+            w.flag(false); // nal hrd
+            w.flag(true); // vcl_hrd_parameters_present_flag
+            w.ue(0);
+            w.u(8, 0);
+            w.ue(0);
+            w.ue(0);
+            w.flag(false);
+            for length_minus1 in [23, 7, 3, 24] {
+                w.u(5, length_minus1);
+            }
+            w.flag(false); // low_delay_hrd_flag
+            w.flag(true); // pic_struct_present_flag
+            w.flag(false); // bitstream_restriction_flag
+        });
+        let sps = parse(&rbsp).unwrap();
+        let vui = Vui {
+            video_full_range: true,
+            colour_primaries: 9,
+            transfer_characteristics: 16,
+            matrix_coeffs: 10,
+            chroma_sample_loc_type_top: 0,
+        };
+        assert_eq!(sps.vui, Some(vui));
+        // cpb_removal_delay of 8 bits and dpb_output_delay of 4.
+        assert_eq!(sps.pic_struct_after, Some(12));
+        // A VUI with nothing in it: the inferred values.
+        let sps = parse(&sps_with_vui(|w| (0..9).for_each(|_| w.flag(false)))).unwrap();
+        let vui = sps.vui.unwrap();
+        assert!(!vui.video_full_range);
+        assert_eq!(
+            (
+                vui.colour_primaries,
+                vui.transfer_characteristics,
+                vui.matrix_coeffs
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!(sps.pic_struct_after, None);
     }
 
     #[test]

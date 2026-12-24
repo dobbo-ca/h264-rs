@@ -15,6 +15,7 @@ use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
 use crate::poc::PocState;
 use crate::ps::{self, ParamSets};
+use crate::sei::{self, Sei};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
 use crate::{Info, Limits, Options, Picture, deblock, mb, reflist};
@@ -84,6 +85,8 @@ pub(crate) struct Decoder {
     /// Reference frames and frames waiting for output.
     dpb: Dpb,
     cur: Option<Current>,
+    /// With `Options::metadata`, the SEI messages waiting for the next picture.
+    sei: Option<Sei>,
     /// Pictures started (`Limits::max_pictures`, over the decoder's life).
     count: usize,
     /// Pictures in output order, until [`Decoder::pop_output`] takes them.
@@ -108,6 +111,7 @@ impl Decoder {
             sets: ParamSets::default(),
             poc: PocState::default(),
             cur: None,
+            sei: None,
             count: 0,
             out: OutQueue::new(),
             tag: None,
@@ -154,9 +158,10 @@ impl Decoder {
         self.push(nal, cancel)
     }
 
-    /// Drops the picture under construction, if any.
+    /// Drops the picture under construction, if any, and the SEI messages waiting for one.
     pub(crate) fn drop_picture(&mut self) {
         self.cur = None;
+        self.sei = None;
     }
 
     /// The most bytes booked in the ledger at once ([`Ledger::peak`]).
@@ -173,6 +178,8 @@ impl Decoder {
     /// still waiting, in output order. Decoding may continue afterwards with an IDR picture.
     pub(crate) fn flush(&mut self) -> Result<()> {
         let r = self.finish_picture();
+        // No picture of this stream is left for them.
+        self.sei = None;
         let flushed = self.dpb.flush(&mut self.out);
         r.and(flushed)
     }
@@ -188,6 +195,10 @@ impl Decoder {
         let r = match nal.kind {
             1 | 5 => return self.slice(nal, cancel),
             2..=4 => Err(Error::Unsupported("data partitioning")),
+            6 if self.options.metadata => {
+                let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
+                sei::parse(&rbsp, &mut self.sei, &self.ledger)
+            }
             7 => {
                 let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
                 let sps = ps::parse_sps(&rbsp, &self.limits)?;
@@ -277,6 +288,12 @@ impl Decoder {
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
+        // A picture timing SEI (payloadType 1) is read with the SPS of its picture.
+        if let (Some(sei), Some(delays)) = (&self.sei, sps.pic_struct_after) {
+            for m in sei.msgs.iter().filter(|m| m.payload_type == 1) {
+                sei::check_pic_timing(&m.payload, delays)?;
+            }
+        }
         // mmco5 is repeated in every slice header of the picture (7.4.3.3).
         let mmco5 = match &h.marking {
             Some(RefMarking::Adaptive(ops)) => ops.contains(&Mmco::ClearAll),
@@ -287,13 +304,17 @@ impl Decoder {
             self.dpb.frame_num_gap(h.frame_num, lg, n, &mut self.out)?;
         }
         let poc = self.poc.next(h, sps, nal_ref_idc, mmco5)?;
-        let (slot, frame) = self.dpb.take_frame(sps.width_mbs, sps.height_mbs)?;
+        let (slot, mut frame) = self.dpb.take_frame(sps.width_mbs, sps.height_mbs)?;
+        // Also over the messages of an earlier picture that was never output.
+        frame.sei = self.sei.take();
+        let mut info = sps.info();
+        info.vui = info.vui.filter(|_| self.options.metadata);
         let matrix = pps.scaling_matrix(sps);
         self.cur = Some(Current {
             slot,
             frame,
             id,
-            info: sps.info(),
+            info,
             crop: sps.crop,
             scale: transform::level_scale(&matrix),
             scale8: transform::level_scale_8x8(&matrix),
@@ -348,7 +369,7 @@ mod tests {
     use crate::bits::BitWriter;
     use crate::ledger::SMALL;
     use crate::poc::tests::header;
-    use crate::ps::tests::{pps_rbsp, sps_rbsp};
+    use crate::ps::tests::{pps_rbsp, sps_bits, sps_rbsp};
     use std::sync::atomic::AtomicBool;
 
     type Api = crate::Decoder;
@@ -796,6 +817,161 @@ mod tests {
         dec.push(&whole, 1, &cancel).unwrap();
         dec.flush().unwrap();
         assert_eq!(pull_all(&mut dec), [(1, 0)]);
+    }
+
+    /// An SEI NAL unit of `messages` (payloadType below 255, payload).
+    fn sei_nal(messages: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for &(payload_type, payload) in messages {
+            v.push(payload_type);
+            v.extend(std::iter::repeat_n(0xFF, payload.len() / 255));
+            v.push((payload.len() % 255) as u8);
+            v.extend_from_slice(payload);
+        }
+        v.push(0x80);
+        nal_unit(0x06, &v)
+    }
+
+    const METADATA: Options = Options {
+        deblocking: true,
+        metadata: true,
+    };
+
+    /// (tag, SEI as (payloadType, payload)) of every picture that is ready.
+    fn pull_sei(dec: &mut Api) -> Vec<(u64, Vec<(u32, Vec<u8>)>)> {
+        std::iter::from_fn(|| dec.pull())
+            .map(|(tag, p)| {
+                let sei = p.sei.into_iter().map(|m| (m.payload_type, m.payload));
+                (tag, sei.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sei_messages_go_to_the_picture_after_them() {
+        let [sps, pps] = param_sets(false);
+        let record = avcc(4, &[sps, pps]);
+        let cancel = AtomicBool::new(false);
+        // One SEI before the first picture, one after it in the same sample.
+        let first = sample(
+            4,
+            &[
+                sei_nal(&[(5, &[1, 0, 0]), (6, &[2])]),
+                idr(1),
+                sei_nal(&[(137, &[3; 300])]),
+            ],
+        );
+        let second = sample(4, &[p_pic(1, 2, 2, 1, false)]);
+        let after_the_last = sample(4, &[sei_nal(&[(5, &[4])])]);
+        for options in [METADATA, Options::default()] {
+            let mut dec = Api::with_avcc(&record, &options, &Limits::default()).unwrap();
+            for (tag, data) in (0..).zip([&first, &second, &after_the_last]) {
+                dec.push(data, tag, &cancel).unwrap();
+            }
+            dec.flush().unwrap();
+            let want = if options.metadata {
+                [
+                    (0, vec![(5, vec![1, 0, 0]), (6, vec![2])]),
+                    (1, vec![(137, vec![3; 300])]),
+                ]
+            } else {
+                [(0, Vec::new()), (1, Vec::new())]
+            };
+            assert_eq!(pull_sei(&mut dec), want);
+            // The message after the last picture does not wait for another stream.
+            dec.push(&sample(4, &[idr(2)]), 3, &cancel).unwrap();
+            dec.flush().unwrap();
+            assert_eq!(pull_sei(&mut dec), [(3, Vec::new())]);
+        }
+    }
+
+    #[test]
+    fn a_malformed_sei_is_an_error_with_metadata() {
+        let [sps, pps] = param_sets(false);
+        let record = avcc(4, &[sps, pps]);
+        let cancel = AtomicBool::new(false);
+        // No trailing bits.
+        let bad = sample(4, &[sei_nal(&[(5, &[1])]), vec![6, 5, 1, 7], idr(1)]);
+        let mut dec = Api::with_avcc(&record, &METADATA, &Limits::default()).unwrap();
+        assert_eq!(dec.push(&bad, 0, &cancel), Err(Error::MalformedSei));
+        // The failed push took the message before it too.
+        dec.push(&sample(4, &[idr(2)]), 1, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_sei(&mut dec), [(1, Vec::new())]);
+        let mut dec = mp4(4, &param_sets(false));
+        assert_eq!(dec.push(&bad, 0, &cancel), Ok(()));
+    }
+
+    #[test]
+    fn sei_messages_are_charged_until_the_picture_is_taken() {
+        let [sps, pps] = param_sets(false);
+        let limits = Limits {
+            max_alloc: SMALL + (64 << 10),
+            ..Limits::default()
+        };
+        let mut dec = Api::new(METADATA, limits).unwrap();
+        let cancel = AtomicBool::new(false);
+        for n in [sps, pps, idr(1)] {
+            dec.push_nal(&n, &cancel).unwrap();
+        }
+        let message = sei_nal(&[(5, &[9; 1000])]);
+        let mut taken = 0;
+        for i in 1..300u32 {
+            dec.push_nal(&message, &cancel).unwrap();
+            let n = p_pic(i % 16, (2 * i) % 64, 2, 1, false);
+            dec.push_nal(&n, &cancel).unwrap();
+            while dec.next_picture().is_some() {
+                taken += 1;
+            }
+        }
+        assert!(taken > 200);
+        // Without a picture to take them, they add up.
+        let r = (0..64).try_for_each(|_| dec.push_nal(&message, &cancel));
+        assert_eq!(r, Err(Error::AllocLimit));
+    }
+
+    #[test]
+    fn a_clock_timestamp_is_unsupported_with_metadata() {
+        // pic_struct_present_flag, and HRD delays of 8 + 4 bits.
+        let mut w = sps_bits(66, 0, (1, 1), true, None, |_| {});
+        w.flag(true); // vui_parameters_present_flag
+        (0..5).for_each(|_| w.flag(false));
+        w.flag(true); // nal_hrd_parameters_present_flag
+        w.ue(0); // cpb_cnt_minus1
+        w.u(8, 0);
+        w.ue(0);
+        w.ue(0);
+        w.flag(false);
+        for length_minus1 in [23, 7, 3, 0] {
+            w.u(5, length_minus1);
+        }
+        w.flag(false); // vcl_hrd_parameters_present_flag
+        w.flag(false); // low_delay_hrd_flag
+        w.flag(true); // pic_struct_present_flag
+        w.flag(false); // bitstream_restriction_flag
+        let [_, pps] = param_sets(false);
+        let record = avcc(4, &[nal_unit(0x67, &w.finish()), pps]);
+        let cancel = AtomicBool::new(false);
+        // pic_struct 3 (two clock_timestamp_flags).
+        let timing = |second: bool| {
+            let mut w = BitWriter::default();
+            w.u(12, 0xFFF);
+            w.u(4, 3);
+            w.flag(false);
+            w.flag(second);
+            let data = sei_nal(&[(1, &w.finish())]);
+            sample(4, &[data, idr(1)])
+        };
+        let mut dec = Api::with_avcc(&record, &METADATA, &Limits::default()).unwrap();
+        dec.push(&timing(false), 0, &cancel).unwrap();
+        assert_eq!(
+            dec.push(&timing(true), 1, &cancel),
+            Err(Error::Unsupported("pic_timing clock timestamp"))
+        );
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(0, 0)]);
+        let mut dec = Api::with_avcc(&record, &Options::default(), &Limits::default()).unwrap();
+        assert_eq!(dec.push(&timing(true), 0, &cancel), Ok(()));
     }
 
     #[test]

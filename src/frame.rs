@@ -11,6 +11,7 @@
 
 use crate::error::{Error, Result};
 use crate::ledger::{Held, Ledger};
+use crate::sei::Sei;
 use crate::{Info, Picture, Plane};
 use std::sync::Arc;
 
@@ -283,6 +284,8 @@ pub(crate) struct Frame {
     /// The caller's tag of the access unit that decoded the picture ([`crate::Decoder::push`]),
     /// 0 for NAL units pushed one by one.
     pub tag: u64,
+    /// The SEI messages of the picture, until [`Frame::output`] takes them.
+    pub sei: Option<Sei>,
     _held: Held,
 }
 
@@ -312,6 +315,7 @@ impl Frame {
             stride: [16 * w, 8 * w, 8 * w],
             mbs: filled(n, MbInfo::default())?,
             tag: 0,
+            sei: None,
             _held: held,
         })
     }
@@ -369,9 +373,10 @@ impl Frame {
     /// Copies the frame cropped to the conformance window (after deblocking) into an output
     /// picture. `info` is the SPS's [`Info`] (its `width` and `height` are the cropped size),
     /// `crop` the SPS's left, right, top and bottom crop in luma samples. The copy is charged
-    /// to `ledger` until the returned guard drops (or is kept with [`Held::keep`]).
+    /// to `ledger` until the returned guard drops (or is kept with [`Held::keep`]). The SEI
+    /// messages move to the picture, their charge to the guard.
     pub(crate) fn output(
-        &self,
+        &mut self,
         info: &Info,
         crop: [u32; 4],
         poc: i32,
@@ -381,7 +386,7 @@ impl Frame {
         let luma = info.width as usize * info.height as usize;
         // The samples, the three plane records and the entry in the output queue.
         let records = size_of::<(Picture, Held, u64)>() + 3 * size_of::<Plane>();
-        let held = ledger.charge(luma + luma / 2 + records)?;
+        let mut held = ledger.charge(luma + luma / 2 + records)?;
         let mut planes = Vec::with_capacity(3);
         for (c, (src, stride)) in self.planes.iter().zip(self.stride).enumerate() {
             let sub = if c == 0 { 1 } else { 2 };
@@ -405,10 +410,15 @@ impl Frame {
                 data,
             });
         }
+        let sei = self.sei.take().map_or_else(Vec::new, |s| {
+            held.absorb(s.held);
+            s.msgs
+        });
         let pic = Picture {
             info: info.clone(),
             planes,
             poc,
+            sei,
         };
         Ok((pic, held, self.tag))
     }
@@ -455,6 +465,7 @@ mod tests {
             level_idc: 10,
             chroma_format_idc: 1,
             bit_depth: 8,
+            vui: None,
         };
         let (p, ..) = f.output(&info, [2, 4, 2, 0], 7, &l).unwrap();
         assert_eq!(p.poc, 7);

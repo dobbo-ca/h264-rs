@@ -11,6 +11,9 @@ pub enum Error {
     /// Valid H.264 that this decoder does not handle (profile, chroma format, interlace, FMO,
     /// SP/SI slices); the text says which.
     Unsupported(&'static str),
+    /// With `Options::metadata`, an SEI NAL unit that breaks the SEI syntax, or a picture timing
+    /// message that is too short or has a reserved pic_struct.
+    MalformedSei,
     /// The stream holds no decodable picture.
     NoPicture,
     /// The picture width is over `Limits::max_width`.
@@ -34,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidData(s) => write!(f, "h264: invalid data: {s}"),
             Self::Unsupported(s) => write!(f, "h264: unsupported: {s}"),
+            Self::MalformedSei => f.write_str("h264: malformed SEI"),
             Self::NoPicture => f.write_str("h264: no picture in the stream"),
             Self::WidthLimit => f.write_str("h264: picture width over the limit"),
             Self::HeightLimit => f.write_str("h264: picture height over the limit"),

@@ -31,7 +31,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = h264::probe_avcc(config, &limits);
-    let Ok(mut dec) = Decoder::with_avcc(config, &Options::default(), &limits) else {
+    // With metadata, so the SEI and picture timing parsers run too.
+    let options = Options {
+        metadata: true,
+        ..Options::default()
+    };
+    let Ok(mut dec) = Decoder::with_avcc(config, &options, &limits) else {
         return;
     };
     let mut tag = 0;

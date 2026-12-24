@@ -15,7 +15,12 @@ fuzz_target!(|data: &[u8]| {
         ..Limits::default()
     };
     let cancel = AtomicBool::new(false);
-    let Ok(mut dec) = Decoder::new(Options::default(), limits) else {
+    // With metadata, so the SEI and picture timing parsers run too.
+    let options = Options {
+        metadata: true,
+        ..Options::default()
+    };
+    let Ok(mut dec) = Decoder::new(options, limits) else {
         return;
     };
     let mut rest = data;

@@ -26,6 +26,10 @@ Annex B streams (`decode`, `decode_into`), single NAL units (`Decoder::push_nal`
 `pull()` returns each picture in output order with the tag of its sample. `probe_avcc` reads the
 record alone. `push` refuses a picture that its slices do not cover, and SVC and MVC NAL units.
 
+`Options::metadata` (off by default) adds the VUI colour values (`Info::vui`) and the raw SEI
+messages (`Picture::sei`) to each picture; a malformed SEI and a picture timing clock timestamp are
+then errors.
+
 ## Limits
 
 Every call takes a `Limits`. There is no unlimited entry point.

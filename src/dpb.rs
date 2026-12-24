@@ -173,6 +173,7 @@ impl Dpb {
             level_idc: 0,
             chroma_format_idc: 1,
             bit_depth: 8,
+            vui: None,
         };
         let mut unused = (prev + 1) % max;
         // The window holds at most 16 frames, so only the end of a long gap can stay in the DPB.
@@ -249,7 +250,7 @@ impl Dpb {
     pub(crate) fn finish_picture(&mut self, pic: Decoded, out: &mut OutQueue) -> Result<()> {
         let Decoded {
             slot,
-            frame,
+            mut frame,
             mut poc,
             reference,
             idr,
@@ -391,7 +392,7 @@ impl Dpb {
         };
         let frame = e
             .slot
-            .and_then(|s| self.pool.get(usize::from(s)).and_then(Option::as_ref))
+            .and_then(|s| self.pool.get_mut(usize::from(s)).and_then(Option::as_mut))
             .ok_or(Error::InvalidData("DPB frame"))?;
         out.push_back(frame.output(&e.info, e.crop, e.poc, &self.ledger)?);
         let unused = e.marking == Marking::Unused;
@@ -525,6 +526,7 @@ pub(crate) mod tests {
             level_idc: 40,
             chroma_format_idc: 1,
             bit_depth: 8,
+            vui: None,
         }
     }
 
