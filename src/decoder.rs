@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct PicId {
     frame_num: u32,
     pps_id: u8,
+    field_pic: bool,
+    bottom_field: bool,
     /// nal_ref_idc is 0.
     non_ref: bool,
     idr: bool,
@@ -41,6 +43,8 @@ impl PicId {
         Self {
             frame_num: h.frame_num,
             pps_id: h.pps_id,
+            field_pic: h.field_pic,
+            bottom_field: h.bottom_field,
             non_ref: nal_ref_idc == 0,
             idr: h.idr,
             idr_pic_id: h.idr_pic_id,
@@ -287,12 +291,17 @@ impl Decoder {
     }
 
     fn start_picture(&mut self, h: &SliceHeader, id: PicId, nal_ref_idc: u8) -> Result<()> {
+        let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
+        let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
+        // Field pictures and MBAFF frames are not decoded yet (docs/interlace.md). Before the
+        // count: every slice of a refused picture comes here.
+        if h.field_pic || sps.mb_adaptive_frame_field {
+            return Err(Error::Unsupported("interlace"));
+        }
         self.count = self.count.saturating_add(1);
         if self.count > self.limits.max_pictures {
             return Err(Error::PictureLimit);
         }
-        let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
-        let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
         // A picture timing SEI (payloadType 1) is read with the SPS of its picture.
         if let (Some(sei), Some(delays)) = (&self.sei, sps.pic_struct_after) {
             for m in sei.msgs.iter().filter(|m| m.payload_type == 1) {
@@ -374,7 +383,7 @@ mod tests {
     use crate::bits::BitWriter;
     use crate::ledger::SMALL;
     use crate::poc::tests::header;
-    use crate::ps::tests::{pps_rbsp, sps_bits, sps_rbsp};
+    use crate::ps::tests::{pps_rbsp, sps_bits, sps_coding_bits, sps_rbsp};
     use std::sync::atomic::AtomicBool;
 
     type Api = crate::Decoder;
@@ -1100,5 +1109,68 @@ mod tests {
         assert_ne!(a, PicId::new(&header(false, 3, 9), 1));
         assert_ne!(a, PicId::new(&header(false, 3, 8), 0));
         assert_ne!(a, PicId::new(&header(true, 3, 8), 1));
+        let field = |bottom| {
+            let mut h = header(false, 3, 8);
+            (h.field_pic, h.bottom_field) = (true, bottom);
+            PicId::new(&h, 1)
+        };
+        assert_ne!(a, field(false));
+        assert_ne!(field(false), field(true));
+    }
+
+    /// The IDR picture under an SPS with frame_mbs_only_flag 0 and a height of one field
+    /// macroblock: the frame of two I_16x16 macroblocks, or with `bottom` one field of it.
+    fn idr_coded(bottom: Option<bool>) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(7); // slice_type: I
+        w.ue(0);
+        w.u(4, 0); // frame_num
+        w.flag(bottom.is_some()); // field_pic_flag
+        if let Some(bottom) = bottom {
+            w.flag(bottom);
+        }
+        w.ue(1); // idr_pic_id
+        w.u(6, 0);
+        w.flag(false);
+        w.flag(false);
+        w.se(0);
+        w.ue(1);
+        i16_mb(&mut w);
+        if bottom.is_none() {
+            i16_mb(&mut w);
+        }
+        nal_unit(0x65, &w.finish())
+    }
+
+    #[test]
+    fn field_pictures_and_mbaff_frames_are_unsupported() {
+        let sps = |mbaff| {
+            let mut w = sps_coding_bits(77, 0, (1, 1), Some(mbaff), true, None, |_| {});
+            w.flag(false); // vui_parameters_present_flag
+            nal_unit(0x67, &w.finish())
+        };
+        let [_, pps] = param_sets(false);
+        let refused = Err(Error::Unsupported("interlace"));
+        // A frame of a stream that may hold fields decodes; a field is refused.
+        let nals = [
+            sps(false),
+            pps.clone(),
+            idr_coded(None),
+            idr_coded(Some(false)),
+            idr_coded(Some(true)),
+        ];
+        let mut dec = api();
+        let r = push_all(&mut dec, &nals);
+        let want = [Ok(()), Ok(()), Ok(()), refused.clone(), refused.clone()];
+        assert_eq!(r, want);
+        dec.flush().unwrap();
+        assert_eq!(drain(&mut dec), [0]);
+        // An MBAFF frame.
+        let mut dec = api();
+        let r = push_all(&mut dec, &[sps(true), pps, idr_coded(None)]);
+        assert_eq!(r.last(), Some(&refused));
+        dec.flush().unwrap();
+        assert!(drain(&mut dec).is_empty());
     }
 }
