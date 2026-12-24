@@ -196,8 +196,13 @@ impl Decoder {
             1 | 5 => return self.slice(nal, cancel),
             2..=4 => Err(Error::Unsupported("data partitioning")),
             6 if self.options.metadata => {
-                let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
-                sei::parse(&rbsp, &mut self.sei, &self.ledger)
+                let r = nal::unescape(nal.payload, &self.ledger)
+                    .and_then(|(_held, rbsp)| sei::parse(&rbsp, &mut self.sei, &self.ledger));
+                // The messages before the failure go too, with their charge.
+                if r.is_err() {
+                    self.sei = None;
+                }
+                r
             }
             7 => {
                 let (_held, rbsp) = nal::unescape(nal.payload, &self.ledger)?;
@@ -903,6 +908,16 @@ mod tests {
         assert_eq!(pull_sei(&mut dec), [(1, Vec::new())]);
         let mut dec = mp4(4, &param_sets(false));
         assert_eq!(dec.push(&bad, 0, &cancel), Ok(()));
+        // push_nal too: a whole message, then one cut short.
+        let mut dec = Api::new(METADATA, Limits::default()).unwrap();
+        for n in param_sets(false) {
+            dec.push_nal(&n, &cancel).unwrap();
+        }
+        let cut = nal_unit(0x06, &[5, 1, 0xAA, 5, 0xC8, 0x80]);
+        assert_eq!(dec.push_nal(&cut, &cancel), Err(Error::MalformedSei));
+        dec.push_nal(&idr(1), &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_sei(&mut dec), [(0, Vec::new())]);
     }
 
     #[test]
@@ -931,6 +946,14 @@ mod tests {
         // Without a picture to take them, they add up.
         let r = (0..64).try_for_each(|_| dec.push_nal(&message, &cancel));
         assert_eq!(r, Err(Error::AllocLimit));
+        // The failure drops the waiting messages, so the decoder goes on without them.
+        let [sps, pps] = param_sets(false);
+        for n in [sps, pps, idr(2)] {
+            dec.push_nal(&n, &cancel).unwrap();
+        }
+        dec.flush().unwrap();
+        let last = std::iter::from_fn(|| dec.next_picture()).last().unwrap();
+        assert!(last.sei.is_empty());
     }
 
     #[test]
