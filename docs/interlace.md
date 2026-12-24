@@ -29,9 +29,17 @@ The features come from the files, not from the H.264.1 text: the SPS, PPS and sl
 holds exactly one picture per frame or field pair. "Deblocking off" means
 `disable_deblocking_filter_idc` 1 in every slice. Together the zips are 1.1 GB.
 
+The `direct` column is `direct_spatial_mv_pred_flag` of the slice headers, not use: the readmes of
+`CVMP_MOT_FLD_L30_B`, `CVMP_MOT_FRM_L31_B`, `CAMP_MOT_MBAFF_L30` and `_L31` say those streams have
+no direct macroblocks.
+
 A gate passes when its streams and all earlier gates, `m1a` to `m1e` included, are bit exact against
 both oracles, as Annex B and as MP4 samples. Later streams must give `Unsupported` or decode; they
 must not panic.
+
+`run.sh` selects whole gates only, so `corpus.toml` splits two of them: `i1a` is `FI1_Sony_E` and
+`i1b` the other six of i1; `i6a` is `CVMANL1_TOSHIBA_B` and `CVMANL2_TOSHIBA_B`, and `i6b` the other
+five of i6. "Gate i1" or "gate i6" means both halves.
 
 **i1: field pictures, I and P, CAVLC (7).** Field pairs, weaving, field scan, field reference lists.
 
@@ -205,7 +213,7 @@ feature, so parameter sets parse from the second pull request on.
 | change | code |
 |---|---|
 | PicNum is 2 * FrameNumWrap + 1 for the same parity and 2 * FrameNumWrap for the other (8-30 to 8-33); CurrPicNum is 2 * frame_num + 1 | `reflist.rs:14`, `21`, `99-100` |
-| Field lists: order the frames first, with the first field of the current frame included, then alternate parity from the current one and skip missing fields (8.2.4.2.2, .4, .5) | `reflist.rs:55`, `186` |
+| Field lists: order the frames first, with the first field of the current frame included, then alternate parity from the current one and skip missing fields (8.2.4.2.2, .4, .5). In a B field, list 0 starts with POC <= current and list 1 with POC > current (a frame uses < for list 0) | `reflist.rs:55`, `186` |
 | A frame uses only entries with both fields marked | `reflist.rs:55`, `186` |
 | `RefPic` gets a parity and both field POCs. `id` becomes `slot << 2 \| parity` (0 frame, 1 top, 2 bottom) and still fits its `u8` | `frame.rs:252-267` |
 
@@ -216,8 +224,10 @@ picture" at `RefPic::id` goes away.
 
 - `Entry` (`dpb.rs:44-58`) holds a marking per field, `[top, bottom]` POCs, which fields are present,
   and the coding structure (frame, field pair, MBAFF frame) that direct prediction needs.
-- The second field of a reference pair skips the sliding window (8.2.5.3) and joins the entry of the
-  first without bumping (C.4.5.1): `dpb.rs:299-310`, `339`.
+- The second field of a reference pair joins the entry of the first without bumping (C.4.5.1). It
+  skips the sliding window only if the first field is marked short-term; after a long-term first
+  field (mmco 6, or an IDR with `long_term_reference_flag` 1) the window runs as usual (8.2.5.3):
+  `dpb.rs:299-310`, `339`.
 - In a field, mmco 1, 2 and 3 act on one field. A long-term index already held by the other field of
   the same frame is kept (8.2.5.4.3, 8.2.5.4.6): `dpb.rs:432`, `443`, `453-510`.
 - A first field that is not a reference waits outside the DPB until its pair is complete, then
@@ -276,9 +286,15 @@ An MBAFF frame keeps the raster of `mbs` (the pair at rows 2k and 2k + 1) and ad
 - `mb_field_decoding_flag` is read once per pair, before the first macroblock that is not skipped.
 - If the top macroblock is skipped and the bottom one is not, the flag comes *after* the top one, but
   the top one needs it to predict its motion. CAVLC looks one bit ahead. CABAC decodes the bottom
-  `mb_skip_flag` first, with the inferred flag, then the field flag, then predicts the top.
-- If both are skipped, the flag is inferred from the left pair, then the pair above, else frame.
+  `mb_skip_flag` first, then the field flag, then predicts the top.
+- The inferred flag is that of the left pair, else of the pair above, each only in the same slice,
+  else frame (7.4.4). It is final when both macroblocks are skipped.
+- With CABAC, every top `mb_skip_flag` of a P or B slice, and the bottom one after a skipped top,
+  chooses its context with the inferred flag, as the real one is not decoded yet (9.3.3.1.1.1).
 - With CABAC, `end_of_slice_flag` follows the bottom macroblock only.
+- A field macroblock reads `ref_idx_lX` even with one active reference, and its range is 0 to
+  2 * num_ref_idx_lX_active_minus1 + 1 (7.3.5.1, 7.3.5.2, 7.4.5.1). So the count at `mb.rs:277`
+  doubles there, for te(v) and CABAC (pull requests 11 and 13).
 
 ### Neighbours in MBAFF: CAVLC, CABAC, motion (6.4.12.2, Table 6-4)
 
@@ -288,7 +304,7 @@ One function implements Table 6-4: `(xN, yN)` and the current macroblock in, mac
 | user | code |
 |---|---|
 | nC of coeff_token (9.2.1) | `mb.rs:1301` |
-| CABAC ctxIdxInc of skip, mb_type, cbp, coded_block_flag, 8x8 transform flag | `cabac_mb.rs:81-174`, `480-587` |
+| CABAC ctxIdxInc of skip, mb_type, cbp, coded_block_flag, 8x8 transform flag, intra_chroma_pred_mode | `cabac_mb.rs:81-174`, `467`, `480-587` |
 | ref_idx ctxIdxInc: "greater than 1" instead of 0 for a field neighbour of a frame macroblock (9-12) | `cabac_mb.rs:242` |
 | mvd ctxIdxInc: vertical part doubled or halved (9-15, 9-16) | `cabac_mb.rs:328-335` |
 | motion prediction: vertical vector and refIdx scaled between frame and field neighbours (8.4.1.3.1) | `mvpred.rs:35-88` |
@@ -359,6 +375,8 @@ Field pictures need two changes in the existing filter:
 
 An MBAFF frame gets its own macroblock loop next to `deblock_frame` (`deblock.rs:390`), in pair order:
 
+- **The two field rules** are chosen per macroblock: a horizontal macroblock edge with an intra side
+  has bS 3 if either side is a field macroblock, and a field macroblock has the vertical limit 2.
 - **Left edge** between a frame pair and a field pair: the neighbour changes from row to row, with up
   to 8 bS and QP values. These edges use the scalar filter, one row group at a time.
 - **Top edge** of a frame macroblock under a field pair: filtered twice in field steps, once against
@@ -374,22 +392,22 @@ the check that is new in each. A pull request that passes a gate appends it to `
 
 | # | content | new check |
 |---|---|---|
-| 1 | The 73 `corpus.toml` entries; a report column "ffmpeg vs JVT yuv" in `run.sh`; correct `parity.md` | `parity.yml` dispatched for i1 to i9: the new column is ok for all 73, before any decoder code |
+| 1 | The 73 `corpus.toml` entries; a report column "ffmpeg vs JVT yuv" in `run.sh`; a `base` input for `profile.yml`; correct `parity.md` | `parity.yml` dispatched for all interlace gates: the new column is ok for all 73, before any decoder code |
 | 2 | SPS and slice header fields, crop unit, index and PicNum ranges; `Unsupported` moves to the picture | unit tests on written headers; the 73 streams give `Unsupported`, no panic |
 | 3 | POC pair; field marking in the DPB; `RefPic` parity; field lists | unit tests per clause of 8.2.1, 8.2.4 and 8.2.5; no output change |
-| 4 | Field pairs: scratch frame, weaving, output, push tag, 4x4 field scan, field deblocking; I slices | `FI1_Sony_E`; unit tests for the tag and for both sample layouts |
-| 5 | P fields: field references, chroma vector shift | **gate i1** |
-| 6 | B fields: both direct modes, implicit weights by field POC | **gate i2** |
+| 4 | Field pairs: scratch frame, weaving, output, push tag, 4x4 field scan, field deblocking; I slices; `FI1_Sony_E` as a fuzz seed | **gate i1a**; unit tests for the tag and for both sample layouts; unpaired field test against ffmpeg, with its decision record |
+| 5 | P fields: field references, chroma vector shift; a P field fuzz seed | **gate i1** (appends `i1b`); unit tests of explicit weights in fields |
+| 6 | B fields: both direct modes, implicit weights by field POC | **gate i2**; unit tests of implicit weights in fields |
 | 7 | CABAC field contexts | **gate i3** |
 | 8 | 8x8 field scan and its CABAC table | **gate i4** |
 | 9 | Frames and field pairs in one stream: Table 8-6 and 8-8 rows without MBAFF | **gate i5** |
 | 10 | Table 6-4 function and the MBAFF const generic; no change in behaviour | unit test of every table row; profile unchanged |
-| 11 | MBAFF with CAVLC: pair loop, intra, motion, direct, weights | `CVMANL1_TOSHIBA_B`, `CVMANL2_TOSHIBA_B` |
-| 12 | MBAFF deblocking | **gate i6** |
+| 11 | MBAFF with CAVLC: pair loop, intra, motion, direct, weights; an MBAFF fuzz seed | **gate i6a**; unit tests of 8-277 to 8-285 in MBAFF |
+| 12 | MBAFF deblocking | **gate i6** (appends `i6b`) |
 | 13 | MBAFF with CABAC | **gate i7** |
 | 14 | MBAFF with the 8x8 transform | **gate i8** |
 | 15 | Field pairs and MBAFF frames together: the remaining rows of Tables 8-6 and 8-8 | **gate i9** |
-| 16 | Fuzz seeds with field and MBAFF headers, `limits.md`, README, API docs, report | fuzz targets run on the new seeds |
+| 16 | `limits.md`, README, API docs, report | none new |
 
 PAFF is complete after 9 and can be released then. 11 is the largest: no stream of i6 tests I and P
 alone without deblocking, so splitting it would leave its first half without a stream.
@@ -400,6 +418,10 @@ alone without deblocking, so splitting it would leave its first half without a s
 request that touches `src/`, no progressive clip may lose more than 2% on either. A larger loss is
 run again; if it repeats, it is fixed before the merge. (2% is a proposal: `performance.md` treated
 a change of about 1% as noise.)
+
+Losses under that limit add up over the pull requests. So at least at 9, 10 and 15 the head is also
+compared with one fixed commit, the last one before pull request 2, with the same 2% limit on the
+total. A manual run of `profile.yml` compares with `origin/main`, hence the `base` input of 1.
 
 **Rules for hot code:**
 
@@ -420,7 +442,7 @@ a change of about 1% as noise.)
 - Deblocking (`simd/deblock.rs:22`) takes a plane slice and a stride. MBAFF field macroblocks pass
   the offset slice and the doubled stride. Mixed left edges stay scalar, because the kernel expects 4
   bS values over 16 rows.
-- The `tiers` fuzz target compares SIMD with scalar; its inputs must include doubled strides (16).
+- The `tiers` fuzz target compares SIMD with scalar; its inputs must include doubled strides (the seeds of 5 and 11).
 
 ## 5. Risks
 
