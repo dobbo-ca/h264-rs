@@ -1,9 +1,10 @@
 # The public JVT H.264 conformance streams of the parity gates (docs/parity.md). Only streams that
-# are progressive (frame_mbs_only), 8-bit 4:2:0 and free of FMO, ASO, redundant slices, SP/SI and
-# data partitioning are listed. fetch.sh downloads each [[file]] zip once, checks size and sha256,
+# are 8-bit 4:2:0 and free of FMO, ASO, redundant slices, SP/SI and data partitioning are listed:
+# the progressive (frame_mbs_only) streams of gates m1a .. m1e, then the interlaced streams of gates
+# i1a .. i9 (docs/interlace.md). fetch.sh downloads each [[file]] zip once, checks size and sha256,
 # and extracts only the two members named here: bitstream (the coded stream) and yuv (the
-# reference decode). A member may sit in a subfolder of the zip. gate is the milestone that must
-# pass the stream (m1a .. m1e). note is carried into the report.
+# reference decode). A member may sit in a subfolder of the zip. gate is the gate that must pass the
+# stream. note is carried into the report.
 
 [[file]]
 path = "AUD_MW_E.zip"
@@ -908,3 +909,660 @@ sha256 = "c10d99f463417a75e0e21b7435f6c0755b2d332b214b0871b79de990d179a7c1"
 gate = "m1e"
 bitstream = "HPCVNL_BRCM_A.264"
 yuv = "HPCVNL_BRCM_A.YUV"
+
+[[file]]
+path = "FI1_Sony_E.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/FI1_Sony_E.zip"
+size = 2968716
+sha256 = "9ce036bcd91bf89aa6256b4d5461231e74f8482dcf76bed075abddbcf4108f9f"
+gate = "i1a"
+bitstream = "FI1_Sony_E.jsv"
+yuv = "FI1_Sony_E.yuv"
+
+[[file]]
+path = "CVNLFI1_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVNLFI1_Sony_C.zip"
+size = 18336472
+sha256 = "7937f4626b09676e296db0f26c02ec38f2ad578d68a8b0cc528e8910baa1913a"
+gate = "i1b"
+bitstream = "CVNLFI1_Sony_C.jsv"
+yuv = "CVNLFI1_Sony_C.yuv"
+
+[[file]]
+path = "Sharp_MP_Field_1_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/Sharp_MP_Field_1_B.zip"
+size = 8973251
+sha256 = "8beb25c4b8c93a0ad711a88f05688d530f7a4d43f37f2f7ad56e2b1bb652e4e0"
+gate = "i1b"
+bitstream = "Sharp_MP_Field_1_B.jvt"
+yuv = "Sharp_MP_Field_1_rec_B.yuv"
+
+[[file]]
+path = "Sharp_MP_Field_2_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/Sharp_MP_Field_2_B.zip"
+size = 8535788
+sha256 = "bba6b48dc3f09d9b3fe8f274d196f3504247adbab4dd9d48e533985f83336221"
+gate = "i1b"
+bitstream = "Sharp_MP_Field_2_B.jvt"
+yuv = "Sharp_MP_Field_2_rec_B.yuv"
+
+[[file]]
+path = "CVFI1_Sony_D.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVFI1_Sony_D.zip"
+size = 18175515
+sha256 = "880545a19b8a9c002c26dabccfd679ebbea624bc7d1104d6a8aa653d96913f7b"
+gate = "i1b"
+bitstream = "CVFI1_Sony_D.jsv"
+yuv = "CVFI1_Sony_D.yuv"
+
+[[file]]
+path = "CVFI1_SVA_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVFI1_SVA_C.zip"
+size = 4113132
+sha256 = "3f3da0c2ae0400e9549af1bea567ee0833db3141d39b2d10e7612f8c246029de"
+gate = "i1b"
+bitstream = "CVFI1_SVA_C.264"
+yuv = "CVFI1_SVA_C_rec.yuv"
+
+[[file]]
+path = "MR6_BT_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/MR6_BT_B.zip"
+size = 4695432
+sha256 = "6d854331b7fefdc3c644bab4378a738bc0af6e981623e5a5b65b6401692f3310"
+gate = "i1b"
+bitstream = "MR6_BT_B.h264"
+yuv = "MR6_BT_B.yuv"
+
+[[file]]
+path = "CVNLFI2_Sony_H.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVNLFI2_Sony_H.zip"
+size = 18663300
+sha256 = "793c255c15db648ff4f7a77d826dd7d7c16200280f1478a0e014f4554cd73180"
+gate = "i2"
+bitstream = "CVNLFI2_Sony_H.jsv"
+yuv = "CVNLFI2_Sony_H.yuv"
+
+[[file]]
+path = "Sharp_MP_Field_3_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/Sharp_MP_Field_3_B.zip"
+size = 8256810
+sha256 = "d339172dc02bc4291cc2566e11e7f759b016095c0d3ee90c99ea7c16bd940ece"
+gate = "i2"
+bitstream = "Sharp_MP_Field_3_B.jvt"
+yuv = "Sharp_MP_Field_3_rec_B.yuv"
+
+[[file]]
+path = "CVFI2_Sony_H.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVFI2_Sony_H.zip"
+size = 18582827
+sha256 = "4efe1e1022fe9464988a19f53abe5e0bb2f067dc417fa724f9f7f792cb8c4d51"
+gate = "i2"
+bitstream = "CVFI2_Sony_H.jsv"
+yuv = "CVFI2_Sony_H.yuv"
+
+[[file]]
+path = "CVFI2_SVA_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVFI2_SVA_C.zip"
+size = 6704750
+sha256 = "0c46afd124d9931ad349e9355e405f9f61b2f168223618691d023ab8e04a2877"
+gate = "i2"
+bitstream = "CVFI2_SVA_C.264"
+yuv = "CVFI2_SVA_C_rec.yuv"
+
+[[file]]
+path = "cavlc_mot_fld0_full_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cavlc_mot_fld0_full_B.zip"
+size = 8318816
+sha256 = "ab77ca4cc5d868775109c10b568b38dccd3a419482664675b21c61d4128bcf16"
+gate = "i2"
+bitstream = "cvmp_mot_fld0_full_B.26l"
+yuv = "cvmp_mot_fld0_full_B_rec.yuv"
+
+[[file]]
+path = "CVMP_MOT_FLD_L30_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMP_MOT_FLD_L30_B.zip"
+size = 11457717
+sha256 = "6dca7c2a67fc166c76e1c17e37dc428f163f223d3c63abaf32f71cf4db60eecb"
+gate = "i2"
+bitstream = "CVMP_MOT_FLD_L30_B.26l"
+yuv = "CVMP_MOT_FLD_L30_B_rec.yuv"
+
+[[file]]
+path = "CVMP_MOT_FRM_L31_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMP_MOT_FRM_L31_B.zip"
+size = 11544425
+sha256 = "3901a1df74ab2a10c2b184b78ada16d2207bb193035c3898f2493c170227875f"
+gate = "i2"
+bitstream = "CVMP_MOT_FRM_L31_B.26l"
+yuv = "CVMP_MOT_FRM_L31_B_rec.yuv"
+
+[[file]]
+path = "MR8_BT_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/MR8_BT_B.zip"
+size = 3982945
+sha256 = "2033f449755837336d7a5830dbfa8ccc36c1c84384d7f89d1cba738240395353"
+gate = "i2"
+bitstream = "MR8_BT_B.h264"
+yuv = "MR8_BT_B.yuv"
+
+[[file]]
+path = "CABREF3_Sand_D.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CABREF3_Sand_D.zip"
+size = 9400991
+sha256 = "11ff2b3d72eb815fe7651ebeeb3a835cc70a030f76495b31edc3aadd84bfa032"
+gate = "i3"
+bitstream = "CABREF3_Sand_D.264"
+yuv = "CABREF3_Sand_D.yuv"
+
+[[file]]
+path = "CAFI1_SVA_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAFI1_SVA_C.zip"
+size = 14509113
+sha256 = "71c13765c64e02d81ae72cc2873150d45eda8172fd4ef7066b7bff03a2e84231"
+gate = "i3"
+bitstream = "CAFI1_SVA_C.264"
+yuv = "CAFI1_SVA_C_rec.yuv"
+
+[[file]]
+path = "cabac_mot_fld0_full.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cabac_mot_fld0_full.zip"
+size = 11007896
+sha256 = "7e6df7be8558f42b1946100e406f89141f2bb5a9ecfb58b8a19f98beda047c34"
+gate = "i3"
+bitstream = "camp_mot_fld0_full.26l"
+yuv = "camp_mot_fld0_full_rec.yuv"
+
+[[file]]
+path = "HVLCFI0_Sony_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HVLCFI0_Sony_B.zip"
+size = 20724680
+sha256 = "a0ed4a845b62cb61c439b3f9831ebc4bae0f46ceaf05a6837adead47f40a8740"
+gate = "i4"
+bitstream = "HVLCFI0_Sony_B/HVLCFI0_Sony_B.264"
+yuv = "HVLCFI0_Sony_B/HVLCFI0_Sony_B.yuv"
+
+[[file]]
+path = "HPCVFLNL_BRCM_A.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HPCVFLNL_BRCM_A.zip"
+size = 58723433
+sha256 = "de5586725eee3e33238aecf17079689db097320fa1dac1e66de7e5734e9e8265"
+gate = "i4"
+bitstream = "HPCVFLNL_BRCM_A.264"
+yuv = "HPCVFLNL_BRCM_A.YUV"
+
+[[file]]
+path = "HPCVFL_BRCM_A.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HPCVFL_BRCM_A.zip"
+size = 58532696
+sha256 = "b2a66b38e7a83436fd51227a2e87931dd3d4851b2337c05a2160b5c62bde9453"
+gate = "i4"
+bitstream = "HPCVFL_BRCM_A.264"
+yuv = "HPCVFL_BRCM_A.YUV"
+
+[[file]]
+path = "brcm_freh6.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/brcm_freh6.zip"
+size = 17592861
+sha256 = "6760d4447bc1b004074f06ebc630d3dd58fbbe7dc3851c43c88b80bb4e8bc4a2"
+gate = "i4"
+bitstream = "freh6.264"
+yuv = "Freh6_dec.yuv"
+
+[[file]]
+path = "HPCAFLNL_BRCM_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HPCAFLNL_BRCM_C.zip"
+size = 54548408
+sha256 = "527642aadf0d8e492240a9cd230fc2e985b31e1ef097cc3eea4e4c8a4184f014"
+gate = "i4"
+bitstream = "HPCAFLNL_BRCM_C.264"
+yuv = "HPCAFLNL_BRCM_C.yuv"
+
+[[file]]
+path = "HPCAFL_BRCM_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HPCAFL_BRCM_C.zip"
+size = 54372573
+sha256 = "f72207c406ec4461fe3197b5928f8095e8da1db1dd97bc8733f4faf82069abe5"
+gate = "i4"
+bitstream = "HPCAFL_BRCM_C.264"
+yuv = "HPCAFL_BRCM_C.yuv"
+
+[[file]]
+path = "brcm_freh4.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/brcm_freh4.zip"
+size = 11710962
+sha256 = "d5ea4b1e0d9b577e139b30de767418a84373c5d6533035e591be2f7cd6decddb"
+gate = "i4"
+bitstream = "freh4.264"
+yuv = "Freh4_dec.yuv"
+
+[[file]]
+path = "freh7_b.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/freh7_b.zip"
+size = 15621681
+sha256 = "e322ba08095d37b9afe0c612f5843649a5ff91efd30a3d1b6745dd110820ddc3"
+gate = "i4"
+bitstream = "Freh7_B.264"
+yuv = "Freh7_B_dec.yuv"
+
+[[file]]
+path = "brcm_freh10.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/brcm_freh10.zip"
+size = 12247405
+sha256 = "72126b95cade92e1e8b0589ce4bc8044846920a5a650cc6269c92b5c59c8af94"
+gate = "i4"
+bitstream = "freh10.264"
+yuv = "Freh10_dec.yuv"
+
+[[file]]
+path = "brcm_freh11.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/brcm_freh11.zip"
+size = 11909373
+sha256 = "4a06c9c663fcff104d416c0dd740cdc24fe8c7adbbb63ec8e23dbe192b631b8d"
+gate = "i4"
+bitstream = "freh11.264"
+yuv = "Freh11_dec.yuv"
+
+[[file]]
+path = "Sharp_MP_PAFF_1r2.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/Sharp_MP_PAFF_1r2.zip"
+size = 7481852
+sha256 = "bb7c350423ed3b917fbb0410b95c1bf95af810f1208fea9036cfee0b84bc20b6"
+gate = "i5"
+bitstream = "Sharp_MP_PAFF_1r2.jvt"
+yuv = "Sharp_MP_PAFF_1r2_rec.yuv"
+
+[[file]]
+path = "CVPA1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVPA1_TOSHIBA_B.zip"
+size = 15371660
+sha256 = "6f349eb8fae64ed2c8e00ba8b8e194ef32b1ebc498f47c348687b6ac7da3c9b3"
+gate = "i5"
+bitstream = "CVPA1_TOSHIBA_B.264"
+yuv = "CVPA1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "cavlc_mot_picaff0_full_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cavlc_mot_picaff0_full_B.zip"
+size = 8079526
+sha256 = "0bc97dac5b4977da638ffa7ec285e226289f6935468e71b4760ceaeffa8a3de3"
+gate = "i5"
+bitstream = "cvmp_mot_picaff0_full_B.26l"
+yuv = "cvmp_mot_picaff0_full_B_rec.yuv"
+
+[[file]]
+path = "MR7_BT_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/MR7_BT_B.zip"
+size = 4479044
+sha256 = "020a5a3346634c5633def426c2c145a7ad64805d58c8dde94ebfac8c4c703046"
+gate = "i5"
+bitstream = "MR7_BT_B.h264"
+yuv = "MR7_BT_B.yuv"
+
+[[file]]
+path = "Sharp_MP_PAFF_2r.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/Sharp_MP_PAFF_2r.zip"
+size = 16314712
+sha256 = "da4458eb33224792eb452d27e674267b72e78396a16130fa890ff8e646d2ef19"
+gate = "i5"
+bitstream = "Sharp_MP_PAFF_2.jvt"
+yuv = "Sharp_MP_PAFF_2_rec.yuv"
+
+[[file]]
+path = "CAPA1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAPA1_TOSHIBA_B.zip"
+size = 15772620
+sha256 = "57d4366805e18525b7f780dafdd0df7adaf09d4f84b742487a96d903384fa833"
+gate = "i5"
+bitstream = "CAPA1_TOSHIBA_B.264"
+yuv = "CAPA1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "cabac_mot_picaff0_full.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cabac_mot_picaff0_full.zip"
+size = 10543448
+sha256 = "0ad6d73cad2f9d9d998fffed6f5af46142c0a3e1518e2963d609e8eee8e36226"
+gate = "i5"
+bitstream = "camp_mot_picaff0_full.26l"
+yuv = "camp_mot_picaff0_full_rec.yuv"
+
+[[file]]
+path = "HVLCPFF0_Sony_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HVLCPFF0_Sony_B.zip"
+size = 21525259
+sha256 = "b10e5552f91daebc896fc78a2a5ba8826d25cc5be9231c23bec3a36fbe7777ea"
+gate = "i5"
+bitstream = "HVLCPFF0_Sony_B/HVLCPFF0_Sony_B.264"
+yuv = "HVLCPFF0_Sony_B/HVLCPFF0_Sony_B.yuv"
+
+[[file]]
+path = "HCAFF1_HHI_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HCAFF1_HHI_B.zip"
+size = 887025
+sha256 = "70b26364f98a21fddfe1daca09549985e3309d3c2146c3d75575587e9e60582d"
+gate = "i5"
+bitstream = "HCAFF1_HHI.264"
+yuv = "HCAFF1_HHI.yuv"
+
+[[file]]
+path = "CVMANL1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMANL1_TOSHIBA_B.zip"
+size = 15754394
+sha256 = "fa180a01db3437eb22f75786509a7f675f812ba30660b2aefbeb58e31488e44a"
+gate = "i6a"
+bitstream = "CVMANL1_TOSHIBA_B.264"
+yuv = "CVMANL1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "CVMANL2_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMANL2_TOSHIBA_B.zip"
+size = 15886315
+sha256 = "39f70912ae4ee1087a8760e0a20db0008d063073345cb4536193112bf6a2062d"
+gate = "i6a"
+bitstream = "CVMANL2_TOSHIBA_B.264"
+yuv = "CVMANL2_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "CVMA1_Sony_D.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMA1_Sony_D.zip"
+size = 9249106
+sha256 = "bf0090a609c27ca8938765cffd226910e4b31ddbe993e0c8c16b27b8130f5a6c"
+gate = "i6b"
+bitstream = "CVMA1_Sony_D.jsv"
+yuv = "CVMA1_Sony_D.yuv"
+
+[[file]]
+path = "CVMAQP2_Sony_G.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMAQP2_Sony_G.zip"
+size = 3148286
+sha256 = "7ba8640b584bcf5d96e942800b9f2e6a70d4fefa4c70768913c7cb559ddcd379"
+gate = "i6b"
+bitstream = "CVMAQP2_Sony_G.jsv"
+yuv = "CVMAQP2_Sony_G.yuv"
+
+[[file]]
+path = "CVMAQP3_Sony_D.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMAQP3_Sony_D.zip"
+size = 3277792
+sha256 = "867360dcec6f9da7572be6717e20182ed5ff7fb574ba665b0d22fce4fb106822"
+gate = "i6b"
+bitstream = "CVMAQP3_Sony_D.jsv"
+yuv = "CVMAQP3_Sony_D.yuv"
+
+[[file]]
+path = "CVMA1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMA1_TOSHIBA_B.zip"
+size = 15775455
+sha256 = "87d71708f215a5b9146be6904ddc3d092118df7aead3c119994c203928c37924"
+gate = "i6b"
+bitstream = "CVMA1_TOSHIBA_B.264"
+yuv = "CVMA1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "cavlc_mot_mbaff0_full_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cavlc_mot_mbaff0_full_B.zip"
+size = 8184822
+sha256 = "23da6f6f4ebd5ccb0e122422f55f8a2897d53bb8b4fdaa8f4ad03b24d4a6c92f"
+gate = "i6b"
+bitstream = "cvmp_mot_mbaff0_full_B.26l"
+yuv = "cvmp_mot_mbaff0_full_B_rec.yuv"
+
+[[file]]
+path = "CANLMA2_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CANLMA2_Sony_C.zip"
+size = 27281246
+sha256 = "b4c822b6fe6c3bea6be22b2bb6ea21b5964f4fc566f14a9df06d34671b6f5d31"
+gate = "i7"
+bitstream = "CANLMA2_Sony_C.jsv"
+yuv = "CANLMA2_Sony_C.yuv"
+
+[[file]]
+path = "CANLMA3_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CANLMA3_Sony_C.zip"
+size = 26837252
+sha256 = "6c65593a84800ad92d5ee4169f3e33e3f74d56055e82ab309fe82a885f07ef1e"
+gate = "i7"
+bitstream = "CANLMA3_Sony_C.jsv"
+yuv = "CANLMA3_Sony_C.yuv"
+
+[[file]]
+path = "CVCANLMA2_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVCANLMA2_Sony_C.zip"
+size = 21782788
+sha256 = "9a579006f2935e75bb497814eda0abd5f49f740be40f3a81b643f8e3a63c7552"
+gate = "i7"
+bitstream = "CVCANLMA2_Sony_C.jsv"
+yuv = "CVCANLMA2_Sony_C.yuv"
+
+[[file]]
+path = "CAMANL1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMANL1_TOSHIBA_B.zip"
+size = 15638025
+sha256 = "9f9027280afb6d897144fa5f3851bfc471ee28bc37d8d23fc16ae3754d698608"
+gate = "i7"
+bitstream = "CAMANL1_TOSHIBA_B.264"
+yuv = "CAMANL1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "CAMANL2_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMANL2_TOSHIBA_B.zip"
+size = 15750604
+sha256 = "cb04530ad98ea7d8a09e412462ea487b11f5a6ec7911fd882db7cbf7407e682f"
+gate = "i7"
+bitstream = "CAMANL2_TOSHIBA_B.264"
+yuv = "CAMANL2_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "CAMANL3_Sand_E.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMANL3_Sand_E.zip"
+size = 8220728
+sha256 = "09c6b842c801f2368cfe055fa20f33204e221a01e3ac4454fd8c656299bbf41a"
+gate = "i7"
+bitstream = "CAMANL3_Sand_E.264"
+yuv = "CAMANL3_Sand_E.yuv"
+
+[[file]]
+path = "CAMA1_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMA1_Sony_C.zip"
+size = 14517408
+sha256 = "e2aaf99d934f60a5410d400696290fcc894fcb916c268703d61adade1ca854eb"
+gate = "i7"
+bitstream = "CAMA1_Sony_C.jsv"
+yuv = "CAMA1_Sony_C.yuv"
+
+[[file]]
+path = "CAMA1_TOSHIBA_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMA1_TOSHIBA_B.zip"
+size = 15647525
+sha256 = "081f1bdd1d38238d55d0e4d2373df8641eef0db3290d4cacefb1d6a5d991b0c6"
+gate = "i7"
+bitstream = "CAMA1_TOSHIBA_B.264"
+yuv = "CAMA1_TOSHIBA_B_dec.yuv"
+
+[[file]]
+path = "CAMA3_Sand_E.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMA3_Sand_E.zip"
+size = 9243200
+sha256 = "449a6591ff16a27dc7a6b05cc077a324598e348794998e46062003167915a6a9"
+gate = "i7"
+bitstream = "CAMA3_Sand_E.264"
+yuv = "CAMA3_Sand_E.yuv"
+
+[[file]]
+path = "CAMASL3_Sony_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMASL3_Sony_B.zip"
+size = 3285013
+sha256 = "4e675b3701e5ed42c7f94c8d04ec755111a2bb595a759e512dc1361fb2f59ccd"
+gate = "i7"
+bitstream = "CAMASL3_Sony_B.jsv"
+yuv = "CAMASL3_Sony_B.yuv"
+
+[[file]]
+path = "CAMACI3_Sony_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMACI3_Sony_C.zip"
+size = 3443263
+sha256 = "da020750950a89277ff10b53d5983ab525d61ba9b180562fc4fc1da9af721227"
+gate = "i7"
+bitstream = "CAMACI3_Sony_C.jsv"
+yuv = "CAMACI3_Sony_C.yuv"
+
+[[file]]
+path = "cabac_mot_mbaff0_full.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cabac_mot_mbaff0_full.zip"
+size = 10563614
+sha256 = "b6b51dbd19cbe3281e6ef6f36c84a26eda4a61f7794afd569dfdacd112273732"
+gate = "i7"
+bitstream = "camp_mot_mbaff0_full.26l"
+yuv = "camp_mot_mbaff0_full_rec.yuv"
+
+[[file]]
+path = "CAMP_MOT_MBAFF_L30.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMP_MOT_MBAFF_L30.zip"
+size = 12006762
+sha256 = "af27c0fa152615a648eb1989b1ef046f2713422f20405497ae863b4062b1f477"
+gate = "i7"
+bitstream = "CAMP_MOT_MBAFF_L30.26l"
+yuv = "CAMP_MOT_MBAFF_L30_rec.yuv"
+
+[[file]]
+path = "CAMP_MOT_MBAFF_L31.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAMP_MOT_MBAFF_L31.zip"
+size = 11787256
+sha256 = "7115ad1c7e69589cb0d216fc20c14f8fe9f4e4ef94ba151601c93b3f3af44f8f"
+gate = "i7"
+bitstream = "CAMP_MOT_MBAFF_L31.26l"
+yuv = "CAMP_MOT_MBAFF_L31_rec.yuv"
+
+[[file]]
+path = "FREXT02_JVC_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/FREXT02_JVC_C.zip"
+size = 2684676
+sha256 = "df73856939fd1d1576233c5b8d98bd17f4286f0c0e0a4cae6a96ddb1fcedbc86"
+gate = "i8"
+bitstream = "FREXT02_JVC_C.264"
+yuv = "FREXT02_JVC_C.yuv"
+
+[[file]]
+path = "FREXT01_JVC_D.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/FREXT01_JVC_D.zip"
+size = 1983229
+sha256 = "60803de47692a4199b72c16cefb89f604568a12d4574e6565deb05837f947ffe"
+gate = "i8"
+bitstream = "FREXT01_JVC_D.264"
+yuv = "FREXT01_JVC_D.yuv"
+
+[[file]]
+path = "HCAMFF1_HHI_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HCAMFF1_HHI_B.zip"
+size = 898889
+sha256 = "086ccbc6aeee47c743eef58dde90335858ef25ec71526ed2e82cef5c71a235d5"
+gate = "i8"
+bitstream = "HCAMFF1_HHI.264"
+yuv = "HCAMFF1_HHI.yuv"
+
+[[file]]
+path = "brcm_freh5.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/brcm_freh5.zip"
+size = 11998415
+sha256 = "c80e426d0fc3bf7626acba0e04a3d8cea2f7af953f5c11ca8e8da254b25da3b1"
+gate = "i8"
+bitstream = "freh5.264"
+yuv = "Freh5_dec.yuv"
+
+[[file]]
+path = "CVMAPAQP3_Sony_E.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CVMAPAQP3_Sony_E.zip"
+size = 16938711
+sha256 = "356fc1336cc704e8478c1fd19e3a9ea7235f642c9c72749f0eac82dc9a55e910"
+gate = "i9"
+bitstream = "CVMAPAQP3_Sony_E.jsv"
+yuv = "CVMAPAQP3_Sony_E.yuv"
+
+[[file]]
+path = "CAPAMA3_Sand_F.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/CAPAMA3_Sand_F.zip"
+size = 10058520
+sha256 = "964118db0951061cb766b3df0e5518ff95f7f027adc78a447c760cc5bc91085c"
+gate = "i9"
+bitstream = "CAPAMA3_Sand_F.264"
+yuv = "CAPAMA3_Sand_F.yuv"
+
+[[file]]
+path = "cama1_vtc_c.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cama1_vtc_c.zip"
+size = 5982689
+sha256 = "afa7667a400f89367a6f585380ba19c843adaba72b8e272e8dbf9b7ffe80bcf4"
+gate = "i9"
+bitstream = "cama1_vtc_c.avc"
+yuv = "cama1_vtc_c_recon.yuv"
+
+[[file]]
+path = "cama2_vtc_b.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cama2_vtc_b.zip"
+size = 8932986
+sha256 = "c5456e181479b40376ddce7ee7f86cd19e9d342cd1c17ea7853d85db401e3f3a"
+gate = "i9"
+bitstream = "cama2_vtc_b.avc"
+yuv = "cama2_vtc_b_recon.yuv"
+
+[[file]]
+path = "cama3_vtc_b.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/cama3_vtc_b.zip"
+size = 8983458
+sha256 = "bddfe943d4e698ccfeb874996965d2bea9b01c8557bc438cca28992cf19b3ce9"
+gate = "i9"
+bitstream = "cama3_vtc_b.avc"
+yuv = "cama3_vtc_b_recon.yuv"
+
+[[file]]
+path = "MR9_BT_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/MR9_BT_B.zip"
+size = 2509338
+sha256 = "fd10a0be32f6fbe5d35e4a4b73707af97b3d8c1999bc5680c53d7068c20bf72e"
+gate = "i9"
+bitstream = "MR9_BT_B.h264"
+yuv = "MR9_BT_B.yuv"
+
+[[file]]
+path = "FRExt2_Panasonic_C.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/FRExt2_Panasonic_C.zip"
+size = 6251684
+sha256 = "856a09639c813435f5ca3f8915af18107eb5d084f9b6549d0cfe0aef01472476"
+gate = "i9"
+bitstream = "FRExt2_Panasonic.avc"
+yuv = "FRExt2_Panasonic_rec.yuv"
+
+[[file]]
+path = "FRExt4_Panasonic_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/FRExt4_Panasonic_B.zip"
+size = 2974461
+sha256 = "c406f93e4092d592c982bd30edec90f92debd4ececc1ecad12eb9437dacd7b9e"
+gate = "i9"
+bitstream = "FRExt4_Panasonic.avc"
+yuv = "FRExt4_Panasonic_rec.yuv"
+
+[[file]]
+path = "HVLCMFF0_Sony_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HVLCMFF0_Sony_B.zip"
+size = 20973610
+sha256 = "9bfe4555d05cfa430cc67e5531214d3c976bfcaef6c5b7b2252cb5625466c632"
+gate = "i9"
+bitstream = "HVLCMFF0_Sony_B/HVLCMFF0_Sony_B.264"
+yuv = "HVLCMFF0_Sony_B/HVLCMFF0_Sony_B.yuv"
+
+[[file]]
+path = "HPCAMAPALQ_BRCM_B.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HPCAMAPALQ_BRCM_B.zip"
+size = 61013192
+sha256 = "0d29b5483dbe5801ddb6a0736e7213d5529cec7852973add7e62a05829e21634"
+gate = "i9"
+bitstream = "HPCAMAPALQ_BRCM_B.264"
+yuv = "HPCAMAPALQ_BRCM_B.yuv"
+
+[[file]]
+path = "HCHP3_HHI_A.zip"
+url = "https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/FRExt/HCHP3_HHI_A.zip"
+size = 94354362
+sha256 = "2c3012a0ac5bc704b20ce9369a0fb41bcceb723e2207ce637f549ded3476bc7f"
+gate = "i9"
+bitstream = "HCHP3_HHI_A.264"
+yuv = "HCHP3_HHI_A.yuv"

@@ -5,7 +5,7 @@
 # reference yuv members into <dir>/x/<name>/. CI only.
 set -eu
 [ $# -ge 1 ] || { echo "usage: fetch.sh <cache-dir> [gates]" >&2; exit 2; }
-dir=$1 gates=${2:-m1a m1b m1c m1d m1e}
+dir=$1 gates=${2:-m1a m1b m1c m1d m1e i1a i1b i2 i3 i4 i5 i6a i6b i7 i8 i9}
 toml=$(dirname "$0")/corpus.toml
 tab=$(printf '\t')
 ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
