@@ -754,7 +754,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut dec = mp4(4, &sets);
         let past = Err(Error::InvalidData("slice data past its end"));
-        assert_eq!(dec.push(&sample(4, std::slice::from_ref(&cut)), 0, &cancel), past);
+        assert_eq!(
+            dec.push(&sample(4, std::slice::from_ref(&cut)), 0, &cancel),
+            past
+        );
         dec.push(&sample(4, &[whole]), 1, &cancel).unwrap();
         // push_nal keeps accepting it.
         assert_eq!(dec.push_nal(&cut, &cancel), Ok(()));
