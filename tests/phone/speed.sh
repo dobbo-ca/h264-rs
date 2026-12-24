@@ -46,12 +46,10 @@ for name in 1080p 4k 4k-max-dpb; do
     check $name "$s"
     [ $result = ok ] || fail=1
   fi
-  n=$("$H264_ORACLE" --frames "$s" 2> /dev/null) || { echo "$name: decode error"; fail=1; continue; }
+  n=$(/usr/bin/time -v -o "$w/rss" "$H264_ORACLE" --frames --peak "$s" 2> "$w/peak") || { echo "$name: decode error"; fail=1; continue; }
   t=$(best "$H264_ORACLE" --frames "$s") || { echo "$name: decode error"; fail=1; continue; }
   tf=$(best ffmpeg -nostdin -v error -threads 1 -i "$s" -f null -) ||
     { echo "$name: ffmpeg error"; fail=1; continue; }
-  /usr/bin/time -v -o "$w/rss" "$H264_ORACLE" --frames --peak "$s" > /dev/null 2> "$w/peak" ||
-    { echo "$name: decode error"; fail=1; continue; }
   peak=$(awk '$1 == "peak_alloc" { print $2 }' "$w/peak")
   rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$w/rss")
   row="| $name | $n | $(fps "$n" "$t") | $(fps "$n" "$tf") | $peak | $rss | $result |"
