@@ -332,8 +332,9 @@ impl Decoder {
     /// call returns. The cancel flag is read before every NAL unit and every macroblock.
     ///
     /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
-    /// such a picture is [`Error::InvalidData`] (so is a picture split over two calls), and a
-    /// NAL unit of SVC, MVC, 3D-AVC or an auxiliary picture is [`Error::Unsupported`].
+    /// such a picture is [`Error::InvalidData`] (so is a picture split over two calls, and a
+    /// CAVLC slice read past its rbsp_stop_one_bit), and a NAL unit of SVC, MVC, 3D-AVC or an
+    /// auxiliary picture is [`Error::Unsupported`].
     ///
     /// A failing push drops the picture it fails on and reads no further NAL unit of `data`.
     /// The pictures finished before it and the parameter sets stay, and the next push goes on;

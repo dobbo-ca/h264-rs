@@ -124,6 +124,8 @@ impl Decoder {
         tag: u64,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        // A picture push_nal left open is finished under its own rules: no tag, zero fill.
+        let before = self.finish_picture();
         self.tag = Some(tag);
         let r = nals
             .try_for_each(|nal| {
@@ -142,7 +144,7 @@ impl Decoder {
             self.drop_picture();
         }
         self.tag = None;
-        r
+        before.and(r)
     }
 
     /// Decodes one NAL unit. After an error in this NAL's own work the picture under
@@ -260,6 +262,10 @@ impl Decoder {
             direct_8x8_inference: sps.direct_8x8_inference,
         };
         mb::decode_slice(&mut r, &ctx, &mut cur.frame, cancel)?;
+        // A CAVLC slice ends at its stop bit; past it, the last macroblock read missing data.
+        if self.tag.is_some() && !pps.cabac && r.stop_bit() != Some(r.pos()) {
+            return Err(Error::InvalidData("slice data past its end"));
+        }
         cur.slices = cur.slices.saturating_add(1);
         Ok(())
     }
@@ -731,6 +737,40 @@ mod tests {
         assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
         dec.flush().unwrap();
         assert_eq!(drain(&mut dec), [0, 4]);
+    }
+
+    #[test]
+    fn a_push_refuses_a_cavlc_slice_read_past_its_stop_bit() {
+        let sets = param_sets(false);
+        // One I_PCM macroblock: one non-zero sample, then a zero-filled tail.
+        let whole = idr_slice(1, |w| {
+            w.ue(25); // mb_type I_PCM
+            w.u(3, 0); // pcm_alignment_zero_bit
+            w.u(8, 1);
+            (1..384).for_each(|_| w.u(8, 0));
+        });
+        // The same without the stop bit: the last 1 bit is now inside the first sample.
+        let cut = whole[..whole.len() - 1].to_vec();
+        let cancel = AtomicBool::new(false);
+        let mut dec = mp4(4, &sets);
+        let past = Err(Error::InvalidData("slice data past its end"));
+        assert_eq!(dec.push(&sample(4, std::slice::from_ref(&cut)), 0, &cancel), past);
+        dec.push(&sample(4, &[whole]), 1, &cancel).unwrap();
+        // push_nal keeps accepting it.
+        assert_eq!(dec.push_nal(&cut, &cancel), Ok(()));
+    }
+
+    #[test]
+    fn a_push_finishes_the_picture_push_nal_left_open_without_its_tag() {
+        let [sps, pps] = param_sets_for(66, (3, 1), false);
+        let mut dec = api();
+        // The open picture lacks a macroblock, which push_nal fills with zeros.
+        let nals = [sps, pps, idr_mbs(1, 2)];
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        let unit = [&[0, 0, 1][..], &idr_mbs(2, 3)].concat();
+        dec.push(&unit, 7, &AtomicBool::new(false)).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(0, 0), (7, 0)]);
     }
 
     #[test]
