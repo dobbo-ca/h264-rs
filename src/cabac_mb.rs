@@ -494,9 +494,8 @@ fn cbp_luma_inc(nb: Nb<'_>, luma: u8, b: usize) -> usize {
 
 /// condTermFlagN of a luma bin for the 8x8 block `blk` of the neighbouring macroblock `m`.
 fn cbp_outside(m: Option<&MbInfo>, blk: usize) -> usize {
-    cond(m, |m| {
-        m.kind != MbKind::Pcm && (m.skip || (m.cbp >> blk) & 1 == 0)
-    })
+    // I_PCM stores cbp 47 and a skipped macroblock 0.
+    cond(m, |m| (m.cbp >> blk) & 1 == 0)
 }
 
 /// ctxIdxInc of chroma bin 0 or 1 of coded_block_pattern (9.3.3.1.1.4, ctxIdxOffset 77),
@@ -507,11 +506,10 @@ fn cbp_chroma_inc(nb: Nb<'_>, bin1: bool) -> usize {
     cbp_chroma_flag(nb.a, need) + 2 * cbp_chroma_flag(nb.b, need) + if bin1 { 4 } else { 0 }
 }
 
-/// condTermFlagN of a chroma bin: I_PCM, or not P_Skip with CodedBlockPatternChroma >= `need`.
+/// condTermFlagN of a chroma bin: I_PCM (stored as cbp 47), or not P_Skip (cbp 0) with
+/// CodedBlockPatternChroma >= `need`.
 fn cbp_chroma_flag(m: Option<&MbInfo>, need: u8) -> usize {
-    cond(m, |m| {
-        m.kind == MbKind::Pcm || (!m.skip && m.cbp >> 4 >= need)
-    })
+    cond(m, |m| m.cbp >> 4 >= need)
 }
 
 /// coded_block_pattern of a macroblock that is not I_16x16: CodedBlockPatternLuma |
@@ -539,6 +537,11 @@ pub(crate) fn coded_block_pattern(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<u8> {
 pub(crate) fn transform_size_8x8_flag(c: &mut Cabac<'_>, nb: Nb<'_>) -> Result<bool> {
     let inc = cond(nb.a, |m| m.transform_8x8) + cond(nb.b, |m| m.transform_8x8);
     c.decision(399 + inc)
+}
+
+/// mb_field_decoding_flag: one bin, ctxIdx 70 + `inc` (9.3.3.1.1.2).
+pub(crate) fn mb_field_decoding_flag(c: &mut Cabac<'_>, inc: usize) -> Result<bool> {
+    c.decision(70 + inc)
 }
 
 /// end_of_slice_flag: DecodeTerminate (ctxIdx 276).
@@ -587,7 +590,8 @@ fn cbf_neighbours(blk: Block) -> [(bool, Block); 2] {
 fn cbf_inc(nb: Nb<'_>, cur: &MbInfo, blk: Block) -> usize {
     let flag = |m: Option<&MbInfo>, b: Block| match m {
         None => usize::from(cur.kind.is_intra()),
-        Some(m) => usize::from(m.kind == MbKind::Pcm || m.cbf & b.cbf_bit() != 0),
+        // I_PCM stores every bit set.
+        Some(m) => usize::from(m.cbf & b.cbf_bit() != 0),
     };
     let [(out_a, blk_a), (out_b, blk_b)] = cbf_neighbours(blk);
     flag(if out_a { nb.a } else { Some(cur) }, blk_a)

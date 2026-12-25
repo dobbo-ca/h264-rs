@@ -136,7 +136,7 @@ fn slice_qp(s: &SliceCtx<'_>) -> Result<u8> {
         .ok_or(Error::InvalidData("slice QP"))
 }
 
-/// slice_data() (7.3.4) of a CAVLC slice of an MBAFF frame (`f.mbaff`): macroblock pairs, the
+/// slice_data() (7.3.4) of a slice of an MBAFF frame (`f.mbaff`): macroblock pairs, the
 /// top macroblock first. CurrMbAddr is twice the pair, plus 1 for the bottom macroblock, while
 /// `f.mbs` keeps the raster of the frame. `s` is the slice as a frame macroblock sees it, and
 /// `field_poc` holds the order counts of the two fields of the frame. Errors as
@@ -152,12 +152,12 @@ pub(crate) fn decode_slice_mbaff(
     let views = [false, true].map(|bottom| FieldSlice::new(s, field_poc, bottom));
     let [top, bottom] = &views;
     let fields = [top.ctx(s), bottom.ctx(s)];
+    if s.pps.cabac {
+        return decode_slice_mbaff_cabac(r, s, &fields, f, qp, cancel);
+    }
     let width = f.width_mbs.max(1);
     // The column and row of the macroblock at CurrMbAddr `addr`, and its place in `f.mbs`.
-    let pos = |addr: usize| {
-        let (pair, b) = (addr / 2, addr % 2);
-        (pair % width, 2 * (pair / width) + b)
-    };
+    let pos = |addr: usize| pair_pos(width, addr);
     let raster = |addr: usize| {
         let (x, y) = pos(addr);
         y * width + x
@@ -227,6 +227,90 @@ pub(crate) fn decode_slice_mbaff(
     Ok(())
 }
 
+/// The column and row of the macroblock at CurrMbAddr `addr` of an MBAFF frame of `width`
+/// macroblocks.
+fn pair_pos(width: usize, addr: usize) -> (usize, usize) {
+    let (pair, b) = (addr / 2, addr % 2);
+    (pair % width, 2 * (pair / width) + b)
+}
+
+/// [`decode_slice_mbaff`] of a CABAC slice. A skipped top macroblock is decoded after the
+/// mb_skip_flag of the bottom one and the field flag that may follow it (7.3.4, 7.4.4).
+fn decode_slice_mbaff_cabac<'a>(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'a>,
+    fields: &[SliceCtx<'a>; 2],
+    f: &mut Frame,
+    mut qp: u8,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut c = cabac_start(r, s)?;
+    let ty = s.header.slice_type;
+    let slice = s.slice_num;
+    let width = f.width_mbs.max(1);
+    let raster = |addr: usize| {
+        let (x, y) = pair_pos(width, addr);
+        y * width + x
+    };
+    let mut addr = (s.header.first_mb_in_slice as usize).saturating_mul(2);
+    let mut prev_dqp = false;
+    let mut res = Residual::default();
+    // mb_field_decoding_flag of the current pair, and whether its top macroblock was skipped.
+    let (mut field, mut top_skipped) = (false, false);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let top = addr.is_multiple_of(2);
+        let (x, y) = pair_pos(width, addr);
+        if top {
+            // Until the flag is read, the contexts take the inferred one (9.3.3.1.1.1).
+            field = mbaff::inferred_field(f, (x, y), slice);
+        }
+        let skipped = ty != SliceType::I && {
+            let at = |xn, yn| {
+                mbaff::locate(f, (x, y), field, slice, (xn, yn), (16, 16)).map(|(m, ..)| m)
+            };
+            let nb = Nb {
+                a: at(-1, 0),
+                b: at(0, -1),
+            };
+            if ty == SliceType::B {
+                cabac_mb::mb_skip_flag_b(&mut c, nb)?
+            } else {
+                cabac_mb::mb_skip_flag(&mut c, nb)?
+            }
+        };
+        if !skipped && (top || top_skipped) {
+            let inc = mbaff::field_flag_inc(f, (x, y - y % 2), slice);
+            field = cabac_mb::mb_field_decoding_flag(&mut c, inc)?;
+        }
+        if skipped {
+            prev_dqp = false;
+        }
+        if top {
+            top_skipped = skipped;
+        } else if top_skipped {
+            let top_addr = addr - 1;
+            let v = view(s, fields, field, top_addr);
+            skip_mb::<true>(v, f, raster(top_addr), qp)?;
+        }
+        if !skipped {
+            c.field = field;
+            let v = view(s, fields, field, addr);
+            let mut e = Ent::Cabac(&mut c, &mut prev_dqp);
+            macroblock::<true>(&mut e, v, f, raster(addr), &mut qp, &mut res)?;
+        } else if !top {
+            skip_mb::<true>(view(s, fields, field, addr), f, raster(addr), qp)?;
+        }
+        // end_of_slice_flag follows the bottom macroblock only.
+        if !top && cabac_mb::end_of_slice_flag(&mut c)? {
+            return Ok(());
+        }
+        addr += 1;
+    }
+}
+
 /// The slice as the macroblock at CurrMbAddr `addr` sees it: `frame`, or in a field pair the
 /// context of its parity.
 fn view<'c, 'a>(
@@ -251,14 +335,8 @@ fn decode_slice_cabac<const MBAFF: bool>(
     mut qp: u8,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    while !r.pos().is_multiple_of(8) {
-        if !r.flag()? {
-            return Err(Error::InvalidData("cabac_alignment_one_bit"));
-        }
-    }
+    let mut c = cabac_start(r, s)?;
     let ty = s.header.slice_type;
-    let init_idc = (ty != SliceType::I).then_some(s.header.cabac_init_idc);
-    let mut c = Cabac::new(r.clone(), s.header.slice_qp, init_idc)?;
     c.field = s.header.field_pic;
     let mut prev_dqp = false;
     let mut addr = s.header.first_mb_in_slice as usize;
@@ -288,6 +366,17 @@ fn decode_slice_cabac<const MBAFF: bool>(
         }
         addr += 1;
     }
+}
+
+/// cabac_alignment_one_bits, then the engine of the slice (9.3.1).
+fn cabac_start<'a>(r: &mut BitReader<'a>, s: &SliceCtx<'_>) -> Result<Cabac<'a>> {
+    while !r.pos().is_multiple_of(8) {
+        if !r.flag()? {
+            return Err(Error::InvalidData("cabac_alignment_one_bit"));
+        }
+    }
+    let init_idc = (s.header.slice_type != SliceType::I).then_some(s.header.cabac_init_idc);
+    Cabac::new(r.clone(), s.header.slice_qp, init_idc)
 }
 
 /// The entropy decoder of a slice. Cabac also carries "the previous macroblock's mb_qp_delta
@@ -546,7 +635,7 @@ fn macroblock<const MBAFF: bool>(
     let ty = s.header.slice_type;
     let slice = s.slice_num;
     let field = s.header.field_pic;
-    let left = MBAFF.then(|| mbaff::left_counts(f, (mb_x, mb_y), field, slice));
+    let left = MBAFF.then(|| mbaff::left_column(f, (mb_x, mb_y), field, slice));
     let cnb = neighbours::<MBAFF>(f, left.as_ref(), (mb_x, mb_y), field, slice);
     let raw = e.mb_type(ty, cnb)?;
     // Tables 7-13 and 7-14: the inter types come first (P 0..=4, B 0..=22), then the intra
@@ -659,7 +748,7 @@ fn macroblock<const MBAFF: bool>(
 }
 
 /// The macroblocks nC and the CABAC contexts read: [`left_up`], or in an MBAFF frame the
-/// stand-in `left` of [`mbaff::left_counts`] and mbAddrB of Table 6-4.
+/// stand-in `left` of [`mbaff::left_column`] and mbAddrB of Table 6-4.
 fn neighbours<'a, const MBAFF: bool>(
     f: &'a Frame,
     left: Option<&'a Option<MbInfo>>,
@@ -1111,7 +1200,7 @@ fn inter_mb<const MBAFF: bool>(
     res: &mut Residual,
 ) -> Result<()> {
     let field = s.header.field_pic;
-    let left = MBAFF.then(|| mbaff::left_counts(f, pos, field, s.slice_num));
+    let left = MBAFF.then(|| mbaff::left_column(f, pos, field, s.slice_num));
     let nb = neighbours::<MBAFF>(f, left.as_ref(), pos, field, s.slice_num);
     let is_b = s.header.slice_type == SliceType::B;
     // The shape (0: 16x16, 1: 16x8, 2: 8x16, 3: four 8x8) and the prediction mode masks of the
@@ -1179,6 +1268,17 @@ fn inter_mb<const MBAFF: bool>(
     };
     // ref_idx_l0 of every partition, then ref_idx_l1; then mvd_l0, then mvd_l1.
     let ref0 = !is_b && mb_type == 4; // P_8x8ref0: ref_idx_l0 is not coded and 0.
+    // In an MBAFF frame the CABAC contexts of ref_idx and mvd read their neighbours through
+    // records of their own: a neighbour may be of the other kind.
+    let motion = (MBAFF && matches!(e, Ent::Cabac(..)))
+        .then(|| mbaff::motion_neighbours(f, pos, field, s.slice_num));
+    let mnb = match &motion {
+        Some([a, b]) => Nb {
+            a: a.as_ref(),
+            b: b.as_ref(),
+        },
+        None => nb,
+    };
     for list in 0..2 {
         for part in parts.as_slice() {
             if !part.first || (part.mode >> list) & 1 == 0 {
@@ -1188,7 +1288,7 @@ fn inter_mb<const MBAFF: bool>(
                 ref_pic(s, 0, 0)?;
                 0
             } else {
-                e.ref_idx(s, nb, &cur, (part.mb.0, part.mb.1), list)?
+                e.ref_idx(s, mnb, &cur, (part.mb.0, part.mb.1), list)?
             };
             set_ref(&mut cur, part.mb, list, idx);
         }
@@ -1200,8 +1300,8 @@ fn inter_mb<const MBAFF: bool>(
                 continue;
             }
             let (x, y, ..) = part.rect;
-            let dx = e.mvd(nb, &cur, (x, y), 0, list)?;
-            let dy = e.mvd(nb, &cur, (x, y), 1, list)?;
+            let dx = e.mvd(mnb, &cur, (x, y), 0, list)?;
+            let dy = e.mvd(mnb, &cur, (x, y), 1, list)?;
             let l = lx(&mut cur, list);
             for (blk, &p) in BLK_XY.iter().enumerate() {
                 if let (true, Some(v)) = (in_rect(part.rect, p), l.mvd.get_mut(blk)) {

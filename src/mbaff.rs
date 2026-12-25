@@ -1,9 +1,9 @@
 //! MBAFF frames (mb_adaptive_frame_field_flag 1, field_pic_flag 0): neighbouring locations
-//! (6.4.12.2, Table 6-4) and what a CAVLC slice reads through them, the flag a skipped pair infers
+//! (6.4.12.2, Table 6-4) and what a slice reads through them, the flag a skipped pair infers
 //! (7.4.4), and the slice as a field macroblock sees it. [`Frame::mbs`] keeps the raster of the
 //! frame: the pair at rows 2k and 2k + 1, top macroblock first.
 
-use crate::frame::{Frame, MbInfo, RefPic, blk_at};
+use crate::frame::{Frame, MbInfo, MbKind, RefPic, blk_at};
 use crate::intra::Neighbours;
 use crate::mb::{SliceCtx, usable};
 use crate::slice::SliceHeader;
@@ -44,37 +44,110 @@ pub(crate) fn locate(
     Some((m, xw, yw))
 }
 
-/// The left neighbour of a macroblock for nC (9.2.1): the column left of it comes from one or
-/// two macroblocks, so their counts are gathered into one record, in the right column of its
-/// blocks. None when the pair to the left is not available.
-pub(crate) fn left_counts(
+/// The left neighbour of a macroblock for nC (9.2.1) and the CABAC contexts other than those of
+/// ref_idx and mvd: the column left of it comes from one or two macroblocks, so this is the record
+/// of mbAddrA (6.4.11.1) with the counts, coded_block_flag bits and coded_block_pattern bits of
+/// that column gathered into the right column of its blocks. None when the pair to the left is not
+/// available.
+pub(crate) fn left_column(
     f: &Frame,
     pos: (usize, usize),
     field: bool,
     slice: u32,
 ) -> Option<MbInfo> {
     let at = |yn: isize, max: isize| locate(f, pos, field, slice, (-1, yn), (max, max));
-    at(0, 16)?;
-    let mut left = MbInfo::default();
-    let mut copy = |to: usize, from: &MbInfo, i: usize| {
-        if let (Some(to), Some(&n)) = (left.total_coeff.get_mut(to), from.total_coeff.get(i)) {
-            *to = n;
+    let (a, ..) = at(0, 16)?;
+    // The DC blocks are those of mbAddrA, as is CodedBlockPatternChroma.
+    let mut left = MbInfo {
+        cbf: a.cbf & (7 << 24),
+        cbp: a.cbp & 0x30,
+        ..*a
+    };
+    let copy = |left: &mut MbInfo, to: usize, from: &MbInfo, i: usize| {
+        if let (Some(t), Some(&n)) = (left.total_coeff.get_mut(to), from.total_coeff.get(i)) {
+            *t = n;
+            left.cbf |= ((from.cbf >> i) & 1) << to;
         }
     };
     for row in 0..4u8 {
         if let Some((m, _, yw)) = at(4 * isize::from(row), 16) {
-            copy(blk_at(12, 4 * usize::from(row)), m, blk_at(12, yw));
+            let to = blk_at(12, 4 * usize::from(row));
+            copy(&mut left, to, m, blk_at(12, yw));
+            if row.is_multiple_of(2) {
+                // luma8x8BlkIdx 1 or 3.
+                left.cbp |= ((m.cbp >> (2 * (yw / 8) + 1)) & 1) << (row + 1);
+            }
         }
     }
     for row in 0..2u8 {
         if let Some((m, _, yw)) = at(4 * isize::from(row), 8) {
             // The right chroma block of the row, of Cb and then Cr.
             for c in [16, 20] {
-                copy(c + 2 * usize::from(row) + 1, m, c + 2 * (yw / 4) + 1);
+                let to = c + 2 * usize::from(row) + 1;
+                copy(&mut left, to, m, c + 2 * (yw / 4) + 1);
             }
         }
     }
     Some(left)
+}
+
+/// mbAddrA and mbAddrB as the CABAC contexts of ref_idx_lX (9.3.3.1.1.6) and mvd_lX
+/// (9.3.3.1.1.7) read them: records of the right column of A and the bottom row of B, with the
+/// vertical mvd of a neighbour of the other kind scaled (9-15, 9-16) and each ref_idx replaced by
+/// its condTermFlag, 1 or 0 (9-12, 9-13).
+pub(crate) fn motion_neighbours(
+    f: &Frame,
+    pos: (usize, usize),
+    field: bool,
+    slice: u32,
+) -> [Option<MbInfo>; 2] {
+    [false, true].map(|above| -> Option<MbInfo> {
+        let at = |i: u8| {
+            let n = 4 * isize::from(i);
+            let loc = if above { (n, -1) } else { (-1, n) };
+            locate(f, pos, field, slice, loc, (16, 16))
+        };
+        at(0)?;
+        let mut view = MbInfo {
+            kind: MbKind::Inter,
+            ..MbInfo::default()
+        };
+        for i in 0..4u8 {
+            let Some((m, xw, yw)) = at(i) else {
+                continue;
+            };
+            let n = 4 * usize::from(i);
+            let to = if above { blk_at(n, 12) } else { blk_at(12, n) };
+            let from = blk_at(xw, yw);
+            for (dst, src) in [(&mut view.mvd, &m.mvd), (&mut view.mvd_l1, &m.mvd_l1)] {
+                if let (Some(dst), Some(&[x, y])) = (dst.get_mut(to), src.get(from)) {
+                    let y = match (field, m.field) {
+                        (true, false) => y / 2,
+                        (false, true) => y.saturating_mul(2),
+                        _ => y,
+                    };
+                    *dst = [x, y];
+                }
+            }
+            // A partition starts at the first row or column of an 8x8 block.
+            if !i.is_multiple_of(2) {
+                continue;
+            }
+            let q = from / 4;
+            let counts = m.kind == MbKind::Inter && !m.skip && (m.direct >> q) & 1 == 0;
+            let above_zero = i8::from(!field && m.field);
+            let lists = [
+                (&mut view.ref_idx, &m.ref_idx),
+                (&mut view.ref_idx_l1, &m.ref_idx_l1),
+            ];
+            for (dst, src) in lists {
+                if let (Some(dst), Some(&r)) = (dst.get_mut(to / 4), src.get(q)) {
+                    *dst = i8::from(counts && r > above_zero);
+                }
+            }
+        }
+        Some(view)
+    })
 }
 
 /// What intra prediction (8.3) and Intra4x4PredMode (8.3.1.1) read of the neighbours of a
@@ -120,11 +193,27 @@ pub(crate) fn intra(
 
 /// The inferred mb_field_decoding_flag (7.4.4) of the pair whose top macroblock is at `pos`:
 /// that of the pair to the left, else of the one above, each in the same slice, else frame.
-pub(crate) fn inferred_field(f: &Frame, (mb_x, mb_y): (usize, usize), slice: u32) -> bool {
+pub(crate) fn inferred_field(f: &Frame, pos: (usize, usize), slice: u32) -> bool {
+    left_and_above(f, pos, slice)
+        .next()
+        .is_some_and(|m| m.field)
+}
+
+/// ctxIdxInc of mb_field_decoding_flag (9.3.3.1.1.2) of the pair whose top macroblock is at
+/// `pos`: the number of field pairs among those to the left and above in the same slice.
+pub(crate) fn field_flag_inc(f: &Frame, pos: (usize, usize), slice: u32) -> usize {
+    left_and_above(f, pos, slice).filter(|m| m.field).count()
+}
+
+/// The top macroblocks of the pairs A and B (6.4.10) of the pair at `pos` that are available.
+fn left_and_above(
+    f: &Frame,
+    (mb_x, mb_y): (usize, usize),
+    slice: u32,
+) -> impl Iterator<Item = &MbInfo> {
     [(-1, 0), (0, -2)]
         .into_iter()
-        .find_map(|(dx, dy)| f.avail::<true>(mb_x, mb_y, dx, dy, slice))
-        .is_some_and(|m| m.field)
+        .filter_map(move |(dx, dy)| f.avail::<true>(mb_x, mb_y, dx, dy, slice))
 }
 
 /// What the field macroblocks of one parity change in their slice: a header with
@@ -267,7 +356,6 @@ pub(crate) fn neighbour_location(
 mod tests {
     use super::Pair::{A, B, C, Cur, D};
     use super::*;
-    use crate::frame::MbKind;
     use crate::ledger::Ledger;
     use std::sync::Arc;
 
@@ -319,6 +407,58 @@ mod tests {
             // Intra4x4PredMode reads one macroblock per block: the top one for even rows.
             assert!(n.left.iter().all(Option::is_some), "{bottom}");
         }
+    }
+
+    #[test]
+    fn cabac_neighbours_of_the_other_kind_of_pair() {
+        // A frame pair left of a field macroblock: the upper macroblock is skipped, the lower
+        // one has coded blocks, a reference index of 1 and a vertical mvd of 9.
+        let i = MbKind::Inter;
+        let mut f = decoded(&[(0, 0, i, false), (0, 1, i, false)]);
+        f.mbs[0].skip = true;
+        f.mbs[2] = MbInfo {
+            cbp: 0x2F,
+            cbf: 0x07FF_FFFF,
+            total_coeff: [3; 24],
+            ref_idx: [1; 4],
+            mvd: [[5, 9]; 16],
+            ..f.mbs[2]
+        };
+        let left = left_column(&f, (1, 0), true, 0).unwrap();
+        // mbAddrA is the skipped macroblock; rows 8..16 of the column are in the lower one.
+        assert!(left.skip);
+        assert_eq!(left.cbp, 0b1000);
+        assert_eq!(left.cbf >> 24, 0);
+        for (blk, coded) in [(5, 0), (13, 1), (15, 1), (17, 0), (19, 1), (23, 1)] {
+            assert_eq!((left.cbf >> blk) & 1, coded, "{blk}");
+            assert_eq!(u32::from(left.total_coeff[blk]), 3 * coded, "{blk}");
+        }
+        let [a, b] = motion_neighbours(&f, (1, 0), true, 0);
+        let a = a.unwrap();
+        assert!(b.is_none());
+        assert_eq!((a.ref_idx[1], a.ref_idx[3]), (0, 1));
+        assert_eq!((a.mvd[5], a.mvd[13]), ([0, 0], [5, 4]));
+        // The other way round, a field reference index of 1 is frame index 0.
+        let mut f = decoded(&[(0, 0, i, true), (0, 1, i, true)]);
+        for i in [0, 2] {
+            f.mbs[i].ref_idx = [1; 4];
+            f.mbs[i].ref_idx_l1 = [2; 4];
+            f.mbs[i].mvd = [[5, 9]; 16];
+        }
+        let [a, _] = motion_neighbours(&f, (1, 0), false, 0);
+        let a = a.unwrap();
+        assert_eq!((a.ref_idx[1], a.ref_idx_l1[1], a.mvd[5]), (0, 1, [5, 18]));
+    }
+
+    #[test]
+    fn mb_field_decoding_flag_counts_the_field_pairs_left_and_above() {
+        let i = MbKind::Inter;
+        let left = [(0, 2, i, true), (0, 3, i, true)];
+        let above = [(1, 0, i, true), (1, 1, i, true)];
+        let both = decoded(&[left, above].concat());
+        assert_eq!(field_flag_inc(&both, (1, 2), 0), 2);
+        assert_eq!(field_flag_inc(&decoded(&above), (1, 2), 0), 1);
+        assert_eq!(field_flag_inc(&decoded(&above), (1, 2), 1), 0);
     }
 
     const T: bool = true;
