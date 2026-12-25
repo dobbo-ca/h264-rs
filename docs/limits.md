@@ -8,7 +8,7 @@ There is no unlimited entry point: every call takes a `Limits`.
 | `max_width` | 16384 luma samples | coded width, when the SPS is parsed | `WidthLimit` |
 | `max_height` | 16384 luma rows | coded height, when the SPS is parsed | `HeightLimit` |
 | `max_pixels` | `1 << 28` | coded width x height, when the SPS is parsed | `PixelLimit` |
-| `max_pictures` | `1 << 20` | at the first slice of each picture, over the decoder's life | `PictureLimit` |
+| `max_pictures` | `1 << 20` | at the first slice of each picture (a field pair counts once), over the decoder's life | `PictureLimit` |
 
 The cancel flag is not a `Limits` field. It is read before every NAL unit and every
 macroblock (`Cancelled`).
@@ -20,6 +20,7 @@ macroblock (`Cancelled`).
 | Fixed reserve | 64 KiB | never (booked at the start) |
 | Frame of the DPB pool, per macroblock: planes | 384 | when the frame is freed (size change, drop of the decoder) |
 | Same frame, per macroblock: `MbInfo` (modes, coefficient counts, the motion store) | `size_of::<MbInfo>()` | with the frame |
+| Half-height frame a field is decoded in, per macroblock of a field | `384 + size_of::<MbInfo>()` | size change, drop of the decoder |
 | Output picture | cropped width x height x 3/2, plus the picture, plane and queue records | when `next_picture` hands it out; `decode_into` keeps it until it returns |
 | Unescaped NAL payload (RBSP) | payload length | after the NAL unit |
 | SEI message (`Options::metadata`) | payload length plus two `SeiMessage` records | with the output picture that carries it, else when its picture is dropped or its frame reused; a waiting one at `flush` |

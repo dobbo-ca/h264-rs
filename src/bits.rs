@@ -185,6 +185,13 @@ impl BitWriter {
         self.ue(k as u32);
     }
 
+    /// Zero bits up to the next byte, as pcm_alignment_zero_bit.
+    pub fn align(&mut self) {
+        while !self.nbits.is_multiple_of(8) {
+            self.flag(false);
+        }
+    }
+
     /// Appends rbsp_trailing_bits() and returns the bytes.
     pub fn finish(mut self) -> Vec<u8> {
         self.flag(true);

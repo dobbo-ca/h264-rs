@@ -5,9 +5,10 @@
 //! transform_size_8x8_flag: LevelScale8x8 (8.5.9), scaling and the 8x8 inverse transform of a
 //! luma residual block (8.5.13).
 //!
-//! Index conventions: lists from the bitstream (coefficient levels, scaling lists) are in
-//! zig-zag scan order (Table 8-13, frame macroblocks); 4x4 arrays here are raster,
-//! `4 * i + j` for c_ij with i the row and j the column (8.5.14 writes u_ij at x + j, y + i).
+//! Index conventions: lists from the bitstream (coefficient levels, scaling lists) are in scan
+//! order: zig-zag (Table 8-13), or for the coefficient levels of a field macroblock the field
+//! scan; 4x4 arrays here are raster, `4 * i + j` for c_ij with i the row and j the column
+//! (8.5.14 writes u_ij at x + j, y + i).
 //! QP values are QP'Y and QP'C, which equal QPY and QPC for 8-bit video.
 //!
 //! All arithmetic on coefficient values is wrapping or saturating: levels come from the
@@ -31,7 +32,10 @@ pub(crate) type ListScale8 = [[i32; 64]; 6];
 pub(crate) type LevelScale8 = [ListScale8; 2];
 
 /// Table 8-13, zig-zag row: raster position `4 * i + j` of c_ij for scan index idx.
-const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+pub(crate) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+/// Table 8-13, field scan row: as [`ZIGZAG`], for the coefficient levels of a field macroblock.
+pub(crate) const FIELD: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
 
 /// Table 8-14, 8x8 zig-zag row: raster position `8 * i + j` of c_ij for scan index idx.
 const ZIGZAG8: [usize; 64] = [
@@ -127,9 +131,9 @@ fn hadamard4(v: [i32; 4]) -> [i32; 4] {
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
-pub(crate) fn luma_dc(c: &[i32; 16], qp: u8, ls: &ListScale) -> [i32; 16] {
+pub(crate) fn luma_dc(c: &[i32; 16], qp: u8, ls: &ListScale, scan: &[usize; 16]) -> [i32; 16] {
     let mut m = [0i32; 16];
-    for (&v, &pos) in c.iter().zip(ZIGZAG.iter()) {
+    for (&v, &pos) in c.iter().zip(scan.iter()) {
         m[pos] = v;
     }
     let mut t = [0i32; 16];
@@ -186,11 +190,17 @@ pub(crate) fn chroma_dc(c: &[i32; 4], qp: u8, ls: &ListScale) -> [i32; 4] {
     clippy::indexing_slicing,
     reason = "fixed-size arrays, every index below 16 or 6"
 )]
-pub(crate) fn dequant_4x4(c: &[i32; 16], dc: Option<i32>, qp: u8, ls: &ListScale) -> [i32; 16] {
+pub(crate) fn dequant_4x4(
+    c: &[i32; 16],
+    dc: Option<i32>,
+    qp: u8,
+    ls: &ListScale,
+    scan: &[usize; 16],
+) -> [i32; 16] {
     let qp = u32::from(qp.min(51));
     let row = &ls[(qp % 6) as usize];
     let mut d = [0i32; 16];
-    for (idx, (&level, &pos)) in c.iter().zip(ZIGZAG.iter()).enumerate() {
+    for (idx, (&level, &pos)) in c.iter().zip(scan.iter()).enumerate() {
         let prod = level.wrapping_mul(row[pos]);
         d[pos] = match dc {
             Some(dc) if idx == 0 => dc,
@@ -514,7 +524,7 @@ mod tests {
         let mut c = [0i32; 16];
         c[0] = 1;
         // qp 24: d00 = 160, every residual sample (160 + 32) >> 6 = 3.
-        let d = dequant_4x4(&c, None, 24, &ls[0]);
+        let d = dequant_4x4(&c, None, 24, &ls[0], &ZIGZAG);
         assert_eq!(d[0], 160);
         let mut plane = [100u8; 16];
         idct_add(&mut plane, 4, 0, 0, &d);
@@ -528,10 +538,10 @@ mod tests {
         c[1] = 1;
         c[2] = 1;
         c[15] = 1;
-        let d = dequant_4x4(&c, None, 24, &ls[0]);
+        let d = dequant_4x4(&c, None, 24, &ls[0], &ZIGZAG);
         assert_eq!((d[1], d[4], d[15]), (208, 208, 16 * 16));
         // qp 0: (c * LS + 8) >> 4.
-        let d = dequant_4x4(&c, None, 0, &ls[0]);
+        let d = dequant_4x4(&c, None, 0, &ls[0], &ZIGZAG);
         assert_eq!((d[1], d[4], d[15]), (13, 13, 16));
     }
 
@@ -540,7 +550,7 @@ mod tests {
         let ls = level_scale(&flat());
         let mut c = [0i32; 16];
         c[0] = 99;
-        assert_eq!(dequant_4x4(&c, Some(-7), 30, &ls[0])[0], -7);
+        assert_eq!(dequant_4x4(&c, Some(-7), 30, &ls[0], &ZIGZAG)[0], -7);
     }
 
     #[test]
@@ -549,12 +559,12 @@ mod tests {
         let mut c = [0i32; 16];
         c[0] = 1;
         // qp 36: f = 1 everywhere, dcY = 1 * 160 << 0.
-        assert_eq!(luma_dc(&c, 36, &ls[0]), [160; 16]);
+        assert_eq!(luma_dc(&c, 36, &ls[0], &ZIGZAG), [160; 16]);
         // Scan index 1 is c01: f_ij = (+1, +1, -1, -1) along j; block (row 0, col 2) is
         // luma4x4BlkIdx 4.
         let mut c = [0i32; 16];
         c[1] = 1;
-        let dc = luma_dc(&c, 36, &ls[0]);
+        let dc = luma_dc(&c, 36, &ls[0], &ZIGZAG);
         assert_eq!(dc[0], 160);
         assert_eq!(dc[1], 160);
         assert_eq!(dc[4], -160);
@@ -563,7 +573,26 @@ mod tests {
         // Low qp rounds: qp 0: (1 * 160 + 32) >> 6 = 3.
         c = [0; 16];
         c[0] = 1;
-        assert_eq!(luma_dc(&c, 0, &ls[0]), [3; 16]);
+        assert_eq!(luma_dc(&c, 0, &ls[0], &ZIGZAG), [3; 16]);
+    }
+
+    #[test]
+    fn the_field_scan_runs_down_the_columns_first() {
+        let ls = level_scale(&flat());
+        // Table 8-13, field row: c_ij of scan index 0..16, as 10 * i + j.
+        let c_ij = [0, 10, 1, 20, 30, 11, 21, 31, 2, 12, 22, 32, 3, 13, 23, 33];
+        for (idx, v) in c_ij.into_iter().enumerate() {
+            let mut c = [0i32; 16];
+            c[idx] = 1;
+            let d = dequant_4x4(&c, None, 24, &ls[0], &FIELD);
+            let want = Some(4 * (v / 10) + v % 10);
+            assert_eq!(d.iter().position(|&v| v != 0), want, "{idx}");
+        }
+        // The luma DC levels too: scan index 1 is c10, rows of dcY (+1, +1, -1, -1).
+        let mut c = [0i32; 16];
+        c[1] = 1;
+        let dc = luma_dc(&c, 36, &ls[0], &FIELD);
+        assert_eq!((dc[1], dc[2], dc[8]), (160, 160, -160));
     }
 
     #[test]
@@ -606,10 +635,10 @@ mod tests {
         let ls = level_scale(&flat());
         for qp in [0u8, 23, 24, 35, 36, 51, 255] {
             let c16 = [i32::MAX; 16];
-            let d = dequant_4x4(&c16, None, qp, &ls[0]);
+            let d = dequant_4x4(&c16, None, qp, &ls[0], &FIELD);
             let mut plane = [128u8; 16];
             idct_add(&mut plane, 4, 0, 0, &d);
-            let _ = luma_dc(&[i32::MIN; 16], qp, &ls[0]);
+            let _ = luma_dc(&[i32::MIN; 16], qp, &ls[0], &FIELD);
             let _ = chroma_dc(&[i32::MAX, i32::MIN, i32::MAX, i32::MIN], qp, &ls[1]);
         }
         let mut plane = [0u8; 16];

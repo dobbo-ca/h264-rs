@@ -102,11 +102,13 @@ fn motion(m: &MbInfo, blk: usize) -> [Option<Mv>; 2] {
 }
 
 /// The bS 1 motion rules of 8.7.2.1 (mixedModeEdgeFlag 0): the pictures are compared as a
-/// multiset, without regard to the list or the index (NOTE 1).
-fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2]) -> bool {
+/// multiset, without regard to the list or the index (NOTE 1). Vertical components differ from
+/// `min_y` quarter samples on: 4, and 2 in a field picture, whose units are field samples
+/// (NOTE 3).
+fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2], min_y: i32) -> bool {
     let far = |a: [i16; 2], b: [i16; 2]| {
         (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
-            || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+            || (i32::from(a[1]) - i32::from(b[1])).abs() >= min_y
     };
     match (p, q) {
         ([None, None], [None, None]) => false,
@@ -130,12 +132,12 @@ fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2]) -> bool {
     }
 }
 
-/// The bS (8.7.2.1, frame macroblocks) of each 4-sample segment of luma edge `n` (0..4),
-/// vertical or horizontal, of `q`; `p` is the left or upper macroblock for `n` 0 and `q` itself
-/// otherwise, `coded_p` and `coded_q` their [`coded_mask`]. Intra: 4 on a macroblock edge, else
-/// 3; 2 when either block is coded; 1 when the number of motion vectors or the set of
-/// reference pictures differs, or the vectors differ by 4 or more quarter samples as the four
-/// bS 1 rules of 8.7.2.1 say.
+/// The bS (8.7.2.1) of each 4-sample segment of luma edge `n` (0..4), vertical or horizontal, of
+/// `q`; `p` is the left or upper macroblock for `n` 0 and `q` itself otherwise, `coded_p` and
+/// `coded_q` their [`coded_mask`], `field` set in a field picture. Intra: 4 on a macroblock
+/// edge (3 on a horizontal one in a field), else 3; 2 when either block is coded; 1 when the
+/// number of motion vectors or the set of reference pictures differs, or the vectors differ as
+/// the four bS 1 rules of 8.7.2.1 say ([`motion_differs`]).
 fn luma_bs(
     p: &MbInfo,
     coded_p: u16,
@@ -377,17 +379,18 @@ pub(crate) fn filter_scalar(plane: &mut [u8], stride: usize, x: usize, y: usize,
 ///   current macroblock's `filter_idc` is 1, or when it is 2 and the neighbour's `slice`
 ///   differs; internal edges are filtered unless `filter_idc` is 1.
 /// - With `transform_8x8` the internal luma edges 1 and 3 (x or y = 4, 12) are not filtered.
-/// - bS (8.7.2.1, frames): 4 on a macroblock edge when either side is intra, 3 on an internal
-///   edge of an intra macroblock; for inter macroblocks 2 when either 4x4 block has
-///   `total_coeff` > 0, else 1 when the number of vectors or the set of reference pictures
-///   (`ref_id` / `ref_id_l1` of the lists with `ref_idx` >= 0, list and index ignored) differs
-///   or the vectors differ by >= 4 as the four rules of 8.7.2.1 say.
+/// - bS (8.7.2.1): 4 on a macroblock edge when either side is intra (3 on a horizontal one with
+///   `field`), 3 on an internal edge of an intra macroblock; for inter macroblocks 2 when either
+///   4x4 block has `total_coeff` > 0, else 1 when the number of vectors or the set of reference
+///   pictures (`ref_id` / `ref_id_l1` of the lists with `ref_idx` >= 0, list and index ignored)
+///   differs or the vectors differ by >= 4 (vertically 2 with `field`) as the four rules of
+///   8.7.2.1 say.
 /// - filterOffsetA/B: `filter_offset_a`/`filter_offset_b` of the macroblock containing q0
 ///   (the current one). qPp/qPq: `qp_y` for luma, `qp_c[0]`/`qp_c[1]` for Cb/Cr, of the
 ///   macroblock on each side (I_PCM already stored as described there).
 /// - Chroma (4:2:0): edges 0 and 2 of the 4x4 luma grid, i.e. chroma x or y = 0 and 4 of each
 ///   macroblock, with the bS of the luma edge at the matching position (8.7.2).
-pub(crate) fn deblock_frame(f: &mut Frame) {
+pub(crate) fn deblock_frame(f: &mut Frame, field: bool) {
     let Frame {
         width_mbs,
         planes,
@@ -414,10 +417,10 @@ pub(crate) fn deblock_frame(f: &mut Frame) {
                 // transform_size_8x8_flag 1: no luma edges 1 and 3 (8.7). Chroma keeps its
                 // own edges, which read the slots of luma edges 0 and 2.
                 *slot = if n == 0 {
-                    side.map(|p| (p, luma_bs(p, coded_mask(p), cur, coded, vertical, n)))
+                    side.map(|p| (p, luma_bs(p, coded_mask(p), cur, coded, vertical, n, field)))
                 } else {
                     (!cur.transform_8x8 || n == 2)
-                        .then(|| (cur, luma_bs(cur, coded, cur, coded, vertical, n)))
+                        .then(|| (cur, luma_bs(cur, coded, cur, coded, vertical, n, field)))
                 };
             }
         }
@@ -495,7 +498,7 @@ mod tests {
         let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 2, MbKind::I16x16, 40, 0);
         step(&mut f, 16, 100, 110);
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         for row in f.planes[0].chunks(32) {
             assert_eq!(
                 row[11..21],
@@ -510,7 +513,7 @@ mod tests {
         let l = Arc::new(Ledger::default());
         let mut f = frame(&l, 1, MbKind::I4x4, 40, 0);
         step(&mut f, 8, 100, 110);
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         for row in f.planes[0].chunks(16) {
             assert_eq!(row[5..10], [100, 102, 104, 106, 107]);
         }
@@ -522,13 +525,13 @@ mod tests {
         let mut f = frame(&l, 2, MbKind::I16x16, 40, 1);
         step(&mut f, 16, 100, 110);
         let before = f.planes[0].clone();
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         assert_eq!(f.planes[0], before);
         for (i, m) in f.mbs.iter_mut().enumerate() {
             m.filter_idc = 2;
             m.slice = i as u32;
         }
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         assert_eq!(f.planes[0], before);
     }
 
@@ -538,7 +541,7 @@ mod tests {
         let mut f = frame(&l, 2, MbKind::Pcm, 0, 0);
         step(&mut f, 16, 100, 110);
         let before = f.planes[0].clone();
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         assert_eq!(f.planes[0], before);
     }
 
@@ -552,14 +555,14 @@ mod tests {
                 *s = if i < 8 { 100 } else { 110 };
             }
         }
-        deblock_frame(&mut f);
+        deblock_frame(&mut f, false);
         // bS 4, chroma style: p0' = (2*p1 + p0 + q1 + 2) >> 2, q0' = (2*q1 + q0 + p1 + 2) >> 2.
         assert_eq!(f.planes[1][5..11], [100, 100, 103, 108, 110, 110]);
     }
 
     /// `luma_bs` with the coded masks of its two sides.
     fn edge_bs(p: &MbInfo, q: &MbInfo, vertical: bool, n: usize) -> [u8; 4] {
-        luma_bs(p, coded_mask(p), q, coded_mask(q), vertical, n)
+        luma_bs(p, coded_mask(p), q, coded_mask(q), vertical, n, false)
     }
 
     fn inter(mv: [i16; 2], ref_id: u8) -> MbInfo {
@@ -737,7 +740,7 @@ mod tests {
                 }
                 step(&mut f, x, 100, 110);
                 let before = f.planes[0].clone();
-                deblock_frame(&mut f);
+                deblock_frame(&mut f, false);
                 f.planes[0] != before
             };
             assert!(!run(4, true));
@@ -745,6 +748,47 @@ mod tests {
             assert!(run(4, false));
             assert!(run(8, true));
         }
+    }
+
+    #[test]
+    fn a_field_picture_has_bs_3_on_horizontal_macroblock_edges() {
+        let l = Arc::new(Ledger::default());
+        // Rows 13..19 across the edge between two intra macroblocks, one above the other.
+        for (field, want) in [
+            (false, [101, 103, 104, 106, 108, 109]),
+            (true, [100, 102, 104, 106, 107, 110]),
+        ] {
+            l.reset(1 << 20).unwrap();
+            let mut f = Frame::new(1, 2, &l).unwrap();
+            for m in &mut f.mbs {
+                m.kind = MbKind::I16x16;
+                m.qp_y = 40;
+                m.qp_c = [40; 2];
+            }
+            f.planes[0][..16 * 16].fill(100);
+            f.planes[0][16 * 16..].fill(110);
+            deblock_frame(&mut f, field);
+            let column: Vec<u8> = (13..19).map(|y| f.planes[0][16 * y]).collect();
+            assert_eq!(column, want, "{field}");
+        }
+        // The vertical edges keep bS 4.
+        let mut f = frame(&l, 2, MbKind::I16x16, 40, 0);
+        step(&mut f, 16, 100, 110);
+        deblock_frame(&mut f, true);
+        assert_eq!(f.planes[0][13..19], [101, 103, 104, 106, 108, 109]);
+    }
+
+    #[test]
+    fn a_field_picture_compares_vertical_vectors_in_field_samples() {
+        let p = inter([0, 0], 0);
+        let bs = |mv, field| {
+            let q = inter(mv, 0);
+            luma_bs(&p, coded_mask(&p), &q, coded_mask(&q), false, 0, field)
+        };
+        assert_eq!(bs([0, 2], false), [0; 4]);
+        assert_eq!(bs([0, 2], true), [1; 4]);
+        assert_eq!(bs([0, 1], true), [0; 4]);
+        assert_eq!(bs([2, 0], true), [0; 4]);
     }
 
     #[test]
@@ -881,7 +925,7 @@ mod tests {
             if coded(p, blk_p) || coded(q, blk_q) {
                 return 2;
             }
-            u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q)))
+            u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q), 4))
         }
 
         pub(super) fn edge_bs(p: &MbInfo, q: &MbInfo, vertical: bool, n: usize) -> [u8; 4] {

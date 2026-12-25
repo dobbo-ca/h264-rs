@@ -381,6 +381,8 @@ struct Mb {
     t8: bool,
     chroma_mode: u8,
     cbp_c: u8,
+    /// The inverse 4x4 scan (Table 8-13) of the coefficient levels.
+    scan: &'static [usize; 16],
 }
 
 /// The levels of one macroblock, in scan order, and the TotalCoeff of each block. One per
@@ -509,6 +511,7 @@ fn macroblock(
         t8,
         chroma_mode,
         cbp_c,
+        scan: scan(s),
     };
     reconstruct(f, s.scale, s.scale8, &m, res)?;
     let info = MbInfo {
@@ -580,6 +583,15 @@ fn qp_delta(e: &mut Ent<'_, '_>, qp: &mut u8, present: bool) -> Result<()> {
     let v = (i32::from(*qp) + delta + 52) % 52;
     *qp = u8::try_from(v).unwrap_or(0);
     Ok(())
+}
+
+/// The scan of the macroblocks of the slice: a field picture has field macroblocks.
+fn scan(s: &SliceCtx<'_>) -> &'static [usize; 16] {
+    if s.header.field_pic {
+        &transform::FIELD
+    } else {
+        &transform::ZIGZAG
+    }
 }
 
 /// QPC of Cb and Cr for the luma QP `qp`.
@@ -1055,6 +1067,7 @@ fn inter_mb(
             t8,
             chroma_mode: 0,
             cbp_c: cbp >> 4,
+            scan: scan(s),
         };
         reconstruct(f, s.scale, s.scale8, &mb, res)?;
         (res.tc, res.cbf)
@@ -1333,12 +1346,12 @@ fn add_block(
     plane: &mut [u8],
     stride: usize,
     (x, y): (usize, usize),
-    lv: &[i32; 16],
+    (lv, scan): (&[i32; 16], &[usize; 16]),
     dc: Option<i32>,
     qp: u8,
     ls: &ListScale,
 ) {
-    let d = transform::dequant_4x4(lv, dc, qp, ls);
+    let d = transform::dequant_4x4(lv, dc, qp, ls, scan);
     transform::idct_add(plane, stride, x, y, &d);
 }
 
@@ -1394,7 +1407,7 @@ fn reconstruct(
             // The prediction is in the frame already (8.4.2); only the residual is added.
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
                 if tc(blk) != 0 {
-                    add_block(py, sy, (lx + bx, ly + by), lv, None, m.qp, &scale[3]);
+                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), None, m.qp, &scale[3]);
                 }
             }
         }
@@ -1402,19 +1415,19 @@ fn reconstruct(
             for (blk, (&mode, &(bx, by))) in modes.iter().zip(&BLK_XY).enumerate() {
                 intra::pred_4x4(py, sy, m.x, m.y, blk, mode, m.nb)?;
                 if let (Some(lv), true) = (res.luma.get(blk), tc(blk) != 0) {
-                    add_block(py, sy, (lx + bx, ly + by), lv, None, m.qp, &scale[0]);
+                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), None, m.qp, &scale[0]);
                 }
             }
         }
         Luma::I16(mode) => {
             intra::pred_16x16(py, sy, m.x, m.y, *mode, m.nb)?;
-            let dc = transform::luma_dc(&res.luma_dc, m.qp, &scale[0]);
+            let dc = transform::luma_dc(&res.luma_dc, m.qp, &scale[0], m.scan);
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
                 let d = dc.get(blk).copied().unwrap_or(0);
                 if d != 0 || tc(blk) != 0 {
                     // No AC levels: `lv` may be an earlier macroblock's.
                     let lv = if tc(blk) != 0 { lv } else { &[0; 16] };
-                    add_block(py, sy, (lx + bx, ly + by), lv, Some(d), m.qp, &scale[0]);
+                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), Some(d), m.qp, &scale[0]);
                 }
             }
         }
@@ -1444,7 +1457,7 @@ fn reconstruct(
                 } else {
                     &[0; 16]
                 };
-                add_block(plane, sc, pos, lv, Some(d), qp, ls);
+                add_block(plane, sc, pos, (lv, m.scan), Some(d), qp, ls);
             }
         }
     }
