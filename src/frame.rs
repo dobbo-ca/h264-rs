@@ -251,20 +251,34 @@ impl MbInfo {
 /// One entry of RefPicList0 or RefPicList1 as the macroblock layer sees it (8.4.2.1).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefPic<'a> {
-    /// The pool slot of the picture in the DPB: equal ids are the same picture. Unique among
-    /// the pictures in the DPB while the current picture is decoded, and never the slot of the
-    /// current picture.
+    /// `slot << 2 | parity`: the pool slot of the frame in the DPB, and 0 for the whole frame,
+    /// 1 for its top field or 2 for its bottom field. Equal ids are the same picture, unique
+    /// among the pictures in the DPB while the current picture is decoded. A second field may
+    /// refer to the first field of its own frame.
     pub id: u8,
     /// The decoded and deblocked frame. Its size equals the current frame's (reflist.rs
     /// checks this when it builds the list).
     pub frame: &'a Frame,
-    /// PicOrderCnt of the frame as the DPB holds it now (`dpb::Entry::poc`: 0 after its own
-    /// mmco5), for DiffPicOrderCnt in temporal direct (8-201, 8-202) and implicit weights
-    /// (8.4.3).
-    pub poc: i32,
+    /// TopFieldOrderCnt and BottomFieldOrderCnt of the frame as the DPB holds them now
+    /// (`dpb::Entry::poc`: relative to itself after its own mmco5). [`RefPic::poc`] is the one of
+    /// the picture referred to.
+    pub field_poc: [i32; 2],
     /// Marked "used for long-term reference" now (colZeroFlag of 8.4.1.2.2, the long-term
     /// rules of 8.4.1.2.3 and 8.4.3).
     pub long_term: bool,
+}
+
+impl RefPic<'_> {
+    /// PicOrderCnt of the frame or field (8-1), for DiffPicOrderCnt in temporal direct (8-201,
+    /// 8-202) and implicit weights (8.4.3).
+    pub(crate) fn poc(&self) -> i32 {
+        let [top, bottom] = self.field_poc;
+        match self.id & 3 {
+            1 => top,
+            2 => bottom,
+            _ => top.min(bottom),
+        }
+    }
 }
 
 /// A decoded picture or the picture under construction, before cropping.

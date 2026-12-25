@@ -67,8 +67,11 @@ struct Current {
     scale: LevelScale,
     /// LevelScale8x8 of the same matrix (Intra_8x8 and inter 8x8 luma lists).
     scale8: LevelScale8,
-    /// PicOrderCnt as decoded (before an mmco5 reset, which the DPB applies when storing).
-    poc: i32,
+    /// TopFieldOrderCnt and BottomFieldOrderCnt as decoded (before an mmco5 reset, which the DPB
+    /// applies when storing).
+    poc: [i32; 2],
+    /// [`SliceHeader::parity`].
+    parity: u8,
     /// Slices decoded so far; the number of the next one.
     slices: u32,
     /// dec_ref_pic_marking() of the first slice (every slice carries the same).
@@ -256,10 +259,11 @@ impl Decoder {
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
+        // PicOrderCnt of the current picture (8-1).
+        let poc = self.cur.as_ref().map_or(0, |c| c.poc[0].min(c.poc[1]));
         let (refs, refs_l1) = match h.slice_type {
             SliceType::P => (reflist::p_list(&self.dpb, &h, sps)?, Vec::new()),
             SliceType::B => {
-                let poc = self.cur.as_ref().map_or(0, |c| c.poc);
                 let [l0, l1] = reflist::b_lists(&self.dpb, &h, sps, poc)?;
                 (l0, l1)
             }
@@ -278,7 +282,7 @@ impl Decoder {
             scale8: &cur.scale8,
             refs: &refs,
             refs_l1: &refs_l1,
-            poc: cur.poc,
+            poc,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
         mb::decode_slice(&mut r, &ctx, &mut cur.frame, cancel)?;
@@ -333,6 +337,7 @@ impl Decoder {
             scale: transform::level_scale(&matrix),
             scale8: transform::level_scale_8x8(&matrix),
             poc,
+            parity: h.parity(),
             slices: 0,
             marking: h.marking.clone(),
             max_num_ref_frames: sps.max_num_ref_frames,
@@ -363,6 +368,7 @@ impl Decoder {
             reference: !cur.id.non_ref,
             idr: cur.id.idr,
             frame_num: cur.id.frame_num,
+            parity: cur.parity,
             marking: cur.marking,
             info: cur.info,
             crop: cur.crop,
