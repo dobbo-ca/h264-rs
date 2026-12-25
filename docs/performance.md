@@ -100,8 +100,7 @@ same speedup factors applied to the 4K profile:
 ## 3. Pull requests, in order
 
 Gate for each: the 100 JVT streams and the 12 camera clips stay bit exact (`parity.yml`,
-`corpus.yml`), and `profile.yml` is dispatched on the branch (by itself it only runs for changes
-under `tests/profile`). The fps columns are cumulative estimates.
+`corpus.yml`), and `profile.yml` is dispatched on the branch (it does not run by itself). The fps columns are cumulative estimates.
 
 | # | change | x86_64 fps | arm64 fps |
 |---|---|---|---|

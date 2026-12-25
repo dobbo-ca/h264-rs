@@ -8,7 +8,7 @@
 # It also compares the two oracles, ffmpeg's frames with the JVT yuv (report only).
 # For FI1_Sony_E it also compares a copy with two unpaired fields against ffmpeg.
 # Writes <report-dir>/summary.md, <report-dir>/diff/<stream>.txt (capped) and <report-dir>/status
-# (1 if any requested stream fails, else 0). Prints only stream names, md5s and counts. CI only.
+# (1 if any requested stream fails or none is found, else 0). Prints only stream names, md5s and counts. CI only.
 set -u
 [ $# -eq 3 ] || { echo "usage: run.sh <cache-dir> <report-dir> <gates>" >&2; exit 2; }
 dir=$1 rep=$2 gates=$3
@@ -113,6 +113,7 @@ while IFS=$tab read -r path gate bit yuv note; do
   fi
 done < "$w/list.tsv"
 rm -rf "$w"
+[ "$n" -gt 0 ] || fail=1
 echo "streams: $n, status: $fail"
 echo "streams run: $n" >> "$rep/summary.md"
 echo "$fail" > "$rep/status"

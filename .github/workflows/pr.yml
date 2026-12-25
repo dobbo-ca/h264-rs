@@ -11,7 +11,7 @@ jobs:
     permissions: { contents: read, pull-requests: read, statuses: write }
     with:
       runner: ubuntu-latest
-      filters: '{"corpus": "^(src|examples|tests/phone)/|^Cargo\\.(toml|lock)$|^rust-toolchain|^\\.github/workflows/", "profile": "^(src|tests/profile)/|^Cargo\\.(toml|lock)$|^rust-toolchain|^\\.github/workflows/"}'
+      filters: '{"corpus": "^(src|examples|tests/phone)/|^Cargo\\.(toml|lock)$|^rust-toolchain|^build\\.rs$|^\\.cargo/|^\\.github/workflows/", "parity": "^(src|examples|tests/parity)/|^Cargo\\.(toml|lock)$|^rust-toolchain|^build\\.rs$|^\\.cargo/|^\\.github/workflows/"}'
 
   test:
     needs: gate
@@ -26,7 +26,7 @@ jobs:
 
   parity:
     needs: gate
-    if: needs.gate.outputs.code == 'true'
+    if: fromJSON(needs.gate.outputs.hit).parity == 'true'
     concurrency:
       group: ci-parity-${{ github.event.issue.number }}
       cancel-in-progress: true
@@ -56,19 +56,6 @@ jobs:
     uses: ./.github/workflows/corpus.yml
     with:
       ref: ${{ needs.gate.outputs.sha }}
-
-  # Not a check, so report does not wait for it.
-  profile:
-    needs: gate
-    if: fromJSON(needs.gate.outputs.hit).profile == 'true'
-    concurrency:
-      group: ci-profile-${{ github.event.issue.number }}
-      cancel-in-progress: true
-    permissions: { contents: read }
-    uses: ./.github/workflows/profile.yml
-    with:
-      ref: ${{ needs.gate.outputs.sha }}
-      base: ${{ needs.gate.outputs.base }}
 
   # Also on docs-only changes: it builds nothing and scans for secrets.
   semgrep:

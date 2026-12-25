@@ -14,16 +14,11 @@ concurrency:
   group: parity-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
-  parity:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: parity, runner: ubuntu-24.04 }
-          - { name: parity-arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+  # One parity job per gate and arch, so every stream of a selected gate is in exactly one job.
+  gates:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.o.outputs.list }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
@@ -34,7 +29,27 @@ jobs:
         run: |
           gates=$GATES_IN
           [ -n "$gates" ] || gates=$(cat tests/parity/gates)
-          echo "gates=$gates" >> "$GITHUB_OUTPUT"
+          list=$(echo "$gates" | jq -Rsc '[splits("\\s+") | select(. != "")] | unique')
+          echo "$list" | jq -e 'length > 0 and all(.[]; test("^[a-z0-9]+$"))' > /dev/null ||
+            { echo "bad gate list" >&2; exit 1; }
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+  parity:
+    needs: gates
+    name: ${{ matrix.arch.name }} (${{ matrix.gate }})
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.gates.outputs.list) }}
+        arch:
+          - { name: parity, runner: ubuntu-24.04 }
+          - { name: parity-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 120
+    env:
+      GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
       - name: Install ffmpeg
         run: |
           sudo apt-get update
@@ -42,33 +57,26 @@ jobs:
           echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
       - name: Install the Rust toolchain
         run: rustup toolchain install && rustc --version > /dev/null
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # ci-cache.yml saves these from main. fetch.sh downloads only what is missing.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: parity-data
-          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
-      - id: fetch
-        name: Fetch the conformance streams
-        env: { GATES: "${{ steps.o.outputs.gates }}" }
-        run: sh tests/parity/fetch.sh parity-data "$GATES"
-      - if: always() && steps.fetch.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && !inputs.ref && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: parity-data
-          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
+          key: parity-${{ matrix.gate }}-${{ hashFiles('tests/parity/corpus.toml') }}
+          restore-keys: parity-${{ matrix.gate }}-
+      - name: Fetch the conformance streams
+        run: sh tests/parity/fetch.sh parity-data "$GATE"
       - name: Build the oracle
         run: cargo build --locked --release --example oracle
       - name: Run the parity comparison
         env:
           H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
-          GATES: ${{ steps.o.outputs.gates }}
-        run: sh tests/parity/run.sh parity-data report "$GATES"
+        run: sh tests/parity/run.sh parity-data report "$GATE"
       - if: always()
         run: '[ ! -f report/summary.md ] || cat report/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: parity-report-${{ runner.arch }}
+          name: parity-report-${{ runner.arch }}-${{ matrix.gate }}
           path: report
           if-no-files-found: ignore
       - run: exit "$(cat report/status)"

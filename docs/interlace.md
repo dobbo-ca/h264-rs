@@ -414,8 +414,8 @@ alone without deblocking, so splitting it would leave its first half without a s
 
 ## 4. Keeping the progressive path fast
 
-**Check:** `profile.yml` builds base and head on the same host for x86_64 and arm64. In every pull
-request that touches `src/`, no progressive clip may lose more than 2% on either. A larger loss is
+**Check:** `profile.yml` builds base and head on the same host for x86_64 and arm64. It is dispatched for
+every pull request that touches `src/`, and no progressive clip may lose more than 2% on either. A larger loss is
 run again; if it repeats, it is fixed before the merge. (2% is a proposal: `performance.md` treated
 a change of about 1% as noise.)
 

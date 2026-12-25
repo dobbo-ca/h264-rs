@@ -79,7 +79,9 @@ The streams of each interlaced gate are listed in `interlace.md` section 1. A ga
 
 The interlaced zips are 1.1 GB together. All zips, among them the two big ones `MV1_BRCM_D`
 (264 MB, mostly a trace file) and `FRExt_MMCO4_Sony_B` (90 MB), are cached between runs with
-`actions/cache`, keyed on the hash of `corpus.toml` and the gates.
+`actions/cache`, one cache per gate, keyed on the hash of `corpus.toml`. `ci-cache.yml` saves them
+from `main`. An older cache is restored after an edit: `fetch.sh` fetches again each zip whose size,
+sha256 or url changed.
 
 ## Recon notes: where the sources disagree
 
@@ -120,9 +122,9 @@ camera clips (Main 720p and High 1080p). It runs on `/ci` when the pull request 
 
 - `tests/phone/corpus.toml`: one `[[clip]]` per clip: `id`, `url`, `size`, `sha256`, `licence`,
   and `author` for the CC-BY clips (attribution in `NOTICE`).
-- `tests/phone/run.sh`: per clip, one at a time: download, check size and sha256, extract the Annex
-  B stream with ffmpeg, delete the original, compare the md5 column of `oracle` with ffmpeg's
-  `framemd5`, delete the stream. ffmpeg runs with `-fps_mode passthrough`, so it neither drops nor
+- `tests/phone/run.sh`: CI runs it as 6 shards. Per clip, one at a time: take the cached stream, or
+  download, check size and sha256, extract the Annex B stream with ffmpeg and delete the original;
+  compare the md5 column of `oracle` with ffmpeg's `framemd5`, delete the stream. ffmpeg runs with `-fps_mode passthrough`, so it neither drops nor
   duplicates frames, and keeps a full range stream full range. It writes a table to the step
   summary and fails if any clip fails.
 - `tests/phone/speed.sh`: report only. Three inputs: the 1080p stream of one clip; a 4K
@@ -132,6 +134,8 @@ camera clips (Main 720p and High 1080p). It runs on `/ci` when the pull request 
   CPU model, `peak_alloc` of `oracle --frames --peak` and the max RSS. The 4K streams must also be bit
   exact with ffmpeg. It fails on a mismatch or a decode error, never on speed.
 
-Most of the clips carry location metadata. So the job does not cache or upload any media, the
-scripts print only clip ids, counts and md5s (and, for speed, the measured numbers), and each
-original is deleted as soon as its stream is extracted.
+Most of the clips carry location metadata. So no original is cached or uploaded, the scripts print
+only clip ids, counts and md5s (and, for speed, the measured numbers), and each original is deleted
+as soon as its stream is extracted. The one thing cached is the extracted video stream, without the
+container's metadata: `ci-cache.yml` saves it from `main` (`tests/phone/warm.sh`), named by the
+sha256 of the original. A run that finds it does not download the clip or check the original again.
