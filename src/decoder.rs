@@ -7,6 +7,8 @@
 //! picture deblocking, then [`Dpb::finish_picture`] (marking, storage and bumping into `out`,
 //! so pictures leave in output order).
 //!
+//! An MBAFF frame is decoded in place, in macroblock pairs.
+//!
 //! A field picture is decoded and deblocked in a scratch frame of half the height and then
 //! woven into a pool frame. A first field stays open ([`FirstField`]) until the next picture:
 //! its second field (3.36, 3.37) is woven into the same frame; any other picture, or the end of
@@ -19,7 +21,7 @@ use crate::frame::{Frame, MbKind};
 use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
 use crate::poc::PocState;
-use crate::ps::{self, ParamSets, Sps};
+use crate::ps::{self, ParamSets, Pps, Sps};
 use crate::sei::{self, Sei};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
@@ -65,12 +67,14 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): MBAFF frames.
-fn supported(h: &SliceHeader, sps: &Sps) -> Result<()> {
-    if h.field_pic || !sps.mb_adaptive_frame_field {
-        Ok(())
-    } else {
+/// What is not decoded yet (docs/interlace.md): of an MBAFF frame (`mbaff`), CABAC, the 8x8
+/// transform, and a slice that the deblocking filter would have to run on.
+fn supported(mbaff: bool, h: &SliceHeader, pps: &Pps, deblocking: bool) -> Result<()> {
+    let filtered = deblocking && h.disable_deblocking_filter_idc != 1;
+    if mbaff && (pps.cabac || pps.transform_8x8_mode || filtered) {
         Err(Error::Unsupported("interlace"))
+    } else {
+        Ok(())
     }
 }
 
@@ -383,6 +387,8 @@ impl Decoder {
         }
         // PicOrderCnt of the current picture (8-1).
         let poc = self.cur.as_ref().map_or(0, |c| c.poc[0].min(c.poc[1]));
+        let mbaff = self.cur.as_ref().is_some_and(|c| c.frame.mbaff);
+        supported(mbaff, &h, pps, self.options.deblocking)?;
         let (refs, refs_l1) = match h.slice_type {
             SliceType::P => (reflist::p_list(&self.dpb, &h, sps)?, Vec::new()),
             SliceType::B => {
@@ -407,7 +413,11 @@ impl Decoder {
             poc,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
-        mb::decode_slice::<false>(&mut r, &ctx, &mut cur.frame, cancel)?;
+        if mbaff {
+            mb::decode_slice_mbaff(&mut r, &ctx, cur.poc, &mut cur.frame, cancel)?;
+        } else {
+            mb::decode_slice::<false>(&mut r, &ctx, &mut cur.frame, cancel)?;
+        }
         // A CAVLC slice ends at its stop bit; past it, the last macroblock read missing data.
         if self.tag.is_some() && !pps.cabac && r.stop_bit() != Some(r.pos()) {
             return Err(Error::InvalidData("slice data past its end"));
@@ -434,7 +444,8 @@ impl Decoder {
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
         // Before the count: every slice of a refused picture comes here.
-        supported(h, sps)?;
+        let mbaff = sps.mb_adaptive_frame_field && !h.field_pic;
+        supported(mbaff, h, pps, self.options.deblocking)?;
         // A field pair counts once.
         if !second {
             self.count = self.count.saturating_add(1);
@@ -492,6 +503,7 @@ impl Decoder {
         };
         // Also over the messages of an earlier picture that was never output.
         frame.sei = self.sei.take();
+        frame.mbaff = mbaff;
         let mut info = sps.info();
         info.vui = info.vui.filter(|_| self.options.metadata);
         let matrix = pps.scaling_matrix(sps);
@@ -528,7 +540,8 @@ impl Decoder {
             return Err(Error::InvalidData("picture not covered by its slices"));
         }
         cur.frame.zero_undecoded();
-        if self.options.deblocking {
+        // An MBAFF picture decoded with the filter on has it off in every slice ([`supported`]).
+        if self.options.deblocking && !cur.frame.mbaff {
             deblock::deblock_frame(&mut cur.frame, cur.parity != 0);
         }
         let mut pic = Decoded {
@@ -1987,6 +2000,17 @@ mod tests {
         assert_eq!(pictures.map(|p| p.len()), Ok(2));
     }
 
+    #[test]
+    fn the_mbaff_fuzz_seed_decodes() {
+        // An I frame of PCM and intra pairs, a weighted P frame, and B frames with spatial and
+        // temporal direct, with field and frame pairs and skipped top and bottom macroblocks.
+        // The tiers target has the same file.
+        let seed = include_bytes!("../tests/fuzz/corpus/annexb/mbaff.264");
+        let cancel = AtomicBool::new(false);
+        let pictures = crate::decode(seed, &Options::default(), &Limits::default(), &cancel);
+        assert_eq!(pictures.map(|p| p.len()), Ok(4));
+    }
+
     /// A non-reference B field of one B_Skip macroblock.
     fn b_skip_field(bottom: bool, frame_num: u32, lsb: u32, spatial: bool) -> Vec<u8> {
         let mut w = field_header(6, bottom, false, frame_num, lsb);
@@ -2024,14 +2048,117 @@ mod tests {
         }
     }
 
+    /// The header of an MBAFF frame slice from first_mb_in_slice 0 up to the
+    /// dec_ref_pic_marking().
+    fn mbaff_header(slice_type: u32, idr: bool, frame_num: u32, lsb: u32) -> BitWriter {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(slice_type);
+        w.ue(0);
+        w.u(4, frame_num);
+        w.flag(false); // field_pic_flag
+        if idr {
+            w.ue(1); // idr_pic_id
+        }
+        w.u(6, lsb);
+        w
+    }
+
+    /// An IDR MBAFF frame of two pairs of I_PCM macroblocks: a field pair of 10 (the top field)
+    /// and 20, then a frame pair of 30 (the upper macroblock) and 40.
+    fn idr_mbaff(deblocking_idc: u32) -> Vec<u8> {
+        let mut w = mbaff_header(7, true, 0, 0);
+        w.flag(false); // no_output_of_prior_pics_flag
+        w.flag(false); // long_term_reference_flag
+        w.se(0);
+        w.ue(deblocking_idc);
+        if deblocking_idc != 1 {
+            w.se(0);
+            w.se(0);
+        }
+        for (field, values) in [(true, [10, 20]), (false, [30, 40])] {
+            w.flag(field); // mb_field_decoding_flag
+            for value in values {
+                w.ue(25); // mb_type I_PCM
+                w.align();
+                (0..384).for_each(|_| w.u(8, value));
+            }
+        }
+        nal_unit(0x65, &w.finish())
+    }
+
+    /// Column `x` of plane `c` of `p`.
+    fn column(p: &Picture, c: usize, x: usize) -> Vec<u8> {
+        let plane = &p.planes[c];
+        plane
+            .data
+            .chunks(plane.width as usize)
+            .map(|row| row[x])
+            .collect()
+    }
+
     #[test]
-    fn mbaff_frames_are_unsupported() {
-        let mut nals = field_sets(1, true).to_vec();
-        nals.push(idr_frame());
+    fn mbaff_field_macroblocks_are_every_other_row_of_their_pair() {
+        // A P frame: the top macroblock of pair 0 is skipped, and takes the field flag that
+        // comes before the bottom one. That one predicts from the field of the opposite parity
+        // (refIdxL0 1). The second pair is skipped.
+        let mut w = mbaff_header(5, false, 1, 4);
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        w.se(0);
+        w.ue(1);
+        w.ue(1); // mb_skip_run
+        w.flag(true); // mb_field_decoding_flag
+        w.ue(0); // P_L0_16x16
+        w.ue(1); // ref_idx_l0, te(v) with the range 0..=5
+        w.se(0);
+        w.se(0);
+        w.ue(0); // coded_block_pattern 0
+        w.ue(2); // mb_skip_run
+        let p = nal_unit(0x41, &w.finish());
+        let mut nals = field_sets(2, true).to_vec();
+        nals.extend([idr_mbaff(1), p]);
         let mut dec = api();
         let r = push_all(&mut dec, &nals);
+        assert_eq!(r, [Ok(()), Ok(()), Ok(()), Ok(())]);
+        dec.flush().unwrap();
+        let pictures: Vec<_> = std::iter::from_fn(|| dec.next_picture()).collect();
+        assert_eq!(pictures.len(), 2);
+        for (c, n) in [(0, 16), (1, 8), (2, 8)] {
+            let frame_pair = [vec![30; n], vec![40; n]].concat();
+            assert_eq!(column(&pictures[0], c, 0), [10, 20].repeat(n), "{c}");
+            assert_eq!(column(&pictures[0], c, n), frame_pair, "{c}");
+            // Both fields of pair 0 show the top field of the IDR frame.
+            assert_eq!(column(&pictures[1], c, 0), vec![10; 2 * n], "{c}");
+            assert_eq!(column(&pictures[1], c, n), frame_pair, "{c}");
+        }
+    }
+
+    #[test]
+    fn mbaff_cabac_the_8x8_transform_and_deblocking_are_unsupported() {
+        let [sps, pps] = field_sets(2, true);
+        let mut dec = api();
+        let r = push_all(&mut dec, &[sps.clone(), pps.clone(), idr_mbaff(0)]);
         assert_eq!(r.last(), Some(&Err(Error::Unsupported("interlace"))));
         dec.flush().unwrap();
         assert!(drain(&mut dec).is_empty());
+        // Without the filter the same picture decodes.
+        let options = Options {
+            deblocking: false,
+            ..Options::default()
+        };
+        let mut dec = Api::new(options, Limits::default()).unwrap();
+        let r = push_all(&mut dec, &[sps, pps, idr_mbaff(0)]);
+        assert_eq!(r, [Ok(()), Ok(()), Ok(())]);
+        let refused = Err(Error::Unsupported("interlace"));
+        let mut h = header(false, 0, 0);
+        h.disable_deblocking_filter_idc = 1;
+        for (cabac, transform_8x8) in [(true, false), (false, true)] {
+            let mut pps = ps::parse_pps(&pps_rbsp((0, 3), cabac, 0, false, |_| {})).unwrap();
+            pps.transform_8x8_mode = transform_8x8;
+            assert_eq!(supported(true, &h, &pps, true), refused);
+            assert_eq!(supported(false, &h, &pps, true), Ok(()));
+        }
     }
 }

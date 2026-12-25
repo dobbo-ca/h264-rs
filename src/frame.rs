@@ -181,6 +181,9 @@ pub(crate) struct MbInfo {
     /// deblocking filter (no internal 4x4 edges, bS 2 per 8x8 block, 8.7, 8.7.2.1) and by the
     /// CABAC ctxIdxInc of transform_size_8x8_flag (9.3.3.1.1.10).
     pub transform_8x8: bool,
+    /// mb_field_decoding_flag, or field_pic_flag where that is absent (7.4.4): in an MBAFF frame
+    /// a field macroblock, whose vectors and reference indices count in field units.
+    pub field: bool,
 }
 
 impl Default for MbInfo {
@@ -210,6 +213,7 @@ impl Default for MbInfo {
             direct: 0,
             direct_mb: false,
             transform_8x8: false,
+            field: false,
         }
     }
 }
@@ -298,6 +302,9 @@ pub(crate) struct Frame {
     /// [`Frame::weave`] made this frame from fields: `mbs` holds the records of each field in one
     /// half, not by CurrMbAddr of a frame.
     pub woven: bool,
+    /// The picture was decoded as an MBAFF frame: `mbs` holds each macroblock pair in two rows
+    /// of the raster, with [`MbInfo::field`] per pair.
+    pub mbaff: bool,
     /// The caller's tag of the access unit that decoded the picture ([`crate::Decoder::push`]),
     /// 0 for NAL units pushed one by one.
     pub tag: u64,
@@ -332,6 +339,7 @@ impl Frame {
             stride: [16 * w, 8 * w, 8 * w],
             mbs: filled(n, MbInfo::default())?,
             woven: false,
+            mbaff: false,
             tag: 0,
             sei: None,
             _held: held,
@@ -353,6 +361,7 @@ impl Frame {
                     m.kind = MbKind::NotDecoded;
                 }
                 f.woven = false;
+                f.mbaff = false;
                 Ok(f)
             }
             other => {

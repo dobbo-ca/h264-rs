@@ -8,8 +8,9 @@
 //! is not available, is intra, or does not use list X.
 
 use crate::error::{Error, Result};
-use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, blk_at};
+use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, RefPic, blk_at};
 use crate::mb::SliceCtx;
+use crate::mbaff;
 use crate::weight::dist_scale_factor;
 
 /// A neighbouring partition as 8.4.1.3.2 outputs it: whether it is available, its refIdxL0
@@ -29,9 +30,9 @@ const NA: Nb = Nb {
 };
 
 /// The neighbouring partition covering the luma location `(xn, yn)` relative to the upper-left
-/// sample of the macroblock at `(mb_x, mb_y)` (6.4.12.1 for frames, then 8.4.1.3.2 for list
-/// `list`). Inside the current macroblock the partition must be in `done`; outside, the
-/// macroblock must be available in `slice`.
+/// sample of the macroblock at `(mb_x, mb_y)` (6.4.12, then 8.4.1.3.2 for list `list`). Inside
+/// the current macroblock the partition must be in `done`; outside, the macroblock must be
+/// available in `slice`. In an MBAFF frame `cur.field` says which kind the current macroblock is.
 fn neighbour<const MBAFF: bool>(
     f: &Frame,
     cur: &MbInfo,
@@ -41,6 +42,9 @@ fn neighbour<const MBAFF: bool>(
     list: usize,
     (xn, yn): (isize, isize),
 ) -> Nb {
+    if MBAFF {
+        return mbaff_neighbour(f, cur, done, (mb_x, mb_y), slice, list, (xn, yn));
+    }
     // Right of the macroblock below its top row, and below it, is never available.
     if (xn > 15 && yn >= 0) || yn > 15 {
         return NA;
@@ -72,6 +76,11 @@ fn neighbour<const MBAFF: bool>(
         };
         m
     };
+    motion(m, blk, list)
+}
+
+/// 8.4.1.3.2 for the 4x4 block `blk` of the available macroblock `m`.
+fn motion(m: &MbInfo, blk: usize, list: usize) -> Nb {
     if m.kind.is_intra() {
         return Nb { avail: true, ..NA };
     }
@@ -85,6 +94,47 @@ fn neighbour<const MBAFF: bool>(
         ref_idx,
         mv: m.mv_lx(list).get(blk).copied().unwrap_or([0, 0]),
     }
+}
+
+/// [`neighbour`] in an MBAFF frame: the location by Table 6-4, and the vertical vector and
+/// refIdx of a neighbour of the other kind in the units of the current macroblock (8-217 to
+/// 8-220).
+fn mbaff_neighbour(
+    f: &Frame,
+    cur: &MbInfo,
+    done: u16,
+    pos: (usize, usize),
+    slice: u32,
+    list: usize,
+    (xn, yn): (isize, isize),
+) -> Nb {
+    let (m, blk) = match (usize::try_from(xn), usize::try_from(yn)) {
+        (Ok(x), Ok(y)) if x < 16 && y < 16 => {
+            let blk = blk_at(x, y);
+            if (done >> blk) & 1 == 0 {
+                return NA;
+            }
+            (cur, blk)
+        }
+        _ => {
+            let max = (16, 16);
+            let Some((m, xw, yw)) = mbaff::locate(f, pos, cur.field, slice, (xn, yn), max) else {
+                return NA;
+            };
+            (m, blk_at(xw, yw))
+        }
+    };
+    let mut n = motion(m, blk, list);
+    if n.ref_idx >= 0 && cur.field != m.field {
+        if cur.field {
+            n.mv[1] /= 2;
+            n.ref_idx = n.ref_idx.saturating_mul(2);
+        } else {
+            n.mv[1] = n.mv[1].saturating_mul(2);
+            n.ref_idx /= 2;
+        }
+    }
+    n
 }
 
 /// Median(a, b, c) (8-212).
@@ -160,9 +210,13 @@ pub(crate) fn predict<const MBAFF: bool>(
 pub(crate) fn p_skip<const MBAFF: bool>(
     f: &Frame,
     (mb_x, mb_y): (usize, usize),
+    field: bool,
     slice: u32,
 ) -> [i16; 2] {
-    let cur = MbInfo::default();
+    let cur = MbInfo {
+        field,
+        ..MbInfo::default()
+    };
     let a = neighbour::<MBAFF>(f, &cur, 0, (mb_x, mb_y), slice, 0, (-1, 0));
     let b = neighbour::<MBAFF>(f, &cur, 0, (mb_x, mb_y), slice, 0, (0, -1));
     let zero = |n: Nb| n.ref_idx == 0 && n.mv == [0, 0];
@@ -215,23 +269,48 @@ fn col_block((col, blk): (Option<&MbInfo>, usize)) -> ([i16; 2], i8, u8) {
     )
 }
 
-/// colPic's macroblock and block for block `blk` of the macroblock at `(mb_x, mb_y)` when
-/// vertMvScale is not One_To_One: mbAddrCol and yM by Table 8-8. Out of line, so that the
-/// progressive path of [`direct`] stays small enough to be inlined.
+/// colPic's macroblock and block for block `blk` when vertMvScale is not One_To_One: mbAddrCol
+/// and yM by Table 8-8. `row` is that of the co-located macroblock, for Frm_To_Fld of the upper
+/// one of the two, and `odd` is CurrMbAddr's place in the column of two that shares it (read by
+/// Fld_To_Frm). Out of line, so that the progressive path of [`direct`] stays small enough to be
+/// inlined.
 #[inline(never)]
 fn col_scaled(
     pic: &Frame,
-    (mb_x, mb_y): (usize, usize),
-    half: usize,
+    (mb_x, row): (usize, usize),
+    odd: usize,
     scale: VertMvScale,
     blk: usize,
 ) -> (Option<&MbInfo>, usize) {
     let (x, y) = BLK_XY.get(blk).copied().unwrap_or_default();
     let (row, blk) = match scale {
-        VertMvScale::FrmToFld => (2 * mb_y + y / 8, blk_at(x, 2 * y % 16)),
-        _ => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
+        VertMvScale::FrmToFld => (row + y / 8, blk_at(x, 2 * y % 16)),
+        _ => (row, blk_at(x, 8 * odd + 4 * (y / 8))),
     };
-    (pic.mb(mb_x, row + half), blk)
+    (pic.mb(mb_x, row), blk)
+}
+
+/// vertMvScale and the row of the co-located macroblock (of the upper one for Frm_To_Fld) when
+/// colPic is an MBAFF frame (Tables 8-6 and 8-8, AFRM with AFRM): for the macroblock at
+/// `(mb_x, mb_y)`, a field macroblock with `field`, of a frame of order count `poc`. The field
+/// pair of colPic a frame macroblock reads is the one of the field nearer in order count.
+fn col_pair(
+    pic1: &RefPic<'_>,
+    (mb_x, mb_y): (usize, usize),
+    field: bool,
+    poc: i32,
+) -> (VertMvScale, usize) {
+    let pair = mb_y - mb_y % 2;
+    let col_field = pic1.frame.mb(mb_x, pair).is_some_and(|m| m.field);
+    match (field, col_field) {
+        (true, false) => (VertMvScale::FrmToFld, pair),
+        (false, true) => {
+            let [top, bottom] = pic1.field_poc;
+            let other = usize::from(top.abs_diff(poc) >= bottom.abs_diff(poc));
+            (VertMvScale::FldToFrm, pair + other)
+        }
+        _ => (VertMvScale::OneToOne, mb_y),
+    }
 }
 
 /// MinPositive (8-187).
@@ -253,10 +332,12 @@ fn sat(v: i32) -> i16 {
 /// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1
 /// (`s.direct_8x8_inference` picks the corner block 5 * q for all four blocks). colPic is
 /// `s.refs_l1[0]` (Table 8-6): for a frame whose RefPicList1[0] is a field pair, the field of
-/// the pair nearer in POC. mbAddrCol, yM and vertMvScale follow Table 8-8, without MBAFF.
+/// the pair nearer in POC. mbAddrCol, yM and vertMvScale follow Table 8-8, in an MBAFF frame
+/// (`MBAFF`, then `s` is the context of the pair's kind) for a colPic that is one too.
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
-/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0.
+/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0. [`Error::Unsupported`]:
+/// colPic and the current picture are a field pair or a field and an MBAFF frame, either way.
 pub(crate) fn direct<const MBAFF: bool>(
     s: &SliceCtx<'_>,
     f: &Frame,
@@ -266,24 +347,48 @@ pub(crate) fn direct<const MBAFF: bool>(
     let Some(Some(pic1)) = s.refs_l1.first() else {
         return Err(Error::InvalidData("RefPicList1[0]"));
     };
+    // In an MBAFF frame: mb_field_decoding_flag of the pair.
     let field = s.header.field_pic;
-    // A woven frame was decoded as fields, any other as a frame (Table 8-7).
-    let scale = match (field, pic1.frame.woven) {
-        (true, false) => VertMvScale::FrmToFld,
-        (false, true) => VertMvScale::FldToFrm,
-        _ => VertMvScale::OneToOne,
+    // docs/interlace.md: the rows of Tables 8-6 and 8-8 between an MBAFF frame and field pairs
+    // are not implemented.
+    let other_coding = if MBAFF {
+        pic1.frame.woven
+    } else {
+        pic1.frame.mbaff
     };
-    // Whether colPic is a bottom field (Table 8-6).
-    let bottom = match scale {
-        VertMvScale::OneToOne => field && pic1.id & 3 == 2,
-        VertMvScale::FrmToFld => false,
-        VertMvScale::FldToFrm => {
-            let [top, bottom] = pic1.field_poc;
-            top.abs_diff(s.poc) >= bottom.abs_diff(s.poc)
-        }
+    if other_coding {
+        return Err(Error::Unsupported("interlace"));
+    }
+    // vertMvScale, the row of the co-located macroblock (of the upper one for Frm_To_Fld), and
+    // the rows that the records of a bottom field start at.
+    let (scale, row, half) = if MBAFF {
+        let (scale, row) = col_pair(pic1, (mb_x, mb_y), field, s.poc);
+        (scale, row, 0)
+    } else {
+        // A woven frame was decoded as fields, any other as a frame (Table 8-7).
+        let scale = match (field, pic1.frame.woven) {
+            (true, false) => VertMvScale::FrmToFld,
+            (false, true) => VertMvScale::FldToFrm,
+            _ => VertMvScale::OneToOne,
+        };
+        // Whether colPic is a bottom field (Table 8-6).
+        let bottom = match scale {
+            VertMvScale::OneToOne => field && pic1.id & 3 == 2,
+            VertMvScale::FrmToFld => false,
+            VertMvScale::FldToFrm => {
+                let [top, bottom] = pic1.field_poc;
+                top.abs_diff(s.poc) >= bottom.abs_diff(s.poc)
+            }
+        };
+        // The records of a bottom field are in the second half of its woven frame.
+        let half = pic1.frame.height_mbs / 2 * usize::from(bottom);
+        let row = match scale {
+            VertMvScale::OneToOne => mb_y + half,
+            VertMvScale::FrmToFld => 2 * mb_y,
+            VertMvScale::FldToFrm => mb_y / 2 + half,
+        };
+        (scale, row, half)
     };
-    // The records of a bottom field are in the second half of its woven frame.
-    let half = pic1.frame.height_mbs / 2 * usize::from(bottom);
     // The co-located macroblock when vertMvScale is One_To_One: looked up once, this is the
     // progressive path.
     let same = pic1.frame.mb(mb_x, mb_y + half);
@@ -296,7 +401,7 @@ pub(crate) fn direct<const MBAFF: bool>(
         };
         match scale {
             VertMvScale::OneToOne => (same, blk),
-            _ => col_scaled(pic1.frame, (mb_x, mb_y), half, scale, blk),
+            _ => col_scaled(pic1.frame, (mb_x, row), mb_y % 2, scale, blk),
         }
     };
     let mut out = Direct {
@@ -305,7 +410,10 @@ pub(crate) fn direct<const MBAFF: bool>(
     };
     if s.header.direct_spatial_mv_pred {
         // 8.4.1.2.2: A, B, C (C -> D) of the 16x16 partition, from the neighbours only.
-        let cur = MbInfo::default();
+        let cur = MbInfo {
+            field: MBAFF && field,
+            ..MbInfo::default()
+        };
         let pos = (mb_x, mb_y);
         let slice = s.slice_num;
         let mut ref_idx = [-1i8; 2];
@@ -521,18 +629,18 @@ mod tests {
     fn p_skip_cases() {
         let mut f = frame(2, 2);
         // No A: zero.
-        assert_eq!(p_skip::<false>(&f, (0, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (0, 1), false, 0), [0, 0]);
         f.mbs[0] = inter([4, 4], 0);
         f.mbs[1] = inter([6, 2], 0);
         f.mbs[2] = inter([0, 0], 0);
         // A has refIdx 0 and a zero vector: zero.
-        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), false, 0), [0, 0]);
         // A moves, B moves: the prediction. C is outside, D = (4, 4); A = (3, 3), B = (6, 2).
         f.mbs[2] = inter([3, 3], 0);
-        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [4, 3]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), false, 0), [4, 3]);
         // Another slice: A and B are not available.
         f.mbs[2].slice = 1;
-        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), false, 0), [0, 0]);
     }
 
     #[test]

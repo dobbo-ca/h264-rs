@@ -1,5 +1,188 @@
-//! Neighbouring locations in MBAFF frames (6.4.12.2, Table 6-4). Only the tests compile this
-//! module until MBAFF decoding calls it (docs/interlace.md, pull request 11).
+//! MBAFF frames (mb_adaptive_frame_field_flag 1, field_pic_flag 0): neighbouring locations
+//! (6.4.12.2, Table 6-4) and what a CAVLC slice reads through them, the flag a skipped pair infers
+//! (7.4.4), and the slice as a field macroblock sees it. [`Frame::mbs`] keeps the raster of the
+//! frame: the pair at rows 2k and 2k + 1, top macroblock first.
+
+use crate::frame::{Frame, MbInfo, RefPic, blk_at};
+use crate::intra::Neighbours;
+use crate::mb::{SliceCtx, usable};
+use crate::slice::SliceHeader;
+
+/// The record of mbAddrN and (xW, yW) (6.4.12.2) for the location `(xn, yn)` of the macroblock
+/// at column `mb_x`, row `mb_y` of `f`, which is a field macroblock with `field`, in blocks of
+/// `max_w` x `max_h` samples. None when mbAddrN is not available in slice `slice`; the current
+/// macroblock itself, not decoded yet, is not.
+pub(crate) fn locate<'a>(
+    f: &'a Frame,
+    (mb_x, mb_y): (usize, usize),
+    field: bool,
+    slice: u32,
+    (xn, yn): (isize, isize),
+    (max_w, max_h): (isize, isize),
+) -> Option<(&'a MbInfo, usize, usize)> {
+    let pair_y = mb_y - mb_y % 2;
+    let offset = |p: Pair| match p {
+        Pair::Cur => (0, 0),
+        Pair::A => (-1, 0),
+        Pair::B => (0, -2),
+        Pair::C => (1, -2),
+        Pair::D => (-1, -2),
+    };
+    // A pair is available when its top macroblock is.
+    let x_frame = |p: Pair| {
+        let (dx, dy) = offset(p);
+        f.avail::<true>(mb_x, pair_y, dx, dy, slice)
+            .map(|m| !m.field)
+    };
+    let max = (max_w, max_h);
+    let (pair, bottom, ym) =
+        neighbour_location((xn, yn), max, !field, mb_y.is_multiple_of(2), x_frame)?;
+    let (dx, dy) = offset(pair);
+    let m = f.avail::<true>(mb_x, pair_y, dx, dy + isize::from(bottom), slice)?;
+    let xw = usize::try_from(xn.rem_euclid(max_w)).ok()?;
+    let yw = usize::try_from(ym.rem_euclid(max_h)).ok()?;
+    Some((m, xw, yw))
+}
+
+/// The left neighbour of a macroblock for nC (9.2.1): the column left of it comes from one or
+/// two macroblocks, so their counts are gathered into one record, in the right column of its
+/// blocks. None when the pair to the left is not available.
+pub(crate) fn left_counts(
+    f: &Frame,
+    pos: (usize, usize),
+    field: bool,
+    slice: u32,
+) -> Option<MbInfo> {
+    let at = |yn: isize, max: isize| locate(f, pos, field, slice, (-1, yn), (max, max));
+    at(0, 16)?;
+    let mut left = MbInfo::default();
+    let mut copy = |to: usize, from: &MbInfo, i: usize| {
+        if let (Some(to), Some(&n)) = (left.total_coeff.get_mut(to), from.total_coeff.get(i)) {
+            *to = n;
+        }
+    };
+    for row in 0..4u8 {
+        if let Some((m, _, yw)) = at(4 * isize::from(row), 16) {
+            copy(blk_at(12, 4 * usize::from(row)), m, blk_at(12, yw));
+        }
+    }
+    for row in 0..2u8 {
+        if let Some((m, _, yw)) = at(4 * isize::from(row), 8) {
+            // The right chroma block of the row, of Cb and then Cr.
+            for c in [16, 20] {
+                copy(c + 2 * usize::from(row) + 1, m, c + 2 * (yw / 4) + 1);
+            }
+        }
+    }
+    Some(left)
+}
+
+/// What intra prediction (8.3) and Intra4x4PredMode (8.3.1.1) read of the neighbours of a
+/// macroblock. A neighbour that constrained_intra_pred_flag hides is not available.
+pub(crate) struct Intra<'a> {
+    /// Availability; `a` is that of the upper half of the left column.
+    pub nb: Neighbours,
+    /// Availability of the lower half of the left column.
+    pub left_lower: bool,
+    /// mbAddrB.
+    pub above: Option<&'a MbInfo>,
+    /// For each row of 4x4 blocks, the macroblock to the left and the row (yW) in it.
+    pub left: [Option<(&'a MbInfo, usize)>; 4],
+}
+
+/// [`Intra`] of the macroblock at `pos`. Beside a pair of the other kind, the left column of a
+/// frame macroblock alternates between the two field macroblocks, and that of a field macroblock
+/// has one frame macroblock per half.
+pub(crate) fn intra(
+    f: &Frame,
+    pos: (usize, usize),
+    field: bool,
+    slice: u32,
+    constrained: bool,
+) -> Intra<'_> {
+    let at = |x: isize, y: isize| {
+        locate(f, pos, field, slice, (x, y), (16, 16)).filter(|(m, ..)| usable(constrained, m))
+    };
+    // Two adjacent rows meet every macroblock of a half.
+    let half = |y: isize| at(-1, y).is_some() && at(-1, y + 1).is_some();
+    Intra {
+        nb: Neighbours {
+            a: half(0),
+            b: at(0, -1).is_some(),
+            c: at(16, -1).is_some(),
+            d: at(-1, -1).is_some(),
+        },
+        left_lower: half(8),
+        above: at(0, -1).map(|(m, ..)| m),
+        left: [0, 4, 8, 12].map(|y| at(-1, y).map(|(m, _, yw)| (m, yw))),
+    }
+}
+
+/// The inferred mb_field_decoding_flag (7.4.4) of the pair whose top macroblock is at `pos`:
+/// that of the pair to the left, else of the one above, each in the same slice, else frame.
+pub(crate) fn inferred_field(f: &Frame, (mb_x, mb_y): (usize, usize), slice: u32) -> bool {
+    [(-1, 0), (0, -2)]
+        .into_iter()
+        .find_map(|(dx, dy)| f.avail::<true>(mb_x, mb_y, dx, dy, slice))
+        .is_some_and(|m| m.field)
+}
+
+/// What the field macroblocks of one parity change in their slice: a header with
+/// field_pic_flag and bottom_field_flag set, twice the reference indices (7.4.5.1) with the
+/// explicit weights of refIdx >> 1 (8-284, 8-285), lists of the fields of the listed frames,
+/// the same parity first (8.4.2.1), and the order count of that field.
+pub(crate) struct FieldSlice<'a> {
+    header: SliceHeader,
+    lists: [Vec<Option<RefPic<'a>>>; 2],
+    poc: i32,
+}
+
+impl<'a> FieldSlice<'a> {
+    /// The view of the top or, with `bottom`, the bottom field of the slice `s` of a frame whose
+    /// field order counts are `field_poc`.
+    pub(crate) fn new(s: &SliceCtx<'a>, field_poc: [i32; 2], bottom: bool) -> Self {
+        let parity = 1 + u8::from(bottom);
+        let mut header = s.header.clone();
+        header.field_pic = true;
+        header.bottom_field = bottom;
+        header.num_ref_idx_active = header.num_ref_idx_active.map(|n| 2 * n);
+        if let Some(weights) = &mut header.pred_weights {
+            for list in &mut weights.lists {
+                *list = list.iter().flat_map(|&e| [e, e]).collect();
+            }
+        }
+        let lists = [s.refs, s.refs_l1].map(|list| {
+            list.iter()
+                .flat_map(|r| {
+                    [parity, 3 - parity].map(|p| {
+                        r.map(|r| RefPic {
+                            id: (r.id & !3) | p,
+                            ..r
+                        })
+                    })
+                })
+                .collect()
+        });
+        let [top, bottom_poc] = field_poc;
+        Self {
+            header,
+            lists,
+            poc: if bottom { bottom_poc } else { top },
+        }
+    }
+
+    /// The context of these field macroblocks in the slice `s`.
+    pub(crate) fn ctx<'b>(&'b self, s: &SliceCtx<'b>) -> SliceCtx<'b> {
+        let [refs, refs_l1] = &self.lists;
+        SliceCtx {
+            header: &self.header,
+            refs,
+            refs_l1,
+            poc: self.poc,
+            ..*s
+        }
+    }
+}
 
 /// mbAddrX of Table 6-4: the current macroblock pair, or the pair to its left (A), above (B),
 /// above right (C) or above left (D) (6.4.10).
@@ -84,6 +267,59 @@ pub(crate) fn neighbour_location(
 mod tests {
     use super::Pair::{A, B, C, Cur, D};
     use super::*;
+    use crate::frame::MbKind;
+    use crate::ledger::Ledger;
+    use std::sync::Arc;
+
+    /// A frame of 2 x 4 macroblocks with those of `mbs`, `(x, y, kind, field)`, decoded.
+    fn decoded(mbs: &[(usize, usize, MbKind, bool)]) -> Frame {
+        let l = Arc::new(Ledger::default());
+        l.reset(1 << 20).unwrap();
+        let mut f = Frame::new(2, 4, &l).unwrap();
+        for &(x, y, kind, field) in mbs {
+            f.mbs[2 * y + x] = MbInfo {
+                kind,
+                field,
+                ..MbInfo::default()
+            };
+        }
+        f
+    }
+
+    #[test]
+    fn a_skipped_pair_infers_the_flag_of_the_left_pair_else_of_the_one_above() {
+        // Of the pair at (1, 2): left is a frame pair, above a field pair.
+        let (i, frame, field) = (MbKind::Inter, false, true);
+        let left = [(0, 2, i, frame), (0, 3, i, frame)];
+        let above = [(1, 0, i, field), (1, 1, i, field)];
+        let both = decoded(&[left, above].concat());
+        assert!(!inferred_field(&both, (1, 2), 0));
+        assert!(inferred_field(&decoded(&above), (1, 2), 0));
+        assert!(!inferred_field(&decoded(&above), (1, 2), 1));
+        assert!(!inferred_field(&decoded(&[]), (1, 2), 0));
+    }
+
+    #[test]
+    fn constrained_intra_sees_the_left_column_of_the_other_kind_of_pair() {
+        let (i, p) = (MbKind::I16x16, MbKind::Inter);
+        // An intra macroblock over an inter one, as a frame pair left of a field macroblock:
+        // only the upper half of its column is there.
+        let f = decoded(&[(0, 0, i, false), (0, 1, p, false)]);
+        for bottom in [0, 1] {
+            let n = intra(&f, (1, bottom), true, 0, true);
+            assert_eq!((n.nb.a, n.left_lower), (true, false), "{bottom}");
+            let n = intra(&f, (1, bottom), true, 0, false);
+            assert_eq!((n.nb.a, n.left_lower), (true, true), "{bottom}");
+        }
+        // As a field pair left of a frame macroblock, every other row of its column is missing.
+        let f = decoded(&[(0, 0, i, true), (0, 1, p, true)]);
+        for bottom in [0, 1] {
+            let n = intra(&f, (1, bottom), false, 0, true);
+            assert_eq!((n.nb.a, n.left_lower), (false, false), "{bottom}");
+            // Intra4x4PredMode reads one macroblock per block: the top one for even rows.
+            assert!(n.left.iter().all(Option::is_some), "{bottom}");
+        }
+    }
 
     const T: bool = true;
     const F: bool = false;

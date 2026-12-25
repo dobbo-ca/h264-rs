@@ -272,26 +272,59 @@ pub(crate) fn pred_chroma(
         };
         return directional::<8>(plane, stride, (x0, y0), 34, &e, nb, kind);
     }
+    chroma_dc(plane, stride, (x0, y0), &e, [nb.a; 2], nb.b);
+    Ok(())
+}
+
+/// [`pred_chroma`] with mode 0 (DC) of a field macroblock of an MBAFF frame of whose left column
+/// only one half may be used: `left` is that of the upper and of the lower four rows, `top` that
+/// of the samples above.
+pub(crate) fn pred_chroma_dc(
+    plane: &mut [u8],
+    stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    left: [bool; 2],
+    top: bool,
+) {
+    let x0 = mb_x.saturating_mul(8);
+    let y0 = mb_y.saturating_mul(8);
+    let have = [top, left != [false; 2], false];
+    let e = load(plane, stride, x0, y0, (8, 8), have);
+    chroma_dc(plane, stride, (x0, y0), &e, left, top);
+}
+
+/// The DC prediction of the four chroma blocks (8.3.4.1) from the edge `e`, with the availability
+/// of the upper and lower half of the left column and of the samples above.
+fn chroma_dc(
+    plane: &mut [u8],
+    stride: usize,
+    (x0, y0): (usize, usize),
+    e: &Edge,
+    [upper, lower]: [bool; 2],
+    top: bool,
+) {
     for &(xo, yo) in BLK_XY.iter().take(4) {
+        let left = if yo == 0 { upper } else { lower };
         let st = sum(&e.top, xo, 4);
         let sl = sum(&e.left, yo, 4);
         let top_only = (st + 2) >> 2;
         let left_only = (sl + 2) >> 2;
         let dc = if xo > 0 && yo == 0 {
             // 8.3.4.1: this block prefers the samples above.
-            match (nb.b, nb.a) {
+            match (top, left) {
                 (true, _) => top_only,
                 (false, true) => left_only,
                 (false, false) => 128,
             }
         } else if xo == 0 && yo > 0 {
-            match (nb.a, nb.b) {
+            match (left, top) {
                 (true, _) => left_only,
                 (false, true) => top_only,
                 (false, false) => 128,
             }
         } else {
-            match (nb.b, nb.a) {
+            match (top, left) {
                 (true, true) => (st + sl + 4) >> 3,
                 (false, true) => left_only,
                 (true, false) => top_only,
@@ -300,7 +333,6 @@ pub(crate) fn pred_chroma(
         };
         put(plane, stride, x0 + xo, y0 + yo, &[[clip(dc); 4]; 4]);
     }
-    Ok(())
 }
 
 /// Neighbouring samples of a block: `top[i + 1]` is p[i, -1] and `left[i + 1]` is p[-1, i];
