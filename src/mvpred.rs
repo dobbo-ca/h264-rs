@@ -229,7 +229,7 @@ pub(crate) fn direct(
     let Some(Some(pic1)) = s.refs_l1.first() else {
         return Err(Error::InvalidData("RefPicList1[0]"));
     };
-    if !s.header.field_pic && pic1.frame.field_pair {
+    if !s.header.field_pic && pic1.frame.inter_pair {
         return Err(Error::Unsupported("interlace"));
     }
     let col_mb = pic1.frame.mb(mb_x, mb_y);

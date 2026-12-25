@@ -444,7 +444,9 @@ impl Dpb {
             Marking::Unused
         };
         let mut mmco5 = false;
-        // The markings before this picture, for `Entry::marked_others`.
+        // The markings before this picture: marking that fails is undone, and a change sets
+        // `Entry::marked_others`.
+        let max_long_term_frame_idx = self.max_long_term_frame_idx;
         let mut before = [[Marking::Unused; 2]; 16];
         for (b, e) in before.iter_mut().zip(&self.entries) {
             *b = e.marking;
@@ -503,6 +505,11 @@ impl Dpb {
                     }
                 }
                 Err(e) => {
+                    // An operation list that fails partway leaves no trace.
+                    for (entry, b) in self.entries.iter_mut().zip(before) {
+                        entry.marking = b;
+                    }
+                    self.max_long_term_frame_idx = max_long_term_frame_idx;
                     // The frame stays that of the first field, which is not output.
                     if first.is_some() {
                         self.put_frame(slot, frame);
@@ -985,6 +992,11 @@ pub(crate) mod tests {
             err.unwrap_err(),
             Error::InvalidData("memory_management_control_operation")
         );
+        // An operation that fails undoes the ones before it.
+        let op = Mmco::ShortUnused { diff_minus1: 1 };
+        let before = state(&d);
+        assert!(adaptive(&mut d, 5, vec![op, op]).is_err());
+        assert_eq!(state(&d), before);
     }
 
     #[test]

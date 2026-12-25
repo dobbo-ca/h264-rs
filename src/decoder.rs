@@ -1833,6 +1833,17 @@ mod tests {
             let r = push_all(&mut dec, &nals);
             assert_eq!(r[..5], [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
             assert_eq!(r[5], Err(Error::Unsupported("interlace")), "{spatial}");
+
+            // Intra records give the same motion at any address: an I field pair decodes.
+            let mut dec = api();
+            let mut nals = field_sets(1, false).to_vec();
+            nals.extend([
+                idr_frame(),
+                field(false, false, 1, 8, 2, &[30]),
+                field(true, false, 1, 9, 2, &[40]),
+                b_skip_frame(2, 4, spatial),
+            ]);
+            assert_eq!(push_all(&mut dec, &nals), [Ok(()); 6], "{spatial}");
         }
     }
 
