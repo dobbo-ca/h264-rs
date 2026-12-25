@@ -313,35 +313,40 @@ fn chroma_line(line: &mut [u8; 8], alpha: i32, beta: i32, tc0: Option<i32>) {
 /// Filters the edge whose first q0 sample is `(x, y)`: 16 lines for luma, 8 for chroma. Luma
 /// bS is 4 on the whole edge or on none of it (8.7.2.1, frames).
 fn filter_edge(plane: &mut [u8], stride: usize, x: usize, y: usize, e: &Edge) {
-    if e.bs == [0; 4] {
+    let Some(filter) = thresholds(e) else {
         return;
+    };
+    if !crate::simd::deblock::filter_edge(plane, stride, x, y, &filter) {
+        filter_scalar(plane, stride, x, y, &filter);
+    }
+}
+
+/// `e` with its thresholds (8.7.2.2); None when no line of it can be filtered.
+fn thresholds(e: &Edge) -> Option<Filter> {
+    if e.bs == [0; 4] {
+        return None;
     }
     let q_av = (i32::from(e.qp_p) + i32::from(e.qp_q) + 1) >> 1;
     let index = |offset: i8| (q_av + i32::from(offset)).clamp(0, 51) as usize;
     let (index_a, index_b) = (index(e.offset_a), index(e.offset_b));
     // alpha' or beta' is 0 below index 16: no line passes.
     if index_a < 16 || index_b < 16 {
-        return;
+        return None;
     }
-    let (Some(&alpha), Some(&beta)) = (ALPHA.get(index_a), BETA.get(index_b)) else {
-        return;
-    };
+    let (&alpha, &beta) = (ALPHA.get(index_a)?, BETA.get(index_b)?);
     // t'C0 of each segment; None for bS 0 and 4.
     let tc0 = e.bs.map(|bs| {
         let row = TC0.get(usize::from(bs).checked_sub(1)?)?;
         row.get(index_a).map(|&v| i32::from(v))
     });
-    let filter = Filter {
+    Some(Filter {
         vertical: e.vertical,
         chroma: e.chroma,
         bs: e.bs,
         alpha: i32::from(alpha),
         beta: i32::from(beta),
         tc0,
-    };
-    if !crate::simd::deblock::filter_edge(plane, stride, x, y, &filter) {
-        filter_scalar(plane, stride, x, y, &filter);
-    }
+    })
 }
 
 /// [`filter_edge`] one line at a time, for what no kernel covers.
@@ -453,6 +458,218 @@ pub(crate) fn deblock_frame(f: &mut Frame, field: bool) {
                         (ox, oy + 4 * n)
                     };
                     filter_edge(plane, stride, x, y, &e);
+                }
+            }
+        }
+    }
+}
+
+/// The member of a macroblock pair, `[top, bottom]`, that `bottom` (0 or 1) selects.
+fn of<T>(pair: [T; 2], bottom: usize) -> T {
+    let [t, b] = pair;
+    if bottom == 0 { t } else { b }
+}
+
+/// The left edge of a macroblock of an MBAFF frame beside a pair of the other kind
+/// (mixedModeEdgeFlag 1): the p macroblock changes with the line, so each line is filtered on
+/// its own, in eight groups with their own bS and qPp. `left` is that pair, `bottom` the place
+/// of `cur` in its own, `row` its row of macroblocks in `planes`, which [`rows_of`] gives: every
+/// other row of the picture for a field macroblock.
+fn mixed_left_edge(
+    planes: &mut [(&mut [u8], usize); 3],
+    mx: usize,
+    row: usize,
+    cur: &MbInfo,
+    bottom: usize,
+    left: [Option<&MbInfo>; 2],
+) {
+    // The member of the left pair that group `i` lies in.
+    let side = |i: usize| of(left, if cur.field { i / 4 } else { i % 2 });
+    let coded = coded_mask(cur);
+    let bs: [u8; 8] = std::array::from_fn(|i| {
+        let Some(p) = side(i) else { return 0 };
+        if p.kind.is_intra() || cur.kind.is_intra() {
+            return 4;
+        }
+        // The row of 4x4 blocks of p that the lines of the group lie in.
+        let p_row = if cur.field { i % 4 } else { 2 * bottom + i / 4 };
+        let (q, p_blks) = (COL_BLKS[0].get(i / 2), COL_BLKS[3].get(p_row));
+        let (Some(&q), Some(&p_blk)) = (q, p_blks) else {
+            return 0;
+        };
+        // Without coefficients the mixed edge itself gives bS 1.
+        1 + u8::from((coded >> q | coded_mask(p) >> p_blk) & 1 != 0)
+    });
+    for (c, (plane, stride)) in planes.iter_mut().enumerate() {
+        let chroma = c > 0;
+        let size = if chroma { 8 } else { 16 };
+        for line in 0..size {
+            // Chroma line k lies in group k; luma line l in the group of its own field.
+            let i = match (chroma, cur.field) {
+                (true, _) => line,
+                (false, true) => line / 2,
+                (false, false) => 2 * (line / 4) + line % 2,
+            };
+            let (Some(p), Some(&bs)) = (side(i), bs.get(i)) else {
+                continue;
+            };
+            let e = Edge {
+                vertical: true,
+                chroma,
+                bs: [bs; 4],
+                qp_p: plane_qp(p, c),
+                qp_q: plane_qp(cur, c),
+                offset_a: cur.filter_offset_a,
+                offset_b: cur.filter_offset_b,
+            };
+            let Some(f) = thresholds(&e) else { continue };
+            let y = size * row + line;
+            for_lines::<1>(plane, *stride, size * mx, y, true, |_, s| {
+                match (chroma, f.tc0[0]) {
+                    (true, tc0) => chroma_line(s, f.alpha, f.beta, tc0),
+                    (false, Some(tc0)) => luma_normal(s, f.alpha, f.beta, tc0),
+                    (false, None) => luma_strong(s, f.alpha, f.beta),
+                }
+            });
+        }
+    }
+}
+
+/// The three planes from row `first` on, `step` picture rows from one row to the next.
+fn rows_of(
+    planes: &mut [Vec<u8>; 3],
+    stride: [usize; 3],
+    (first, step): (usize, usize),
+) -> [(&mut [u8], usize); 3] {
+    let [y, cb, cr] = planes;
+    let [sy, scb, scr] = stride;
+    [(y, sy), (cb, scb), (cr, scr)].map(|(plane, stride)| {
+        let plane = plane.get_mut(first * stride..).unwrap_or_default();
+        (plane, step * stride)
+    })
+}
+
+/// [`deblock_frame`] for an MBAFF frame: the macroblock pairs in address order, the top
+/// macroblock of a pair first. A field macroblock is filtered in its field, every other row of
+/// its pair, and has the two field rules: a vertical vector limit of 2, and bS 3, not 4, on a
+/// horizontal macroblock edge with an intra side, which a frame macroblock under a field pair
+/// shares. Such a frame macroblock filters its top edge once against each field, in field rows.
+/// An edge between a frame pair and a field pair has bS at least 1.
+pub(crate) fn deblock_mbaff(f: &mut Frame) {
+    let Frame {
+        width_mbs,
+        height_mbs,
+        planes,
+        stride,
+        mbs,
+        ..
+    } = f;
+    let width = (*width_mbs).max(1);
+    let mbs: &[MbInfo] = mbs;
+    for pair in 0..width * (*height_mbs / 2) {
+        let (mx, my) = (pair % width, pair / width);
+        for bottom in 0..2 {
+            let addr = (2 * my + bottom) * width + mx;
+            let Some(cur) = mbs.get(addr) else { continue };
+            if cur.kind == MbKind::NotDecoded || cur.filter_idc == 1 {
+                continue;
+            }
+            // The pairs to the left and above, top macroblock first.
+            let left = [0, 1].map(|b| {
+                let at = (mx > 0).then(|| (2 * my + b) * width + mx - 1);
+                neighbour(mbs, at, cur)
+            });
+            let above = [0, 1].map(|b| {
+                let at = (my > 0).then(|| (2 * my - 2 + b) * width + mx);
+                neighbour(mbs, at, cur)
+            });
+            let field = cur.field;
+            let mixed = left.iter().flatten().any(|p| p.field != field);
+            let above_field = above.iter().flatten().any(|p| p.field);
+            let coded = coded_mask(cur);
+            // The bS of a macroblock edge with `p`, of the same or another pair.
+            let mb_edge = |p: &MbInfo, vertical: bool| {
+                let bs = luma_bs(p, coded_mask(p), cur, coded, vertical, 0, field || p.field);
+                if p.field == field {
+                    bs
+                } else {
+                    bs.map(|s| s.max(1))
+                }
+            };
+            // The rows of the macroblock: the first one and the step in the picture, and its
+            // row of macroblocks there.
+            let own = if field {
+                ((bottom, 2), my)
+            } else {
+                ((0, 1), 2 * my + bottom)
+            };
+            // The top edge: the p macroblock and the rows it is filtered in.
+            let top = if !field && bottom == 1 {
+                let upper = neighbour(mbs, addr.checked_sub(width), cur);
+                [upper.map(|p| (p, own)), None]
+            } else if !field && above_field {
+                [0, 1].map(|b| of(above, b).map(|p| (p, ((b, 2), my))))
+            } else {
+                // The bottom frame macroblock above, whose rows of either field a field
+                // macroblock meets, or the macroblock of its parity in a field pair.
+                let p = of(above, if above_field { bottom } else { 1 });
+                [p.map(|p| (p, own)), None]
+            };
+            let top = top.map(|t| t.map(|(p, at)| (p, mb_edge(p, false), at)));
+            let left_same = of(left, bottom)
+                .filter(|_| !mixed)
+                .map(|p| (p, mb_edge(p, true)));
+            // Internal luma edges 1, 2 and 3, per direction.
+            let internal = [true, false].map(|vertical| {
+                [1, 2, 3].map(|n| {
+                    (!cur.transform_8x8 || n == 2)
+                        .then(|| luma_bs(cur, coded, cur, coded, vertical, n, field))
+                })
+            });
+            let edge = |c: usize, p: &MbInfo, vertical: bool, bs: [u8; 4]| Edge {
+                vertical,
+                chroma: c > 0,
+                bs,
+                qp_p: plane_qp(p, c),
+                qp_q: plane_qp(cur, c),
+                offset_a: cur.filter_offset_a,
+                offset_b: cur.filter_offset_b,
+            };
+
+            // Vertical edges, then horizontal ones.
+            let (rows, row) = own;
+            if mixed {
+                let mut view = rows_of(planes, *stride, rows);
+                mixed_left_edge(&mut view, mx, row, cur, bottom, left);
+            }
+            for (vertical, internal) in [true, false].into_iter().zip(&internal) {
+                if !vertical {
+                    for &(p, bs, (rows, row)) in top.iter().flatten() {
+                        let mut view = rows_of(planes, *stride, rows);
+                        for (c, (plane, stride)) in view.iter_mut().enumerate() {
+                            let size = if c == 0 { 16 } else { 8 };
+                            let e = edge(c, p, false, bs);
+                            filter_edge(plane, *stride, size * mx, size * row, &e);
+                        }
+                    }
+                }
+                let mut view = rows_of(planes, *stride, rows);
+                for (c, (plane, stride)) in view.iter_mut().enumerate() {
+                    let size = if c == 0 { 16 } else { 8 };
+                    let (x, y) = (size * mx, size * row);
+                    if let Some((p, bs)) = left_same.filter(|_| vertical) {
+                        filter_edge(plane, *stride, x, y, &edge(c, p, true, bs));
+                    }
+                    for (n, bs) in (1..).zip(internal) {
+                        // Chroma has one internal edge, with the bS of luma edge 2 (8.7.2).
+                        let Some(bs) = *bs else { continue };
+                        if c > 0 && n != 2 {
+                            continue;
+                        }
+                        let at = if c > 0 { 4 } else { 4 * n };
+                        let (x, y) = if vertical { (x + at, y) } else { (x, y + at) };
+                        filter_edge(plane, *stride, x, y, &edge(c, cur, vertical, bs));
+                    }
                 }
             }
         }
@@ -793,6 +1010,154 @@ mod tests {
         assert_eq!(bs([0, 2], true), [1; 4]);
         assert_eq!(bs([0, 1], true), [0; 4]);
         assert_eq!(bs([2, 0], true), [0; 4]);
+    }
+
+    /// An MBAFF frame of two pairs of `mb` at QP 40, one above the other or with `beside` side
+    /// by side, of field macroblocks as `field` says for each. The samples of the first pair are
+    /// 100, of the second `other`.
+    fn two_pairs(l: &Arc<Ledger>, beside: bool, mb: MbInfo, field: [bool; 2], other: u8) -> Frame {
+        l.reset(1 << 20).unwrap();
+        let (w, h) = if beside { (2, 2) } else { (1, 4) };
+        let mut f = Frame::new(w, h, l).unwrap();
+        for (i, m) in f.mbs.iter_mut().enumerate() {
+            let pair = if beside { i % 2 } else { i / 2 };
+            *m = MbInfo {
+                qp_y: 40,
+                qp_c: [40; 2],
+                field: field[pair],
+                ..mb
+            };
+        }
+        for (c, plane) in f.planes.iter_mut().enumerate() {
+            let n = if c == 0 { 16 } else { 8 };
+            for (i, s) in plane.iter_mut().enumerate() {
+                let second = if beside {
+                    i % (2 * n) >= n
+                } else {
+                    i >= 2 * n * n
+                };
+                *s = if second { other } else { 100 };
+            }
+        }
+        f
+    }
+
+    fn column(f: &Frame, c: usize, x: usize) -> Vec<u8> {
+        f.planes[c].chunks(f.stride[c]).map(|row| row[x]).collect()
+    }
+
+    #[test]
+    fn a_field_macroblock_edge_of_mbaff_is_filtered_in_field_rows_with_bs_3() {
+        let l = Arc::new(Ledger::default());
+        let intra = MbInfo {
+            kind: MbKind::I16x16,
+            ..MbInfo::default()
+        };
+        // Between two field pairs, and between a frame pair and a field pair below, whose
+        // field macroblocks both meet the bottom frame macroblock (not the top one, at QP 0).
+        for upper in [true, false] {
+            let mut f = two_pairs(&l, false, intra, [upper, true], 110);
+            if !upper {
+                f.mbs[0].qp_y = 0;
+                f.mbs[0].qp_c = [0; 2];
+            }
+            deblock_mbaff(&mut f);
+            assert_eq!(
+                column(&f, 0, 0)[26..38],
+                [100, 100, 102, 102, 104, 104, 106, 106, 107, 107, 108, 108],
+                "{upper}"
+            );
+            assert_eq!(
+                column(&f, 1, 0)[13..19],
+                [100, 104, 104, 106, 106, 110],
+                "{upper}"
+            );
+        }
+        // A frame pair under a field pair: the top macroblock filters its edge once against
+        // each field, in field rows. Its internal edges then see those rows as neighbours.
+        let mut f = two_pairs(&l, false, intra, [true, false], 110);
+        deblock_mbaff(&mut f);
+        assert_eq!(
+            column(&f, 0, 0)[28..40],
+            [102, 102, 104, 104, 106, 106, 107, 108, 109, 109, 109, 110]
+        );
+        assert_eq!(column(&f, 1, 0)[13..19], [100, 104, 104, 106, 106, 110]);
+        // Two frame pairs keep bS 4.
+        let mut f = two_pairs(&l, false, intra, [false, false], 110);
+        deblock_mbaff(&mut f);
+        assert_eq!(column(&f, 0, 0)[29..35], [101, 103, 104, 106, 108, 109]);
+        // disable_deblocking_filter_idc 2 leaves the edge to another slice.
+        let mut f = two_pairs(&l, false, intra, [true, false], 110);
+        for m in &mut f.mbs[2..] {
+            m.slice = 1;
+            m.filter_idc = 2;
+        }
+        let before = f.planes.clone();
+        deblock_mbaff(&mut f);
+        assert_eq!(f.planes, before);
+    }
+
+    #[test]
+    fn an_mbaff_left_edge_between_a_frame_and_a_field_pair_changes_p_with_the_line() {
+        let l = Arc::new(Ledger::default());
+        // Inter without motion differences: bS 1 on the mixed edge, 2 beside coefficients. The
+        // top macroblock of the left pair has them in block 13 (right column, third row), the
+        // bottom one has QP 0, which filters nothing.
+        let edge = |field: [bool; 2]| {
+            let mut f = two_pairs(&l, true, inter([0, 0], 0), field, 140);
+            f.mbs[0].total_coeff[13] = 1;
+            f.mbs[2].qp_y = 0;
+            f.mbs[2].qp_c = [0; 2];
+            f
+        };
+        let rows =
+            |of: &[(usize, u8)]| -> Vec<u8> { of.iter().flat_map(|&(n, v)| vec![v; n]).collect() };
+
+        // A field pair right of a frame pair: both field macroblocks meet the upper one of the
+        // left pair in their upper half, its third block row in their lines 4 and 5.
+        let mut f = edge([false, true]);
+        deblock_mbaff(&mut f);
+        let p0 = rows(&[(8, 106), (4, 107), (4, 106), (16, 100)]);
+        let q0 = rows(&[(8, 134), (4, 133), (4, 134), (16, 140)]);
+        assert_eq!(column(&f, 0, 15), p0);
+        assert_eq!(column(&f, 0, 16), q0);
+        let chroma = rows(&[(4, 105), (2, 106), (2, 105), (8, 100)]);
+        assert_eq!(column(&f, 1, 7), chroma);
+        assert_eq!(column(&f, 2, 7), chroma);
+
+        // A frame pair right of a field pair: the lines alternate between the two fields, and
+        // the bottom frame macroblock meets the lower half of each.
+        let mut f = edge([true, false]);
+        deblock_mbaff(&mut f);
+        let lines = |of: &[(usize, u8)], other: u8| -> Vec<u8> {
+            rows(of).iter().flat_map(|&v| [v, other]).collect()
+        };
+        assert_eq!(
+            column(&f, 0, 15),
+            lines(&[(8, 106), (4, 107), (4, 106)], 100)
+        );
+        assert_eq!(
+            column(&f, 0, 16),
+            lines(&[(8, 134), (4, 133), (4, 134)], 140)
+        );
+        let chroma = lines(&[(4, 105), (2, 106), (2, 105)], 100);
+        assert_eq!(column(&f, 1, 7), chroma);
+
+        // The offsets of the q macroblock and disable_deblocking_filter_idc 2 apply.
+        for offset in [true, false] {
+            let mut f = edge([false, true]);
+            for i in [1, 3] {
+                if offset {
+                    f.mbs[i].filter_offset_a = -12;
+                } else {
+                    f.mbs[i].slice = 1;
+                    f.mbs[i].filter_idc = 2;
+                }
+            }
+            let before = f.planes.clone();
+            deblock_mbaff(&mut f);
+            assert_eq!(f.planes, before, "{offset}");
+        }
     }
 
     #[test]
