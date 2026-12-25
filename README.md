@@ -24,9 +24,12 @@ partitioning give `Error::Unsupported`.
 Annex B streams (`decode`, `decode_into`), single NAL units (`Decoder::push_nal`), or MP4 samples:
 `Decoder::with_avcc` takes the `avcC` record, `push(sample, tag, cancel)` one sample at a time, and
 `pull()` returns each picture in output order with the tag of its sample. `probe_avcc` reads the
-record alone. `push` refuses a picture that its slices do not cover, and SVC and MVC NAL units.
+record alone. `push` refuses a picture that its slices do not cover, SVC and MVC NAL units, a
+picture before the first IDR picture, and a frame_num gap that the SPS does not allow (a lost
+picture).
 
-`Options::metadata` (off by default) adds the VUI colour values (`Info::vui`) and the raw SEI
+`Options::metadata` (off by default) adds the VUI sample aspect ratio and colour values
+(`Info::vui`) and the raw SEI
 messages (`Picture::sei`) to each picture; a malformed SEI and a picture timing clock timestamp are
 then errors.
 

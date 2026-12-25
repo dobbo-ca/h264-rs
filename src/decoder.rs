@@ -317,8 +317,19 @@ impl Decoder {
             Some(RefMarking::Adaptive(ops)) => ops.contains(&Mmco::ClearAll),
             _ => false,
         };
+        // A push takes a stream from an IDR picture: before one, the references of a picture may
+        // be missing without an error (the leading B pictures of an open GOP).
+        if self.tag.is_some() && !h.idr && !self.dpb.has_idr() {
+            return Err(Error::Unsupported("first picture is not IDR"));
+        }
         if !h.idr {
             let (lg, n) = (sps.log2_max_frame_num, sps.max_num_ref_frames);
+            // 8.2.5.2 NOTE 2: a gap that the SPS does not allow is a lost picture, which a B
+            // slice would not notice.
+            let lost = !sps.gaps_in_frame_num_allowed && self.dpb.is_gap(h.frame_num, lg);
+            if self.tag.is_some() && lost {
+                return Err(Error::InvalidData("frame_num gap"));
+            }
             self.dpb.frame_num_gap(h.frame_num, lg, n, &mut self.out)?;
         }
         let poc = self.poc.next(h, sps, nal_ref_idc, mmco5)?;
@@ -778,6 +789,32 @@ mod tests {
         assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
         dec.flush().unwrap();
         assert_eq!(drain(&mut dec), [0, 4]);
+    }
+
+    #[test]
+    fn a_push_refuses_a_lost_reference_picture_and_a_start_that_is_not_idr() {
+        let sets = param_sets_for(77, (1, 1), false);
+        let cancel = AtomicBool::new(false);
+        let push = |dec: &mut Api, nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        // The frame_num 1 reference picture is lost: the B picture after it has frame_num 2.
+        let b = || b_pic(2, 4, 0, false, false);
+        let mut dec = mp4(4, &sets);
+        let not_idr = Err(Error::Unsupported("first picture is not IDR"));
+        assert_eq!(push(&mut dec, p_pic(1, 2, 2, 1, false)), not_idr);
+        assert_eq!(push(&mut dec, idr(1)), Ok(()));
+        let gap = Err(Error::InvalidData("frame_num gap"));
+        assert_eq!(push(&mut dec, b()), gap);
+        // An SPS with gaps_in_frame_num_value_allowed_flag allows the gap.
+        let rbsp = sps_rbsp(77, 0, (1, 1), true, None, |_| {});
+        let mut sps = ps::parse_sps(&rbsp, &Limits::default()).unwrap();
+        sps.gaps_in_frame_num_allowed = true;
+        dec.inner.sets.set_sps(sps, &dec.inner.ledger).unwrap();
+        assert_eq!(push(&mut dec, b()), Ok(()));
+        // push_nal keeps filling the gap.
+        let mut dec = api();
+        let mut nals = sets.to_vec();
+        nals.extend([idr(1), b()]);
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
     }
 
     #[test]

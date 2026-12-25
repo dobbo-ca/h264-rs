@@ -258,12 +258,25 @@ impl Dpb {
         self.max_long_term_frame_idx
     }
 
+    /// Whether an IDR picture has been stored.
+    pub(crate) fn has_idr(&self) -> bool {
+        self.last_idr.is_some()
+    }
+
+    /// Whether `frame_num` is neither PrevRefFrameNum nor (PrevRefFrameNum + 1) % MaxFrameNum
+    /// (7.4.3): a gap.
+    pub(crate) fn is_gap(&self, frame_num: u32, log2_max_frame_num: u32) -> bool {
+        let prev = i64::from(self.prev_ref_frame_num);
+        let cur = i64::from(frame_num);
+        cur != prev && cur != (prev + 1) % max_frame_num(log2_max_frame_num)
+    }
+
     /// 8.2.5.2 with C.4.2, called by decoder.rs before the POC of every non-IDR picture with its
     /// frame_num: when frame_num is neither PrevRefFrameNum nor (PrevRefFrameNum + 1) %
     /// MaxFrameNum, a "non-existing" frame is inferred for each UnusedShortTermFrameNum
     /// (7-26), each marked by the sliding window and stored (bumping into `out` when the DPB
-    /// is full). Done the same whether or not gaps_in_frame_num_value_allowed_flag is set.
-    /// Updates PrevRefFrameNum.
+    /// is full). Done the same whether or not gaps_in_frame_num_value_allowed_flag is set
+    /// (decoder.rs refuses the gap in a push without it). Updates PrevRefFrameNum.
     pub(crate) fn frame_num_gap(
         &mut self,
         frame_num: u32,
@@ -277,7 +290,7 @@ impl Dpb {
         if cur >= max {
             return Err(Error::InvalidData("frame_num"));
         }
-        if cur == prev || cur == (prev + 1) % max {
+        if !self.is_gap(frame_num, log2_max_frame_num) {
             return Ok(());
         }
         // The frames are never output, so their Info is a placeholder.
