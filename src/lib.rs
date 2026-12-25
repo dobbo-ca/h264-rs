@@ -124,6 +124,8 @@ mod intra;
 mod ledger;
 mod limits;
 mod mb;
+#[cfg(test)]
+mod mbaff;
 mod mc;
 mod mvpred;
 mod nal;

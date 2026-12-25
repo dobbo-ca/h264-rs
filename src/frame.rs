@@ -417,7 +417,7 @@ impl Frame {
     /// The neighbour at offset `(dx, dy)` of the macroblock at `(x, y)` when it is available in
     /// the sense of 6.4.8 for a macroblock of slice `slice`: inside the picture, decoded, and in
     /// the same slice. mbAddrA is `(-1, 0)`, B `(0, -1)`, C `(1, -1)`, D `(-1, -1)` (6.4.9).
-    pub(crate) fn avail(
+    pub(crate) fn avail<const MBAFF: bool>(
         &self,
         x: usize,
         y: usize,
@@ -536,10 +536,10 @@ mod tests {
             *s = (i % 251) as u8;
         }
         f.mbs[0].kind = MbKind::I16x16;
-        assert!(f.avail(1, 0, -1, 0, 0).is_some());
-        assert!(f.avail(1, 0, -1, 0, 1).is_none());
-        assert!(f.avail(0, 0, -1, 0, 0).is_none());
-        assert!(f.avail(0, 0, 1, 0, 0).is_none());
+        assert!(f.avail::<false>(1, 0, -1, 0, 0).is_some());
+        assert!(f.avail::<false>(1, 0, -1, 0, 1).is_none());
+        assert!(f.avail::<false>(0, 0, -1, 0, 0).is_none());
+        assert!(f.avail::<false>(0, 0, 1, 0, 0).is_none());
         // Crop 2 left, 4 right, 2 top, 0 bottom: 26 x 14 luma, 13 x 7 chroma.
         let info = Info {
             width: 26,

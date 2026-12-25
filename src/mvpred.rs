@@ -32,7 +32,7 @@ const NA: Nb = Nb {
 /// sample of the macroblock at `(mb_x, mb_y)` (6.4.12.1 for frames, then 8.4.1.3.2 for list
 /// `list`). Inside the current macroblock the partition must be in `done`; outside, the
 /// macroblock must be available in `slice`.
-fn neighbour(
+fn neighbour<const MBAFF: bool>(
     f: &Frame,
     cur: &MbInfo,
     done: u16,
@@ -67,7 +67,7 @@ fn neighbour(
         }
         cur
     } else {
-        let Some(m) = f.avail(mb_x, mb_y, dx, dy, slice) else {
+        let Some(m) = f.avail::<MBAFF>(mb_x, mb_y, dx, dy, slice) else {
             return NA;
         };
         m
@@ -108,7 +108,7 @@ fn median(a: i16, b: i16, c: i16) -> i16 {
 /// - 16x8 (`w == 16 && h == 8`) and 8x16 (`w == 8 && h == 16`) partitions use the directional
 ///   rules of 8.4.1.3 first; everything else, and the directional cases that do not match,
 ///   the median of 8.4.1.3.1 (with its single-match and only-A rules).
-pub(crate) fn predict(
+pub(crate) fn predict<const MBAFF: bool>(
     f: &Frame,
     cur: &MbInfo,
     done: u16,
@@ -117,7 +117,9 @@ pub(crate) fn predict(
     (x, y, w, h): (usize, usize, usize, usize),
     (list, ref_idx): (usize, i8),
 ) -> [i16; 2] {
-    let nb = |xn: isize, yn: isize| neighbour(f, cur, done, (mb_x, mb_y), slice, list, (xn, yn));
+    let nb = |xn: isize, yn: isize| {
+        neighbour::<MBAFF>(f, cur, done, (mb_x, mb_y), slice, list, (xn, yn))
+    };
     let (xi, yi, wi) = (x as isize, y as isize, w as isize);
     let a = nb(xi - 1, yi);
     let mut b = nb(xi, yi - 1);
@@ -155,15 +157,19 @@ pub(crate) fn predict(
 /// mvL0 of a P_Skip macroblock at column `mb_x`, row `mb_y` (8.4.1.1; its refIdxL0 is 0):
 /// zero when mbAddrA or mbAddrB is not available or either has refIdxL0 0 with a zero vector,
 /// otherwise [`predict`] for the whole 16x16 macroblock with refIdxL0 0.
-pub(crate) fn p_skip(f: &Frame, (mb_x, mb_y): (usize, usize), slice: u32) -> [i16; 2] {
+pub(crate) fn p_skip<const MBAFF: bool>(
+    f: &Frame,
+    (mb_x, mb_y): (usize, usize),
+    slice: u32,
+) -> [i16; 2] {
     let cur = MbInfo::default();
-    let a = neighbour(f, &cur, 0, (mb_x, mb_y), slice, 0, (-1, 0));
-    let b = neighbour(f, &cur, 0, (mb_x, mb_y), slice, 0, (0, -1));
+    let a = neighbour::<MBAFF>(f, &cur, 0, (mb_x, mb_y), slice, 0, (-1, 0));
+    let b = neighbour::<MBAFF>(f, &cur, 0, (mb_x, mb_y), slice, 0, (0, -1));
     let zero = |n: Nb| n.ref_idx == 0 && n.mv == [0, 0];
     if !a.avail || !b.avail || zero(a) || zero(b) {
         return [0, 0];
     }
-    predict(f, &cur, 0, (mb_x, mb_y), slice, (0, 0, 16, 16), (0, 0))
+    predict::<MBAFF>(f, &cur, 0, (mb_x, mb_y), slice, (0, 0, 16, 16), (0, 0))
 }
 
 /// The motion of one 8x8 quadrant (mbPartIdx) of a macroblock predicted in direct mode
@@ -251,7 +257,7 @@ fn sat(v: i32) -> i16 {
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
 /// picture; MapColToList0 finding refPicCol nowhere in RefPicList0.
-pub(crate) fn direct(
+pub(crate) fn direct<const MBAFF: bool>(
     s: &SliceCtx<'_>,
     f: &Frame,
     (mb_x, mb_y): (usize, usize),
@@ -304,7 +310,8 @@ pub(crate) fn direct(
         let slice = s.slice_num;
         let mut ref_idx = [-1i8; 2];
         for (list, r) in ref_idx.iter_mut().enumerate() {
-            let nb = |xn: isize, yn: isize| neighbour(f, &cur, 0, pos, slice, list, (xn, yn));
+            let nb =
+                |xn: isize, yn: isize| neighbour::<MBAFF>(f, &cur, 0, pos, slice, list, (xn, yn));
             let (a, b) = (nb(-1, 0), nb(0, -1));
             let c = nb(16, -1);
             let c = if c.avail { c } else { nb(-1, -1) };
@@ -319,7 +326,7 @@ pub(crate) fn direct(
             if *r < 0 {
                 continue;
             }
-            let mvp = predict(f, &cur, 0, pos, slice, (0, 0, 16, 16), (list, *r));
+            let mvp = predict::<MBAFF>(f, &cur, 0, pos, slice, (0, 0, 16, 16), (list, *r));
             for (i, mv) in mvs.iter_mut().enumerate() {
                 let (mv_col, ref_idx_col, _) = col_block(col(i));
                 let col_zero = !pic1.long_term
@@ -413,7 +420,7 @@ mod tests {
     /// The prediction of a partition of the macroblock at `pos` with nothing decoded inside
     /// it yet.
     fn pred(f: &Frame, pos: (usize, usize), part: (usize, usize, usize, usize), r: i8) -> [i16; 2] {
-        predict(f, &MbInfo::default(), 0, pos, 0, part, (0, r))
+        predict::<false>(f, &MbInfo::default(), 0, pos, 0, part, (0, r))
     }
 
     #[test]
@@ -505,7 +512,7 @@ mod tests {
         let done = 0b0000_0111_1111_1111;
         // A = block 10, B = block 9, C -> D = block 8: median of (2, 2), (1, 1), (7, 7).
         assert_eq!(
-            predict(&f, &cur, done, (0, 0), 0, (4, 12, 4, 4), (0, 0)),
+            predict::<false>(&f, &cur, done, (0, 0), 0, (4, 12, 4, 4), (0, 0)),
             [2, 2]
         );
     }
@@ -514,18 +521,18 @@ mod tests {
     fn p_skip_cases() {
         let mut f = frame(2, 2);
         // No A: zero.
-        assert_eq!(p_skip(&f, (0, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (0, 1), 0), [0, 0]);
         f.mbs[0] = inter([4, 4], 0);
         f.mbs[1] = inter([6, 2], 0);
         f.mbs[2] = inter([0, 0], 0);
         // A has refIdx 0 and a zero vector: zero.
-        assert_eq!(p_skip(&f, (1, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [0, 0]);
         // A moves, B moves: the prediction. C is outside, D = (4, 4); A = (3, 3), B = (6, 2).
         f.mbs[2] = inter([3, 3], 0);
-        assert_eq!(p_skip(&f, (1, 1), 0), [4, 3]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [4, 3]);
         // Another slice: A and B are not available.
         f.mbs[2].slice = 1;
-        assert_eq!(p_skip(&f, (1, 1), 0), [0, 0]);
+        assert_eq!(p_skip::<false>(&f, (1, 1), 0), [0, 0]);
     }
 
     #[test]
@@ -542,7 +549,7 @@ mod tests {
         };
         f.mbs[1] = l1([9, 9], 0);
         f.mbs[2] = l1([4, 4], 1);
-        let p = |r| predict(&f, &MbInfo::default(), 0, (1, 1), 0, (0, 0, 16, 16), (1, r));
+        let p = |r| predict::<false>(&f, &MbInfo::default(), 0, (1, 1), 0, (0, 0, 16, 16), (1, r));
         // Only B has refIdxL1 0.
         assert_eq!(p(0), [9, 9]);
         // Only C has refIdxL1 1.
@@ -636,7 +643,7 @@ mod tests {
             poc,
             direct_8x8_inference: d8,
         };
-        direct(&s, f, pos, q)
+        direct::<false>(&s, f, pos, q)
     }
 
     /// A 2 x 1 current frame whose A neighbour of (1, 0) has list 0 refIdx `a_ref` and mv

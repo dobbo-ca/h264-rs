@@ -407,7 +407,7 @@ impl Decoder {
             poc,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
-        mb::decode_slice(&mut r, &ctx, &mut cur.frame, cancel)?;
+        mb::decode_slice::<false>(&mut r, &ctx, &mut cur.frame, cancel)?;
         // A CAVLC slice ends at its stop bit; past it, the last macroblock read missing data.
         if self.tag.is_some() && !pps.cabac && r.stop_bit() != Some(r.pos()) {
             return Err(Error::InvalidData("slice data past its end"));
