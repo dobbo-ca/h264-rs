@@ -183,11 +183,20 @@ pub(crate) mod tests {
         let sps = sps(0);
         let mut s = PocState::default();
         assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), [0; 2]);
-        assert_eq!(s.next(&header(false, 1, 4), &sps, 2, false).unwrap(), [4; 2]);
+        assert_eq!(
+            s.next(&header(false, 1, 4), &sps, 2, false).unwrap(),
+            [4; 2]
+        );
         // A non-reference picture does not move prevPicOrderCnt.
-        assert_eq!(s.next(&header(false, 2, 2), &sps, 0, false).unwrap(), [2; 2]);
+        assert_eq!(
+            s.next(&header(false, 2, 2), &sps, 0, false).unwrap(),
+            [2; 2]
+        );
         // lsb 62 after prev lsb 4: 62 - 4 > 32, so PicOrderCntMsb is -64 (8-3).
-        assert_eq!(s.next(&header(false, 2, 62), &sps, 1, false).unwrap(), [-2; 2]);
+        assert_eq!(
+            s.next(&header(false, 2, 62), &sps, 1, false).unwrap(),
+            [-2; 2]
+        );
     }
 
     #[test]
@@ -196,11 +205,23 @@ pub(crate) mod tests {
         let sps = sps(2);
         let mut s = PocState::default();
         assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), [0; 2]);
-        assert_eq!(s.next(&header(false, 1, 0), &sps, 2, false).unwrap(), [2; 2]);
-        assert_eq!(s.next(&header(false, 2, 0), &sps, 0, false).unwrap(), [3; 2]);
-        assert_eq!(s.next(&header(false, 2, 0), &sps, 1, false).unwrap(), [4; 2]);
+        assert_eq!(
+            s.next(&header(false, 1, 0), &sps, 2, false).unwrap(),
+            [2; 2]
+        );
+        assert_eq!(
+            s.next(&header(false, 2, 0), &sps, 0, false).unwrap(),
+            [3; 2]
+        );
+        assert_eq!(
+            s.next(&header(false, 2, 0), &sps, 1, false).unwrap(),
+            [4; 2]
+        );
         // frame_num wraps: FrameNumOffset 16, so 2 * (16 + 0).
-        assert_eq!(s.next(&header(false, 0, 0), &sps, 1, false).unwrap(), [32; 2]);
+        assert_eq!(
+            s.next(&header(false, 0, 0), &sps, 1, false).unwrap(),
+            [32; 2]
+        );
     }
 
     #[test]
@@ -208,10 +229,16 @@ pub(crate) mod tests {
         let sps = sps(0);
         let mut s = PocState::default();
         s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
-        assert_eq!(s.next(&header(false, 1, 10), &sps, 2, true).unwrap(), [10; 2]);
+        assert_eq!(
+            s.next(&header(false, 1, 10), &sps, 2, true).unwrap(),
+            [10; 2]
+        );
         // After the reset prevPicOrderCntMsb is 0 and prevPicOrderCntLsb the picture's
         // tempPicOrderCnt (0 for a frame whose bottom field is not before the top).
-        assert_eq!(s.next(&header(false, 1, 6), &sps, 2, false).unwrap(), [6; 2]);
+        assert_eq!(
+            s.next(&header(false, 1, 6), &sps, 2, false).unwrap(),
+            [6; 2]
+        );
     }
 
     /// [`header`] of a top or bottom field.

@@ -513,7 +513,16 @@ mod tests {
         frame_num: u32,
         marking: Option<RefMarking>,
     ) -> u8 {
-        put_pic(d, out, (parity, first), [poc; 2], frame_num, marking, (8, 8)).unwrap()
+        put_pic(
+            d,
+            out,
+            (parity, first),
+            [poc; 2],
+            frame_num,
+            marking,
+            (8, 8),
+        )
+        .unwrap()
     }
 
     /// Field pairs of frame_num 0 (IDR), 1, ... with the [top, bottom] POCs of `pocs`.
@@ -550,13 +559,7 @@ mod tests {
         assert_eq!(p_named(&d.0, &h), want);
         // A second field: the first of its frame has the highest FrameNumWrap, and 8.2.4.2.5
         // skips the missing field.
-        store(
-            &mut d,
-            (TOP, None),
-            4,
-            2,
-            Some(RefMarking::SlidingWindow),
-        );
+        store(&mut d, (TOP, None), 4, 2, Some(RefMarking::SlidingWindow));
         let h = field(p_header(2, 6, vec![]), BOTTOM);
         let mut want = some([(1, BOTTOM), (2, TOP), (0, BOTTOM), (1, TOP), (0, TOP)]);
         want.push(None);
@@ -566,13 +569,7 @@ mod tests {
     #[test]
     fn field_modification_counts_field_picture_numbers() {
         let mut d = dpb_pairs(&[[0, 1], [2, 3]]);
-        store(
-            &mut d,
-            (TOP, None),
-            4,
-            2,
-            Some(RefMarking::SlidingWindow),
-        );
+        store(&mut d, (TOP, None), 4, 2, Some(RefMarking::SlidingWindow));
         // Bottom field, CurrPicNum 5. Sub(2): PicNum 2, the top field of frame_num 1. Add(1):
         // PicNum 4, the first field of this frame.
         let mods = vec![RefMod::Sub(2), RefMod::Add(1)];
@@ -590,13 +587,7 @@ mod tests {
         let mut d = dpb_pairs(&[[0, 1], [2, 3]]);
         // Top field of frame_num 2, mmco1 on the bottom field of frame_num 1 (PicNum 2).
         let ops = vec![Mmco::ShortUnused { diff_minus1: 2 }];
-        let slot = store(
-            &mut d,
-            (TOP, None),
-            4,
-            2,
-            Some(RefMarking::Adaptive(ops)),
-        );
+        let slot = store(&mut d, (TOP, None), 4, 2, Some(RefMarking::Adaptive(ops)));
         let h = field(p_header(2, 4, vec![]), BOTTOM);
         let want = some([(0, BOTTOM), (2, TOP), (1, TOP), (0, TOP)]);
         assert_eq!(p_named(&d.0, &h), want);
@@ -607,7 +598,10 @@ mod tests {
             2,
             Some(RefMarking::SlidingWindow),
         );
-        assert_eq!(listed(&d.0, &p_header(3, 3, vec![])), [Some(2), Some(0), None]);
+        assert_eq!(
+            listed(&d.0, &p_header(3, 3, vec![])),
+            [Some(2), Some(0), None]
+        );
     }
 
     #[test]
@@ -629,13 +623,7 @@ mod tests {
                 long_term_frame_idx: 0,
             },
         ];
-        store(
-            &mut d,
-            (TOP, None),
-            4,
-            2,
-            Some(RefMarking::Adaptive(ops)),
-        );
+        store(&mut d, (TOP, None), 4, 2, Some(RefMarking::Adaptive(ops)));
         let h = field(p_header(2, 5, vec![]), BOTTOM);
         let want = some([(1, BOTTOM), (1, TOP), (0, BOTTOM), (2, TOP), (0, TOP)]);
         assert_eq!(p_named(&d.0, &h), want);
@@ -676,13 +664,7 @@ mod tests {
         assert_eq!(pocs(&l1), [Some(8), Some(0)]);
         // A second field whose first has its POC: "less than or equal" puts it in front of
         // list 0 and among the rest of list 1.
-        store(
-            &mut d,
-            (TOP, None),
-            4,
-            2,
-            Some(RefMarking::SlidingWindow),
-        );
+        store(&mut d, (TOP, None), 4, 2, Some(RefMarking::SlidingWindow));
         let h = field(b_header(2, [5, 5], [vec![], vec![]]), BOTTOM);
         let [l0, l1] = b_named(&d.0, &h, 4);
         let want0 = some([(0, BOTTOM), (2, TOP), (1, BOTTOM), (0, TOP), (1, TOP)]);
