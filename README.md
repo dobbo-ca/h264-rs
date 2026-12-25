@@ -19,17 +19,20 @@ and the milestones are in `docs/design.md`.
 
 Scope: progressive and interlaced, 8-bit 4:2:0, profiles 66, 77, 88 and 100, CAVLC and CABAC.
 FMO, other chroma formats, other bit depths, SP/SI slices and data partitioning give
-`Error::Unsupported`; ASO (slices out of order) is not supported and not detected.
+`Error::Unsupported`; ASO (slices out of order) is not supported: `decode` and `push_nal` do not
+detect it and can give wrong pictures; `push` gives `InvalidData` when the first slice of a picture
+is not sent first.
 `docs/limits.md` lists what an interlaced stream can still be refused for.
 
 ## Input
 
 Annex B streams (`decode`, `decode_into`), single NAL units (`Decoder::push_nal`), or MP4 samples:
 `Decoder::with_avcc` takes the `avcC` record, `push(sample, tag, cancel)` one sample at a time, and
-`pull()` returns each picture in output order with the tag of its sample. `probe_avcc` reads the
-record alone. `push` refuses a picture that its slices do not cover, SVC and MVC NAL units, a
-picture before the first IDR picture, and a frame_num gap that the SPS does not allow (a lost
-picture).
+`pull()` returns each picture in output order with the tag of its sample (a field pair: that of its
+first field). `probe_avcc` reads the record alone. `push` refuses a picture that its slices do not
+cover, SVC and MVC NAL units, a picture before the first IDR picture, a frame_num gap that the SPS
+does not allow (a lost picture), and after a field that failed to decode, the pictures that would need it
+(`docs/limits.md`).
 
 `Options::metadata` (off by default) adds the VUI sample aspect ratio and colour values
 (`Info::vui`) and the raw SEI

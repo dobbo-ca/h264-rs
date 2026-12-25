@@ -10,8 +10,10 @@
 //! profile_idc 66, 77, 88 and 100, progressive and interlaced (`docs/interlace.md`): field
 //! pictures, the two fields of a pair as one [`Picture`], and MBAFF frames, also both in one
 //! stream. FMO, other chroma formats, other bit depths, SP/SI slices and data partitioning are
-//! rejected with [`Error::Unsupported`]; ASO (slices out of order) is not supported and not
-//! detected. What an interlaced stream can still be refused for is in `docs/limits.md`.
+//! rejected with [`Error::Unsupported`]; ASO (slices out of order) is not supported:
+//! [`decode`] and [`Decoder::push_nal`] do not detect it and can give wrong pictures;
+//! [`Decoder::push`] gives [`Error::InvalidData`] when the first slice of a picture is not sent
+//! first. What an interlaced stream can still be refused for is in `docs/limits.md`.
 //!
 //! # Resource limits
 //!
@@ -35,7 +37,7 @@
 //!
 //! [`Decoder::with_avcc`] takes the `avcC` record, [`Decoder::push`] one sample at a time with
 //! a tag, and [`Decoder::pull`] gives the pictures in output order, each with the tag of its
-//! sample.
+//! sample (a field pair: that of its first field).
 //!
 //! ```
 //! use h264::{Decoder, Limits, Options};
@@ -224,9 +226,9 @@ pub struct Info {
     pub profile_idc: u8,
     /// `level_idc`.
     pub level_idc: u8,
-    /// `chroma_format_idc`: always 1 (4:2:0) in milestone 1.
+    /// `chroma_format_idc`: always 1 (4:2:0).
     pub chroma_format_idc: u8,
-    /// Bit depth of luma and chroma: always 8 in milestone 1.
+    /// Bit depth of luma and chroma: always 8.
     pub bit_depth: u8,
     /// `frame_mbs_only_flag` of the SPS. False means the stream may code fields or MBAFF frames:
     /// its pictures can hold two fields of one interlaced frame.
@@ -254,7 +256,7 @@ pub struct Picture {
     pub info: Info,
     /// Y, Cb and Cr planes.
     pub planes: Vec<Plane>,
-    /// `PicOrderCnt` of the frame.
+    /// `PicOrderCnt` of the frame or field pair (the lower of its two fields), or of a lone field.
     pub poc: i32,
     /// The SEI messages since the picture before it in decoding order, in bitstream order.
     /// Empty when [`Options::metadata`] is false.

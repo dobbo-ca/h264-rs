@@ -13,5 +13,5 @@ and High profiles. It is complete.
 | Speed | 6 to 8 times slower than single-thread ffmpeg (`docs/benchmarks.md`) |
 
 Not in milestone 1: High 10, 4:2:2, interlace (PAFF, MBAFF), FMO, ASO, redundant slices, SVC,
-MVC and an encoder. They give `Error::Unsupported`. Container parsing (`avcC`) is not part of
-this crate yet: the input is an Annex B stream or single NAL units.
+MVC and an encoder. Container parsing (`avcC`) was not part of the crate either: the input was an
+Annex B stream or single NAL units. Interlace and `avcC` input were added later (`interlace.md`).

@@ -5,9 +5,9 @@
 //! Layout: three 8-bit planes, row-major with `stride[c]` samples per row. Y is
 //! `16 * width_mbs` by `16 * height_mbs` samples; Cb and Cr are `8 * width_mbs` by
 //! `8 * height_mbs` (4:2:0). `mbs` holds one [`MbInfo`] per macroblock in raster order: the
-//! macroblock at address `addr` (CurrMbAddr) is at column `addr % width_mbs`, row
-//! `addr / width_mbs` (6.4.1 for frames). Every buffer is charged to the ledger in
-//! [`Frame::new`] and released when the frame drops.
+//! record at index `i` is for column `i % width_mbs`, row `i / width_mbs`, and `i` is CurrMbAddr
+//! (6.4.1) except in MBAFF frames; a frame woven from fields is different ([`Frame::weave`]).
+//! Every buffer is charged to the ledger in [`Frame::new`] and released when the frame drops.
 
 use crate::error::{Error, Result};
 use crate::ledger::{Held, Ledger};
@@ -116,10 +116,10 @@ pub(crate) struct MbInfo {
     /// samples). Meaningful only when `kind` is Inter (all zero otherwise); 0 where `ref_idx`
     /// is -1.
     pub mv: [[i16; 2]; 16],
-    /// refIdxL0 of each 8x8 quadrant (mbPartIdx of P_8x8 = luma4x4BlkIdx / 4), 0..=15, or -1
-    /// in a B macroblock quadrant that does not use list 0. Meaningful only when `kind` is
-    /// Inter: 8.4.1.3.2 treats an intra or unavailable neighbour as refIdxL0 -1 itself, without
-    /// reading this.
+    /// refIdxL0 of each 8x8 quadrant (mbPartIdx of P_8x8 = luma4x4BlkIdx / 4), 0..=15
+    /// (0..=31 in field units), or -1 in a B macroblock quadrant that does not use list 0.
+    /// Meaningful only when `kind` is Inter: 8.4.1.3.2 treats an intra or unavailable neighbour
+    /// as refIdxL0 -1 itself, without reading this.
     pub ref_idx: [i8; 4],
     /// [`RefPic::id`] of the reference picture of each 8x8 quadrant, for the "different
     /// reference pictures" rule of the bS (8.7.2.1), which `ref_idx` cannot answer across
@@ -297,7 +297,7 @@ pub(crate) struct Frame {
     pub planes: [Vec<u8>; 3],
     /// Samples per row: `16 * width_mbs`, then `8 * width_mbs` for Cb and Cr.
     pub stride: [usize; 3],
-    /// One record per macroblock, by CurrMbAddr.
+    /// One record per macroblock, in raster order (see the module docs).
     pub mbs: Vec<MbInfo>,
     /// [`Frame::weave`] made this frame from fields: `mbs` holds the records of each field in one
     /// half, not by CurrMbAddr of a frame.

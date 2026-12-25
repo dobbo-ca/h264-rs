@@ -1,4 +1,4 @@
-//! The CABAC syntax elements of I, P and B slices (frame macroblocks, 4:2:0): their
+//! The CABAC syntax elements of I, P and B slices (frame and field macroblocks, 4:2:0): their
 //! binarization (9.3.2), ctxIdx derivation (9.3.3.1) including the ctxIdxInc rules that read the
 //! neighbouring macroblocks (9.3.3.1.1), and residual_block_cabac (7.3.5.3.3, 9.3.3.1.3). mb.rs
 //! owns the syntax order of 7.3.4 / 7.3.5 and the state it stores in [`MbInfo`]; this file
@@ -16,8 +16,9 @@ use crate::frame::{BLK_XY, MbInfo, MbKind, blk_at};
 
 /// mbAddrA and mbAddrB (6.4.11.1) of the current macroblock: Some when available in the sense
 /// of 6.4.8 (inside the picture, decoded, same slice: `Frame::avail` with `(-1, 0)` and
-/// `(0, -1)`), with their stored records. constrained_intra_pred_flag plays no part here (it
-/// only matters for CABAC with data partitioning, which is unsupported).
+/// `(0, -1)`), with their stored records; in an MBAFF frame the stand-in of
+/// `mbaff::left_column` and mbAddrB of Table 6-4. constrained_intra_pred_flag plays no part here
+/// (it only matters for CABAC with data partitioning, which is unsupported).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Nb<'a> {
     pub a: Option<&'a MbInfo>,

@@ -1,6 +1,6 @@
 //! Luma motion vector prediction (8.4.1): the neighbouring partitions A, B, C and D (6.4.11.7
-//! with 6.4.12 for frames), median and directional prediction of list 0 or 1 (8.4.1.3,
-//! 8.4.1.3.1, 8.4.1.3.2), P_Skip (8.4.1.1) and the direct modes of B slices (8.4.1.2). Pure
+//! with 6.4.12, in MBAFF frames 6.4.12.2), median and directional prediction of list 0 or 1
+//! (8.4.1.3, 8.4.1.3.1, 8.4.1.3.2), P_Skip (8.4.1.1) and the direct modes of B slices (8.4.1.2). Pure
 //! functions of the frame's [`MbInfo`] records (and, for direct, the co-located picture's).
 //!
 //! Units: motion vectors are `[horizontal, vertical]` in quarter luma samples, as stored in
@@ -242,9 +242,9 @@ pub(crate) struct Direct {
 enum VertMvScale {
     /// colPic was coded like the current picture: both frames or both fields.
     OneToOne,
-    /// A field whose colPic is a frame.
+    /// A field or field macroblock whose colPic is a frame.
     FrmToFld,
-    /// A frame whose colPic is a field of a field pair.
+    /// A frame or frame macroblock whose colPic is a field of a field pair.
     FldToFrm,
 }
 

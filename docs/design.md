@@ -25,7 +25,7 @@ tests/  unit tests and synthetic streams;  tests/parity/ (CI only);  tests/fuzz/
 docs/   design.md, limits.md, parity.md, decisions/
 ```
 
-Only the files up to `src/slice.rs`, plus `lib.rs`, exist after M1a's first pull request. The rest are added by the sub-milestones in section 2.
+Only the files up to `src/slice.rs`, plus `lib.rs`, exist after M1a's first pull request. The rest are added by the sub-milestones in section 2. `mbaff.rs` and `sei.rs` came after milestone 1.
 
 API (the same shape as the HEVC crate in this family, plus one streaming type so that callers can decode long videos one frame at a time):
 - `decode(stream, &Options, &Limits, &AtomicBool) -> Result<Vec<Picture>>`, `decode_into`, `probe -> Info`.

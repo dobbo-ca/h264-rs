@@ -9,7 +9,7 @@ is Extended-only gives `Error::Unsupported`:
 
 - data partitioning (NAL unit types 2 to 4): `Unsupported("data partitioning")`;
 - SP and SI slices: `Unsupported("SP/SI slice")`;
-- slice groups (FMO/ASO): `Unsupported("FMO")`.
+- slice groups (FMO): `Unsupported("FMO")`.
 
 Everything else that profile 88 allows (I, P and B slices, CAVLC, weighted prediction, direct
 prediction) is the same syntax as Main and is decoded as such. The decoder goes on at the next
