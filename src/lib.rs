@@ -7,8 +7,10 @@
 //! quarter-sample motion compensation, the 4x4 and 8x8 transforms, 4x4 and 8x8 scaling lists),
 //! multi-slice pictures, deblocking, cropping, reference picture marking, frame_num gaps and
 //! output in C.4 bumping order through the decoded picture buffer. Milestone 1 covers
-//! progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Interlace, FMO/ASO, other
-//! chroma formats, other bit depths, SP/SI slices and data partitioning are rejected with
+//! progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Of interlace
+//! (`docs/interlace.md`), field pictures of I slices with CAVLC and 4x4 transforms decode, the
+//! two fields of a pair as one [`Picture`]. The rest of interlace, FMO/ASO, other chroma
+//! formats, other bit depths, SP/SI slices and data partitioning are rejected with
 //! [`Error::Unsupported`].
 //!
 //! # Resource limits
@@ -372,7 +374,8 @@ impl Decoder {
     }
 
     /// Drops the picture being decoded, if any, for a caller that gives up on it after an
-    /// error instead of having [`Decoder::flush`] finish it.
+    /// error instead of having [`Decoder::flush`] finish it. When it is a second field, its
+    /// frame is not output.
     pub fn drop_picture(&mut self) {
         self.inner.drop_picture();
     }
@@ -389,10 +392,20 @@ impl Decoder {
     /// access units produce, in output order. The last picture of `data` is complete when the
     /// call returns. The cancel flag is read before every NAL unit and every macroblock.
     ///
+    /// The two fields of a frame may come in one call or in two: a first field waits for the
+    /// next picture. The pair gives one [`Picture`], with the tag of the call that held its
+    /// first field; the tag of a call that held only the second field never comes back. A field
+    /// that the next picture does not complete (or [`Decoder::flush`] ends) is output alone,
+    /// its rows repeated. When the second field fails, its frame is not output, and P and B
+    /// pictures are [`Error::InvalidData`] while its first field is still a reference. The other
+    /// field of a failed one (and a failed second field sent again) is [`Error::InvalidData`]
+    /// until another picture starts; a field whose slice header was never read is not known.
+    ///
     /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
-    /// such a picture is [`Error::InvalidData`] (so is a picture split over two calls, and a
-    /// CAVLC slice read past its rbsp_stop_one_bit), and a NAL unit of SVC, MVC, 3D-AVC or an
-    /// auxiliary picture is [`Error::Unsupported`]. So is a picture before the first IDR picture.
+    /// such a picture (a field on its own, of a pair) is [`Error::InvalidData`] (so is a picture
+    /// or field split over two calls, and a CAVLC slice read past its rbsp_stop_one_bit), and a
+    /// NAL unit of SVC, MVC, 3D-AVC or an auxiliary picture is [`Error::Unsupported`]. So is a
+    /// picture before the first IDR picture.
     /// A frame_num gap when the SPS does not set `gaps_in_frame_num_value_allowed_flag` (a lost
     /// picture, 8.2.5.2) is [`Error::InvalidData`].
     ///
@@ -413,7 +426,9 @@ impl Decoder {
     }
 
     /// The next picture in output order, when one is ready, with the tag of the
-    /// [`Decoder::push`] that decoded it (0 for pictures of [`Decoder::push_nal`]).
+    /// [`Decoder::push`] that decoded it (0 for pictures of [`Decoder::push_nal`]); for a field
+    /// pair, that of its first field, so a caller that sends one field per call sees half the
+    /// tags.
     pub fn pull(&mut self) -> Option<(u64, Picture)> {
         self.inner.pop_output().map(|(pic, _held, tag)| (tag, pic))
     }

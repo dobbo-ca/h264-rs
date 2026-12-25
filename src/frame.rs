@@ -334,6 +334,71 @@ impl Frame {
         })
     }
 
+    /// `old` with every macroblock NotDecoded when it has the size `width_mbs` x `height_mbs`
+    /// (its samples and the other `MbInfo` fields stay), else a new frame, `old` freed first.
+    pub(crate) fn recycle(
+        old: Option<Self>,
+        width_mbs: u32,
+        height_mbs: u32,
+        ledger: &Arc<Ledger>,
+    ) -> Result<Self> {
+        let (w, h) = (width_mbs as usize, height_mbs as usize);
+        match old {
+            Some(mut f) if f.width_mbs == w && f.height_mbs == h => {
+                for m in &mut f.mbs {
+                    m.kind = MbKind::NotDecoded;
+                }
+                Ok(f)
+            }
+            other => {
+                drop(other);
+                Self::new(width_mbs, height_mbs, ledger)
+            }
+        }
+    }
+
+    /// Weaves `field`, the half-height frame of the field `parity` (1 top, 2 bottom), into this
+    /// frame: its rows into every other row, its records into the first (top) or second half of
+    /// `mbs`, its SEI messages after those here. With `first` (the first field) the rows of the
+    /// other field get a copy of the row beside them, which stays when the frame keeps one field
+    /// (docs/decisions/0004), and its SEI messages replace those here.
+    pub(crate) fn weave(&mut self, field: &mut Self, parity: u8, first: bool) -> Result<()> {
+        if self.stride != field.stride {
+            return Err(Error::InvalidData("field size"));
+        }
+        let bottom = parity == 2;
+        for ((dst, src), &stride) in self.planes.iter_mut().zip(&field.planes).zip(&field.stride) {
+            for (pair, row) in dst
+                .chunks_exact_mut(2 * stride)
+                .zip(src.chunks_exact(stride))
+            {
+                let (upper, lower) = pair.split_at_mut(stride);
+                if first || !bottom {
+                    upper.copy_from_slice(row);
+                }
+                if first || bottom {
+                    lower.copy_from_slice(row);
+                }
+            }
+        }
+        let n = field.mbs.len();
+        let at = if bottom { n } else { 0 };
+        if let Some(mbs) = self.mbs.get_mut(at..at + n) {
+            mbs.copy_from_slice(&field.mbs);
+        }
+        let more = field.sei.take();
+        if first || self.sei.is_none() {
+            self.sei = more;
+        } else if let (Some(have), Some(more)) = (&mut self.sei, more) {
+            have.msgs
+                .try_reserve(more.msgs.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            have.held.absorb(more.held);
+            have.msgs.extend(more.msgs);
+        }
+        Ok(())
+    }
+
     /// The macroblock at column `x`, row `y`, or None outside the picture.
     pub(crate) fn mb(&self, x: usize, y: usize) -> Option<&MbInfo> {
         if x >= self.width_mbs {

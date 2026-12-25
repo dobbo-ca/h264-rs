@@ -50,6 +50,11 @@ The column `ffmpeg vs JVT yuv` compares the oracles with each other, without our
 reference yuv, cut into frames of ffmpeg's frame size, must give ffmpeg's md5 sequence. It is a
 report only and does not change the status. Where the two disagree, the JVT yuv wins.
 
+No conformance stream has an unpaired field, so `run.sh` makes two: from `FI1_Sony_E` it removes
+the second field of the second pair and the first field of the fifth. Our frames (as Annex B and
+as MP4 samples) without those two must equal the frames of ffmpeg `-fps_mode passthrough`, which
+outputs none for a lone field (`decisions/0004`).
+
 ## Gates
 
 - `m1a`: Baseline CAVLC basics (BA, NL, SVA, PCM streams).

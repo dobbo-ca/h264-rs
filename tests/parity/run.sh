@@ -6,6 +6,7 @@
 #   2. the md5 of its raw yuv420p output (--raw) with the md5 of the JVT reference yuv,
 # and both again for the stream rewrapped as an avcC record and MP4 samples (--avcc).
 # It also compares the two oracles, ffmpeg's frames with the JVT yuv (report only).
+# For FI1_Sony_E it also compares a copy with two unpaired fields against ffmpeg.
 # Writes <report-dir>/summary.md, <report-dir>/diff/<stream>.txt (capped) and <report-dir>/status
 # (1 if any requested stream fails, else 0). Prints only stream names, md5s and counts. CI only.
 set -u
@@ -17,6 +18,13 @@ tab=$(printf '\t')
 mkdir -p "$rep/diff" "$rep/w"
 w=$rep/w
 fail=0 n=0
+# drop_slice <stream> <n>: the Annex B stream without its n-th slice NAL unit (from 1).
+drop_slice() {
+  at=$(LC_ALL=C grep -obUaP '\x00\x00\x01[\x01\x05\x21\x25\x41\x45\x61\x65]' "$1" | cut -d: -f1 | sed -n "$2p")
+  next=$(LC_ALL=C grep -obUaP '\x00\x00\x01' "$1" | cut -d: -f1 | awk -v at="$at" '$1 > at { print; exit }')
+  head -c "$at" "$1"
+  [ -z "$next" ] || tail -c +$((next + 1)) "$1"
+}
 {
   echo "| stream | gate | vs ffmpeg | vs JVT yuv | as MP4 samples | ffmpeg vs JVT yuv | notes |"
   echo "|---|---|---|---|---|---|---|"
@@ -81,6 +89,28 @@ while IFS=$tab read -r path gate bit yuv note; do
   [ "$ffr" = ok ] && [ "$jr" = ok ] && [ "$mr" = ok ] || fail=1
   echo "| $name | $gate | $ffr | $jr | $mr | $fj | $notes |" >> "$rep/summary.md"
   echo "$name $gate ffmpeg=$ffr jvt=$jr avcc=$mr ffmpeg-vs-jvt=$fj"
+  # No conformance stream has an unpaired field (docs/decisions/0004): make two from FI1_Sony_E,
+  # one slice per field, without the first field of its fifth pair (slice 9) and the second field
+  # of its second (slice 4).
+  if [ "$name" = FI1_Sony_E ]; then
+    drop_slice "$b" 9 > "$w/drop9.264"
+    drop_slice "$w/drop9.264" 4 > "$w/unpaired.264"
+    ffmpeg -nostdin -v error -flags unaligned -i "$w/unpaired.264" -fps_mode passthrough -f framemd5 -pix_fmt yuv420p - 2> /dev/null |
+      grep -v '^#' | cut -d, -f6 | tr -d ' ' > "$w/ff.md5s"
+    ur=ok
+    # ffmpeg outputs no frame for a lone field: its frames are ours without the second and fifth.
+    for flag in "" --avcc; do
+      "$H264_ORACLE" $flag "$w/unpaired.264" > "$w/ours.framemd5" < /dev/null 2> /dev/null; rc=$?
+      cut -d, -f6 "$w/ours.framemd5" | tr -d ' ' > "$w/ours.md5s"
+      sed '2d;5d' "$w/ours.md5s" > "$w/paired.md5s"
+      if [ "$rc" != 0 ] || [ "$(wc -l < "$w/ours.md5s")" -ne 17 ] || ! cmp -s "$w/paired.md5s" "$w/ff.md5s"; then
+        ur=FAIL fail=1
+        diff "$w/paired.md5s" "$w/ff.md5s" | head -n 40 > "$rep/diff/$name.unpaired$flag.txt"
+      fi
+    done
+    echo "| $name, two fields removed | $gate | $ur | | | | frames ours $(wc -l < "$w/ours.md5s") ffmpeg $(wc -l < "$w/ff.md5s") |" >> "$rep/summary.md"
+    echo "$name unpaired=$ur frames=$(wc -l < "$w/ff.md5s")"
+  fi
 done < "$w/list.tsv"
 rm -rf "$w"
 echo "streams: $n, status: $fail"
