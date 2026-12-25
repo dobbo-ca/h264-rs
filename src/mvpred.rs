@@ -290,10 +290,11 @@ fn col_scaled(
     (pic.mb(mb_x, row), blk)
 }
 
-/// vertMvScale and the row of the co-located macroblock (of the upper one for Frm_To_Fld) when
-/// colPic is an MBAFF frame (Tables 8-6 and 8-8, AFRM with AFRM): for the macroblock at
-/// `(mb_x, mb_y)`, a field macroblock with `field`, of a frame of order count `poc`. The field
-/// pair of colPic a frame macroblock reads is the one of the field nearer in order count.
+/// vertMvScale and the row of the co-located macroblock (of the upper one for Frm_To_Fld) in an
+/// MBAFF frame (Tables 8-6 and 8-8): for the macroblock at `(mb_x, mb_y)`, a field macroblock
+/// with `field`, of a frame of order count `poc`. colPic is a field of a field pair (AFRM with
+/// FLD) or a frame (AFRM with AFRM). A frame macroblock reads the field, or the field pair of
+/// macroblocks, of the field nearer in order count.
 fn col_pair(
     pic1: &RefPic<'_>,
     (mb_x, mb_y): (usize, usize),
@@ -301,14 +302,25 @@ fn col_pair(
     poc: i32,
 ) -> (VertMvScale, usize) {
     let pair = mb_y - mb_y % 2;
+    // 0 the top field, 1 the bottom one (8-175, 8-176).
+    let nearer = || {
+        let [top, bottom] = pic1.field_poc;
+        usize::from(top.abs_diff(poc) >= bottom.abs_diff(poc))
+    };
+    if pic1.frame.woven {
+        // mbAddrCol5 is CurrMbAddr / 2 in the field: that of its parity for a field
+        // macroblock. The records of a bottom field are in the second half of the frame.
+        let half = pic1.frame.height_mbs / 2;
+        return if field {
+            (VertMvScale::OneToOne, half * (mb_y % 2) + mb_y / 2)
+        } else {
+            (VertMvScale::FldToFrm, half * nearer() + mb_y / 2)
+        };
+    }
     let col_field = pic1.frame.mb(mb_x, pair).is_some_and(|m| m.field);
     match (field, col_field) {
         (true, false) => (VertMvScale::FrmToFld, pair),
-        (false, true) => {
-            let [top, bottom] = pic1.field_poc;
-            let other = usize::from(top.abs_diff(poc) >= bottom.abs_diff(poc));
-            (VertMvScale::FldToFrm, pair + other)
-        }
+        (false, true) => (VertMvScale::FldToFrm, pair + nearer()),
         _ => (VertMvScale::OneToOne, mb_y),
     }
 }
@@ -332,12 +344,11 @@ fn sat(v: i32) -> i16 {
 /// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1
 /// (`s.direct_8x8_inference` picks the corner block 5 * q for all four blocks). colPic is
 /// `s.refs_l1[0]` (Table 8-6): for a frame whose RefPicList1[0] is a field pair, the field of
-/// the pair nearer in POC. mbAddrCol, yM and vertMvScale follow Table 8-8, in an MBAFF frame
-/// (`MBAFF`, then `s` is the context of the pair's kind) for a colPic that is one too.
+/// the pair nearer in POC (in an MBAFF field macroblock, that of its parity). mbAddrCol, yM and
+/// vertMvScale follow Table 8-8; with `MBAFF`, `s` is the context of the pair's kind.
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
-/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0. [`Error::Unsupported`]:
-/// colPic and the current picture are a field pair or a field and an MBAFF frame, either way.
+/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0.
 pub(crate) fn direct<const MBAFF: bool>(
     s: &SliceCtx<'_>,
     f: &Frame,
@@ -349,21 +360,9 @@ pub(crate) fn direct<const MBAFF: bool>(
     };
     // In an MBAFF frame: mb_field_decoding_flag of the pair.
     let field = s.header.field_pic;
-    // docs/interlace.md: the rows of Tables 8-6 and 8-8 between an MBAFF frame and field pairs
-    // are not implemented.
-    let other_coding = if MBAFF {
-        pic1.frame.woven
-    } else {
-        pic1.frame.mbaff
-    };
-    if other_coding {
-        return Err(Error::Unsupported("interlace"));
-    }
-    // vertMvScale, the row of the co-located macroblock (of the upper one for Frm_To_Fld), and
-    // the rows that the records of a bottom field start at.
-    let (scale, row, half) = if MBAFF {
-        let (scale, row) = col_pair(pic1, (mb_x, mb_y), field, s.poc);
-        (scale, row, 0)
+    // vertMvScale and the row of the co-located macroblock (of the upper one for Frm_To_Fld).
+    let (scale, row) = if MBAFF {
+        col_pair(pic1, (mb_x, mb_y), field, s.poc)
     } else {
         // A woven frame was decoded as fields, any other as a frame (Table 8-7).
         let scale = match (field, pic1.frame.woven) {
@@ -387,11 +386,19 @@ pub(crate) fn direct<const MBAFF: bool>(
             VertMvScale::FrmToFld => 2 * mb_y,
             VertMvScale::FldToFrm => mb_y / 2 + half,
         };
-        (scale, row, half)
+        // FLD with AFRM: of a field pair of macroblocks, the one of this parity (mbAddrCol3).
+        match scale {
+            VertMvScale::FrmToFld
+                if pic1.frame.mbaff && pic1.frame.mb(mb_x, row).is_some_and(|m| m.field) =>
+            {
+                (VertMvScale::OneToOne, row + usize::from(s.header.bottom_field))
+            }
+            _ => (scale, row),
+        }
     };
     // The co-located macroblock when vertMvScale is One_To_One: looked up once, this is the
     // progressive path.
-    let same = pic1.frame.mb(mb_x, mb_y + half);
+    let same = pic1.frame.mb(mb_x, row);
     // Where the co-located block of subMbPartIdx i is (8.4.1.2.1), as [`col_block`] takes it.
     let col = |i: usize| {
         let blk = if s.direct_8x8_inference {
@@ -697,12 +704,13 @@ mod tests {
         pos: (usize, usize),
         q: usize,
     ) -> Result<Direct> {
-        run_in((false, spatial, d8), poc, refs, refs_l1, f, (pos, q))
+        run_in((0, spatial, d8), poc, refs, refs_l1, f, (pos, q))
     }
 
-    /// [`run`], with `field_pic` a B field.
+    /// [`run`] with `parity` 0 a frame, 1 a top or 2 a bottom field; in an MBAFF frame `f`,
+    /// that of the macroblock.
     fn run_in(
-        (field_pic, spatial, d8): (bool, bool, bool),
+        (parity, spatial, d8): (u8, bool, bool),
         poc: i32,
         refs: &[Option<RefPic<'_>>],
         refs_l1: &[Option<RefPic<'_>>],
@@ -721,8 +729,8 @@ mod tests {
             pps_id: 0,
             idr: false,
             frame_num: 1,
-            field_pic,
-            bottom_field: false,
+            field_pic: parity != 0,
+            bottom_field: parity == 2,
             idr_pic_id: 0,
             pic_order_cnt_lsb: 0,
             delta_pic_order_cnt_bottom: 0,
@@ -751,7 +759,11 @@ mod tests {
             poc,
             direct_8x8_inference: d8,
         };
-        direct::<false>(&s, f, pos, q)
+        if f.mbaff {
+            direct::<true>(&s, f, pos, q)
+        } else {
+            direct::<false>(&s, f, pos, q)
+        }
     }
 
     /// A 2 x 1 current frame whose A neighbour of (1, 0) has list 0 refIdx `a_ref` and mv
@@ -969,7 +981,7 @@ mod tests {
         let l0 = [pic(6, &p, [0, 1]), pic(5, &p, [0, 1])];
         let run = |l1_id, c: &Frame| {
             let l1 = [pic(l1_id, c, [4, 6])];
-            run_in((true, false, true), 2, &l0, &l1, &f, ((0, 0), 0))
+            run_in((1, false, true), 2, &l0, &l1, &f, ((0, 0), 0))
         };
         // Top field of slot 9: tb 2, td 4, DistScaleFactor 128.
         let d = run(9 << 2 | 1, &c).unwrap();
@@ -1008,7 +1020,7 @@ mod tests {
         let l1 = [field_rp(9 << 2 | 1, &c, [4, 4])];
         // A top field takes the top field (id 5, index 1); mvCol[1] is halved towards zero:
         // -7 / 2 = -3. DistScaleFactor 128.
-        let run = |q| run_in((true, false, true), 2, &l0, &l1, &f, ((0, 1), q)).unwrap();
+        let run = |q| run_in((1, false, true), 2, &l0, &l1, &f, ((0, 1), q)).unwrap();
         let d = run(0);
         assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [[4, -1]; 4]));
         assert_eq!(d.mv[1], [[-4, 2]; 4]);
@@ -1035,7 +1047,7 @@ mod tests {
         let l0 = [field_rp(8, &p, [0, 0]), field_rp(4, &p, [0, 0])];
         let run = |field_poc, row, q| {
             let l1 = [field_rp(36, &c, field_poc)];
-            run_in((false, false, true), 2, &l0, &l1, &f, ((0, row), q)).unwrap()
+            run_in((0, false, true), 2, &l0, &l1, &f, ((0, row), q)).unwrap()
         };
         // The top field is nearer (POC 4 against 7): vertical 2 * mvCol. The pair has POC 4,
         // so DistScaleFactor is 128.
@@ -1063,6 +1075,78 @@ mod tests {
         let l1 = [field_rp(8, &c, [4, 9])];
         let d = run(true, true, 2, &[], &l1, &f, (1, 1), 0).unwrap();
         assert_eq!((d.ref_idx, d.mv[0]), ([0, -1], [[0, 0]; 4]));
+    }
+
+    #[test]
+    fn temporal_direct_in_a_field_from_a_colocated_mbaff_frame() {
+        // colPic is an MBAFF frame of 1 x 4 macroblocks: a frame pair, then a field pair.
+        let f = frame(1, 2);
+        let mut c = frame(1, 4);
+        c.mbaff = true;
+        let mut mv = [[0, 0]; 16];
+        mv[0] = [8, -7];
+        c.mbs[0] = colmb(mv, [0; 4], [4; 4]);
+        for (row, mv0, mv10, id) in [(2, [8, 2], [8, 4], 5), (3, [16, -8], [16, -4], 6)] {
+            (mv[0], mv[10]) = (mv0, mv10);
+            c.mbs[row] = MbInfo {
+                field: true,
+                ..colmb(mv, [0; 4], [id; 4])
+            };
+        }
+        let p = frame(1, 4);
+        let l0 = [field_rp(6, &p, [0, 0]), field_rp(5, &p, [0, 0])];
+        let run = |parity: u8, row, q| {
+            let l1 = [field_rp(9 << 2 | parity, &c, [4, 4])];
+            let d = run_in((parity, false, true), 2, &l0, &l1, &f, ((0, row), q)).unwrap();
+            (d.ref_idx, d.mv[0])
+        };
+        // The frame pair: Frm_To_Fld, the field of refPicCol (frame id 4) of this parity.
+        assert_eq!(run(1, 0, 0), ([1, 0], [[4, -1]; 4]));
+        // The field pair: the macroblock of this parity, One_To_One.
+        assert_eq!(run(1, 1, 0), ([1, 0], [[4, 1]; 4]));
+        assert_eq!(run(1, 1, 2), ([1, 0], [[4, 2]; 4]));
+        assert_eq!(run(2, 1, 0), ([0, 0], [[8, -4]; 4]));
+        assert_eq!(run(2, 1, 2), ([0, 0], [[8, -2]; 4]));
+    }
+
+    #[test]
+    fn temporal_direct_in_an_mbaff_frame_from_a_colocated_field_pair() {
+        // colPic: the records of the top field in rows 0 and 1, of the bottom one in 2 and 3.
+        // The pair at rows 2 and 3 of the MBAFF frame takes field row 1 (mbAddrCol5).
+        let mut f = frame(1, 4);
+        f.mbaff = true;
+        let mut c = frame(1, 4);
+        c.woven = true;
+        let mut mv = [[0, 0]; 16];
+        (mv[0], mv[8], mv[10]) = ([8, 2], [8, 6], [8, 8]);
+        c.mbs[1] = colmb(mv, [0; 4], [5; 4]);
+        (mv[0], mv[8], mv[10]) = ([16, -8], [16, -6], [16, -4]);
+        c.mbs[3] = colmb(mv, [0; 4], [6; 4]);
+        let p = frame(1, 4);
+        // Field macroblocks (rows 2 and 3): the field of their parity, One_To_One.
+        let field = |parity: u8, q| {
+            let l0 = [parity, 3 - parity].map(|i| field_rp(4 | i, &p, [0, 0]));
+            let l1 = [field_rp(9 << 2 | parity, &c, [4, 4])];
+            let pos = (0, 1 + usize::from(parity));
+            let d = run_in((parity, false, true), 2, &l0, &l1, &f, (pos, q)).unwrap();
+            (d.ref_idx, d.mv[0])
+        };
+        assert_eq!(field(1, 0), ([0, 0], [[4, 1]; 4]));
+        assert_eq!(field(1, 2), ([0, 0], [[4, 4]; 4]));
+        assert_eq!(field(2, 0), ([0, 0], [[8, -4]; 4]));
+        assert_eq!(field(2, 2), ([0, 0], [[8, -2]; 4]));
+        // Frame macroblocks: the field nearer in POC, Fld_To_Frm.
+        let l0 = [field_rp(8, &p, [0, 0]), field_rp(4, &p, [0, 0])];
+        let frm = |field_poc, row, q| {
+            let l1 = [field_rp(36, &c, field_poc)];
+            let d = run_in((0, false, true), 2, &l0, &l1, &f, ((0, row), q)).unwrap();
+            (d.ref_idx, d.mv[0])
+        };
+        assert_eq!(frm([4, 7], 2, 0), ([1, 0], [[4, 2]; 4]));
+        assert_eq!(frm([4, 7], 3, 0), ([1, 0], [[4, 6]; 4]));
+        assert_eq!(frm([4, 7], 3, 2), ([1, 0], [[4, 8]; 4]));
+        assert_eq!(frm([7, 4], 2, 0), ([1, 0], [[8, -8]; 4]));
+        assert_eq!(frm([7, 4], 3, 0), ([1, 0], [[8, -6]; 4]));
     }
 
     #[test]
