@@ -544,6 +544,7 @@ mod tests {
             level_idc: 10,
             chroma_format_idc: 1,
             bit_depth: 8,
+            frame_mbs_only: true,
             vui: None,
         };
         let (p, ..) = f.output(&info, [2, 4, 2, 0], 7, &l).unwrap();

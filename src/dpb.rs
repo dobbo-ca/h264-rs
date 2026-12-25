@@ -305,6 +305,7 @@ impl Dpb {
             level_idc: 0,
             chroma_format_idc: 1,
             bit_depth: 8,
+            frame_mbs_only: true,
             vui: None,
         };
         let mut unused = (prev + 1) % max;
@@ -731,6 +732,7 @@ pub(crate) mod tests {
             level_idc: 40,
             chroma_format_idc: 1,
             bit_depth: 8,
+            frame_mbs_only: true,
             vui: None,
         }
     }
