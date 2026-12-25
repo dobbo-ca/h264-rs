@@ -674,6 +674,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// The start of a P or B slice header for `field_sets(0, _)`, up to the picture order
+    /// count, of a top field or a frame.
+    fn inter_start(slice_type: u32, field: bool) -> BitWriter {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(slice_type);
+        w.ue(0);
+        w.u(4, 5);
+        w.flag(field); // field_pic_flag
+        if field {
+            w.flag(false); // bottom_field_flag
+        }
+        w.u(6, 10);
+        if !field {
+            w.se(0); // delta_pic_order_cnt_bottom
+        }
+        w
+    }
+
+    #[test]
+    fn field_b_slices_double_the_list_1_ranges() {
+        let sets = field_sets(0, false);
+        // A non-reference B slice with one short-term operation in the list 1 modification.
+        let b = |field, l0_minus1, l1_minus1, diff_minus1| {
+            let mut w = inter_start(6, field);
+            w.flag(true); // direct_spatial_mv_pred_flag
+            w.flag(true); // num_ref_idx_active_override_flag
+            w.ue(l0_minus1);
+            w.ue(l1_minus1);
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.flag(true); // ref_pic_list_modification_flag_l1
+            for v in [0, diff_minus1, 3] {
+                w.ue(v);
+            }
+            w.se(0);
+            w.ue(1);
+            parse(&w.finish(), 0, 1, &sets)
+        };
+        let h = b(true, 31, 31, 31).unwrap();
+        assert_eq!(h.num_ref_idx_active, [32, 32]);
+        assert_eq!(h.ref_pic_list_modification[1], [RefMod::Sub(31)]);
+        let err = Error::InvalidData("num_ref_idx_l1_active_minus1");
+        assert_eq!(b(true, 31, 32, 0).unwrap_err(), err);
+        assert_eq!(b(false, 15, 16, 0).unwrap_err(), err);
+    }
+
+    #[test]
+    fn long_term_frame_idx_does_not_double_in_a_field() {
+        let sets = field_sets(0, false);
+        // 2 reference frames: index 2 is out of range in mmco 3 and mmco 6.
+        for op in [&[3, 0, 2][..], &[6, 2]] {
+            let mut w = inter_start(5, true);
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.flag(true); // adaptive_ref_pic_marking_mode_flag
+            for &v in op {
+                w.ue(v);
+            }
+            w.ue(0);
+            w.se(0);
+            w.ue(1);
+            let err = parse(&w.finish(), 1, 1, &sets).unwrap_err();
+            assert_eq!(err, Error::InvalidData("long_term_frame_idx"));
+        }
+    }
+
+    #[test]
+    fn pps_default_above_16_references_needs_a_field() {
+        let mut sets = field_sets(0, false);
+        let mut pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        pps.bottom_field_pic_order_in_frame_present = true;
+        pps.num_ref_idx_default = [17, 1];
+        // A replacement is not charged to the ledger.
+        sets.set_pps(pps, &Ledger::default()).unwrap();
+        let p = |field| {
+            let mut w = inter_start(5, field);
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.se(0);
+            w.ue(1);
+            parse(&w.finish(), 0, 1, &sets)
+        };
+        assert_eq!(p(true).unwrap().num_ref_idx_active, [17, 0]);
+        let err = Error::InvalidData("num_ref_idx_active");
+        assert_eq!(p(false).unwrap_err(), err);
+    }
+
     #[test]
     fn field_slices_have_no_bottom_field_order_count() {
         let sets = field_sets(0, false);
