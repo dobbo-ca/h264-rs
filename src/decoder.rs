@@ -67,10 +67,9 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): CABAC and the 8x8 transform in an MBAFF frame
-/// (`mbaff`).
+/// What is not decoded yet (docs/interlace.md): the 8x8 transform in an MBAFF frame (`mbaff`).
 fn supported(mbaff: bool, pps: &Pps) -> Result<()> {
-    if mbaff && (pps.cabac || pps.transform_8x8_mode) {
+    if mbaff && pps.transform_8x8_mode {
         Err(Error::Unsupported("interlace"))
     } else {
         Ok(())
@@ -2169,10 +2168,11 @@ mod tests {
     }
 
     #[test]
-    fn mbaff_cabac_and_the_8x8_transform_are_unsupported() {
-        for (cabac, transform_8x8) in [(true, false), (false, true)] {
+    fn mbaff_with_the_8x8_transform_is_unsupported() {
+        for cabac in [false, true] {
             let mut pps = ps::parse_pps(&pps_rbsp((0, 3), cabac, 0, false, |_| {})).unwrap();
-            pps.transform_8x8_mode = transform_8x8;
+            assert_eq!(supported(true, &pps), Ok(()));
+            pps.transform_8x8_mode = true;
             assert_eq!(supported(true, &pps), Err(Error::Unsupported("interlace")));
             assert_eq!(supported(false, &pps), Ok(()));
         }
