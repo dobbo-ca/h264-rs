@@ -1,6 +1,6 @@
 # Interlaced decoding: PAFF, then MBAFF
 
-Design for issue #34. Status: proposed, no code yet.
+Design for issue #34. Status: implemented; gates i1 to i9 are in `tests/parity/gates`.
 
 **Bar:** bit exact on the 73 interlaced 8-bit 4:2:0 conformance streams below, against both oracles
 of `parity.md` (the JVT yuv and ffmpeg), with no measurable loss on the progressive clips.

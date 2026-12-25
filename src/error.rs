@@ -8,8 +8,8 @@ use std::fmt;
 pub enum Error {
     /// The bitstream breaks a syntax or semantic rule of H.264; the text says which.
     InvalidData(&'static str),
-    /// Valid H.264 that this decoder does not handle (profile, chroma format, interlace, FMO,
-    /// SP/SI slices); the text says which.
+    /// Valid H.264 that this decoder does not handle (profile, chroma format, bit depth, FMO,
+    /// SP/SI slices, data partitioning and others); the text says which.
     Unsupported(&'static str),
     /// With `Options::metadata`, an SEI NAL unit that breaks the SEI syntax, or a picture timing
     /// message that is too short or has a reserved pic_struct.

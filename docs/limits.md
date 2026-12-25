@@ -13,6 +13,25 @@ There is no unlimited entry point: every call takes a `Limits`.
 The cancel flag is not a `Limits` field. It is read before every NAL unit and every
 macroblock (`Cancelled`).
 
+## Interlaced streams: what is still refused
+
+Field pictures and MBAFF frames decode (`interlace.md`). These refusals can still hit an
+interlaced stream that is within the profiles and formats of the README:
+
+| Stream | Entry points | Error |
+|---|---|---|
+| A B slice while the DPB holds a "non-existing" frame of a frame_num gap, with `pic_order_cnt_type` 1 or 2 | all | `Unsupported` |
+| A picture timing SEI with a clock timestamp (the SPS has `pic_struct_present_flag` 1) | all, with `Options::metadata` | `Unsupported` |
+| A first picture that is not IDR, as in a stream cut at a recovery point | `push` | `Unsupported` |
+| A frame_num gap that the SPS does not allow | `push` | `InvalidData` |
+| A field, or the pictures after it, when the other field of its frame was lost (`decisions/0004`) | `push` | `InvalidData` |
+
+`push` also has the checks that do not depend on the coding (see `Decoder::push`).
+
+No interlaced conformance stream has weighted prediction, an unpaired field, mmco 2, 5 or 6,
+`pic_order_cnt_type` 2, `disable_deblocking_filter_idc` 2, non-zero deblocking offsets or cropping
+(`interlace.md` section 1; section 5 says how each is covered instead).
+
 ## What is charged against `max_alloc`
 
 | Buffer | Bytes | Released |

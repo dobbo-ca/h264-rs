@@ -6,8 +6,10 @@ Recommendation, has no dependencies and denies `unsafe` code everywhere but its 
 the CPU does not have selects the best one it has.
 
 Status: milestone 1 (`docs/m1-report.md`) and milestone 2, speed (`docs/performance.md`), are
-complete: one thread decodes 1080p faster than 30 frames/s on GitHub-hosted x86_64 (AVX2) and
-arm64 (NEON) runners. I, P and B slices are decoded in
+complete: one thread decodes progressive 1080p faster than 30 frames/s on GitHub-hosted x86_64
+(AVX2) and arm64 (NEON) runners. Interlace (`docs/interlace.md`) is complete too: field pictures
+(PAFF) and MBAFF frames, also both in one stream; the two fields of a pair are one picture. I, P
+and B slices are decoded in
 CAVLC and CABAC (Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and the P macroblock types, the
 B macroblock types with direct spatial and temporal prediction, bi-prediction, explicit and
 implicit weighted prediction, quarter-sample motion compensation, the 4x4 and 8x8 transforms, 4x4
@@ -15,9 +17,10 @@ and 8x8 scaling lists), with multi-slice pictures, deblocking, cropping, referen
 marking, frame_num gaps and output in C.4 bumping order through a streaming `Decoder`. The plan
 and the milestones are in `docs/design.md`.
 
-Scope of milestone 1: progressive frames, 8-bit 4:2:0, profiles 66, 77, 88 and 100, CAVLC and
-CABAC. Interlace, FMO/ASO, other chroma formats, other bit depths, SP/SI slices and data
-partitioning give `Error::Unsupported`.
+Scope: progressive and interlaced, 8-bit 4:2:0, profiles 66, 77, 88 and 100, CAVLC and CABAC.
+FMO, other chroma formats, other bit depths, SP/SI slices and data partitioning give
+`Error::Unsupported`; ASO (slices out of order) is not supported and not detected.
+`docs/limits.md` lists what an interlaced stream can still be refused for.
 
 ## Input
 

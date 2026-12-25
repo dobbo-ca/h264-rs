@@ -18,7 +18,7 @@ pub struct Limits {
     /// [`Error::PixelLimit`](crate::Error::PixelLimit).
     pub max_pixels: u64,
     /// Most pictures decoded in one call or by one [`Decoder`](crate::Decoder) (default
-    /// `1 << 20`, over nine hours at 30 pictures per second). More is
+    /// `1 << 20`, over nine hours at 30 pictures per second; a field pair counts once). More is
     /// [`Error::PictureLimit`](crate::Error::PictureLimit). It does not bound memory;
     /// `max_alloc` does.
     pub max_pictures: usize,

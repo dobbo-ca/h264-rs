@@ -1,17 +1,17 @@
 //! H.264 (ITU-T H.264, AVC) decoding under strict resource limits, written from the
 //! Recommendation. The build plan is `docs/design.md`.
 //!
-//! Status: milestone M1e: CABAC and CAVLC I, P and B slices (Intra_4x4, Intra_8x8, Intra_16x16,
+//! Status: CABAC and CAVLC I, P and B slices (Intra_4x4, Intra_8x8, Intra_16x16,
 //! I_PCM, P_Skip and the P macroblock types, the B macroblock types with direct spatial and
 //! temporal prediction and bi-prediction, explicit and implicit weighted prediction,
 //! quarter-sample motion compensation, the 4x4 and 8x8 transforms, 4x4 and 8x8 scaling lists),
 //! multi-slice pictures, deblocking, cropping, reference picture marking, frame_num gaps and
-//! output in C.4 bumping order through the decoded picture buffer. Milestone 1 covers
-//! progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Of interlace
-//! (`docs/interlace.md`), field pictures decode, the two fields of a pair as one [`Picture`],
-//! and MBAFF frames, also both in one stream.
-//! FMO/ASO, other chroma formats, other bit depths, SP/SI slices and
-//! data partitioning are rejected with [`Error::Unsupported`].
+//! output in C.4 bumping order through the decoded picture buffer. It covers 8-bit 4:2:0 and
+//! profile_idc 66, 77, 88 and 100, progressive and interlaced (`docs/interlace.md`): field
+//! pictures, the two fields of a pair as one [`Picture`], and MBAFF frames, also both in one
+//! stream. FMO, other chroma formats, other bit depths, SP/SI slices and data partitioning are
+//! rejected with [`Error::Unsupported`]; ASO (slices out of order) is not supported and not
+//! detected. What an interlaced stream can still be refused for is in `docs/limits.md`.
 //!
 //! # Resource limits
 //!
@@ -23,7 +23,7 @@
 //! | `max_width` | 16384 | luma samples | [`Error::WidthLimit`] |
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
-//! | `max_pictures` | 1 048 576 (`1 << 20`) | decoded pictures per decoder | [`Error::PictureLimit`] |
+//! | `max_pictures` | 1 048 576 (`1 << 20`) | decoded pictures per decoder (a field pair counts once) | [`Error::PictureLimit`] |
 //!
 //! `max_alloc` is charged before each allocation and released on drop (a picture taken from a
 //! [`Decoder`] with [`Decoder::pull`] or [`Decoder::next_picture`] is released then; pictures
@@ -228,8 +228,8 @@ pub struct Info {
     pub chroma_format_idc: u8,
     /// Bit depth of luma and chroma: always 8 in milestone 1.
     pub bit_depth: u8,
-    /// `frame_mbs_only_flag` of the SPS. False means the stream may code fields: its pictures can
-    /// hold two fields of one interlaced frame.
+    /// `frame_mbs_only_flag` of the SPS. False means the stream may code fields or MBAFF frames:
+    /// its pictures can hold two fields of one interlaced frame.
     pub frame_mbs_only: bool,
     /// The VUI of the SPS; None when `vui_parameters_present_flag` is 0, or when the picture was
     /// decoded with [`Options::metadata`] false.
@@ -463,8 +463,8 @@ impl Decoder {
 /// # Errors
 ///
 /// [`Error::NoPicture`] when the stream has no picture; [`Error::Unsupported`] for the features
-/// outside milestone 1; [`Error::InvalidData`], the limit errors, [`Error::OutOfMemory`] and
-/// [`Error::Cancelled`].
+/// this decoder does not handle; [`Error::InvalidData`], the limit errors,
+/// [`Error::OutOfMemory`] and [`Error::Cancelled`].
 pub fn decode_into(
     stream: &[u8],
     options: &Options,

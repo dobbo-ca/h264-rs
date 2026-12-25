@@ -2,8 +2,8 @@
 //! and the picture parameter set (7.3.2.2).
 //!
 //! Only profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits and one slice group are accepted.
-//! Everything else is `Error::Unsupported`. The parameter sets of field and MBAFF coding parse;
-//! the decoder rejects those pictures. The VUI (E.1.1) is parsed and range checked; its colour
+//! Everything else is `Error::Unsupported`. Field and MBAFF coding are accepted and need
+//! `direct_8x8_inference_flag` 1 (7.4.2.1.1). The VUI (E.1.1) is parsed and range checked; its colour
 //! values, pic_struct_present_flag, the delay lengths of its HRD parameters and its
 //! bitstream_restriction are kept.
 
