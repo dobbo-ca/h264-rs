@@ -132,8 +132,8 @@ thread, same host: x86_64 35.4 -> 35.7 fps, arm64 45.1 -> 45.3), so they are not
 gave x86_64 33.6 -> 40.1 and arm64 35.4 -> 39.3.
 
 **Step 9 again:** after the later bit reader, MC, deblocking and CABAC changes, scaling, transform and
-add were 6-12% of the self time, and the transform and add kernels are in `src/simd/transform.rs`.
-Dequantisation stays scalar.
+add were 6-12% of the self time. `src/simd/transform.rs` has the transform and add kernels: 4x4 for
+NEON, 8x8 for AVX2 and NEON. An AVX2 4x4 kernel gave no gain. Dequantisation stays scalar.
 
 - **0.** Hosted CPUs vary: this clip gave 13.2 fps here, 14.0 and 15.7 in `benchmarks.md`. A step
   worth a few percent can only be judged against its base in the same run.

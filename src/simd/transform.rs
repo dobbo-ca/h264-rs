@@ -23,26 +23,19 @@ fn window<const N: usize>(
     plane.get_mut(first..)?.get_mut(..len)
 }
 
-/// `crate::transform::idct_add` in one kernel.
+/// `crate::transform::idct_add` in one kernel. NEON only: an AVX2 one was no faster than the
+/// scalar code, whose stores of the coefficients it had to wait for.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn add4(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) -> bool {
     let Some(window) = window::<4>(plane, stride, x, y) else {
         return false;
     };
-    match tier() {
-        #[cfg(target_arch = "x86_64")]
-        Tier::Avx2 => {
-            // SAFETY: `tier` returns Avx2 only on a CPU that has AVX2.
-            unsafe { avx2::narrow::block(window, stride, d) };
-            true
-        }
-        #[cfg(target_arch = "aarch64")]
-        Tier::Neon => {
-            // SAFETY: `tier` returns Neon only on a CPU that has NEON.
-            unsafe { neon::add4(window, stride, d) };
-            true
-        }
-        _ => false,
+    if tier() != Tier::Neon {
+        return false;
     }
+    // SAFETY: `tier` returns Neon only on a CPU that has NEON.
+    unsafe { neon::add4(window, stride, d) };
+    true
 }
 
 /// `crate::transform::idct8_add` in one kernel.
@@ -54,7 +47,7 @@ pub(crate) fn add8(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32
         #[cfg(target_arch = "x86_64")]
         Tier::Avx2 => {
             // SAFETY: `tier` returns Avx2 only on a CPU that has AVX2.
-            unsafe { avx2::wide::block(window, stride, d) };
+            unsafe { avx2::block(window, stride, d) };
             true
         }
         #[cfg(target_arch = "aarch64")]
@@ -67,23 +60,8 @@ pub(crate) fn add8(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32
     }
 }
 
-/// `idct4` of `crate::transform` in each lane. The expanding module gives the type `V` of i32
+/// `idct8` of `crate::transform` in each lane. The expanding module gives the type `V` of i32
 /// lanes and `add`, `sub` and `sra`.
-macro_rules! idct4 {
-    ($feature:tt) => {
-        #[inline]
-        #[target_feature(enable = $feature)]
-        fn idct4([d0, d1, d2, d3]: [V; 4]) -> [V; 4] {
-            let e0 = add(d0, d2);
-            let e1 = sub(d0, d2);
-            let e2 = sub(sra::<1>(d1), d3);
-            let e3 = add(d1, sra::<1>(d3));
-            [add(e0, e3), add(e1, e2), sub(e1, e2), sub(e0, e3)]
-        }
-    };
-}
-
-/// `idct8` of `crate::transform` in each lane, as [`idct4!`].
 macro_rules! idct8 {
     ($feature:tt) => {
         #[inline]
@@ -121,133 +99,73 @@ macro_rules! idct8 {
     };
 }
 
-/// The AVX2 tier: 128-bit vectors for a 4x4 block, 256-bit for an 8x8 one.
+/// The AVX2 tier: eight lanes, an 8x8 block in 256-bit vectors.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    pub(super) mod narrow {
-        use std::arch::x86_64::*;
+    use std::arch::x86_64::*;
 
-        use std::arch::x86_64::{
-            __m128i as V, _mm_add_epi32 as add, _mm_srai_epi32 as sra, _mm_sub_epi32 as sub,
-        };
+    use std::arch::x86_64::{
+        __m256i as V, _mm256_add_epi32 as add, _mm256_srai_epi32 as sra, _mm256_sub_epi32 as sub,
+    };
 
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn load(p: &[i32; 4]) -> V {
-            // SAFETY: `p` is 16 readable bytes and the load has no alignment requirement.
-            unsafe { _mm_loadu_si128(p.as_ptr().cast()) }
-        }
-
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn transpose([r0, r1, r2, r3]: [V; 4]) -> [V; 4] {
-            let (a, b) = (_mm_unpacklo_epi32(r0, r1), _mm_unpacklo_epi32(r2, r3));
-            let (c, d) = (_mm_unpackhi_epi32(r0, r1), _mm_unpackhi_epi32(r2, r3));
-            [
-                _mm_unpacklo_epi64(a, b),
-                _mm_unpackhi_epi64(a, b),
-                _mm_unpacklo_epi64(c, d),
-                _mm_unpackhi_epi64(c, d),
-            ]
-        }
-
-        /// Clip1 of the samples plus (h + 32) >> 6. The saturation of the packed residual and
-        /// of the sum only moves values that are clipped anyway.
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn add_row(out: &mut [u8; 4], h: V) {
-            let r = sra::<6>(add(h, _mm_set1_epi32(32)));
-            let p = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(i32::from_le_bytes(*out)));
-            let sum = _mm_adds_epi16(p, _mm_packs_epi32(r, r));
-            *out = _mm_cvtsi128_si32(_mm_packus_epi16(sum, sum)).to_le_bytes();
-        }
-
-        idct4!("avx2");
-
-        /// `window` starts at the block's first sample and ends with its last.
-        #[target_feature(enable = "avx2")]
-        pub(in super::super) fn block(window: &mut [u8], stride: usize, d: &[i32; 16]) {
-            let mut rows = [_mm_setzero_si128(); 4];
-            for (v, row) in rows.iter_mut().zip(d.as_chunks::<4>().0) {
-                *v = load(row);
-            }
-            // The row transform has the columns in its lanes, the column transform the rows.
-            let h = idct4(transpose(idct4(transpose(rows))));
-            for (i, h) in h.into_iter().enumerate() {
-                let tail = window.get_mut(i * stride..);
-                if let Some(out) = tail.and_then(<[u8]>::first_chunk_mut) {
-                    add_row(out, h);
-                }
-            }
-        }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load(p: &[i32; 8]) -> V {
+        // SAFETY: `p` is 32 readable bytes and the load has no alignment requirement.
+        unsafe { _mm256_loadu_si256(p.as_ptr().cast()) }
     }
 
-    pub(super) mod wide {
-        use std::arch::x86_64::*;
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn transpose([r0, r1, r2, r3, r4, r5, r6, r7]: [V; 8]) -> [V; 8] {
+        let (a, b) = (_mm256_unpacklo_epi32(r0, r1), _mm256_unpackhi_epi32(r0, r1));
+        let (c, d) = (_mm256_unpacklo_epi32(r2, r3), _mm256_unpackhi_epi32(r2, r3));
+        let (e, f) = (_mm256_unpacklo_epi32(r4, r5), _mm256_unpackhi_epi32(r4, r5));
+        let (g, h) = (_mm256_unpacklo_epi32(r6, r7), _mm256_unpackhi_epi32(r6, r7));
+        // Columns j and j + 4 of rows 0..4 and of rows 4..8.
+        let (s0, s1) = (_mm256_unpacklo_epi64(a, c), _mm256_unpackhi_epi64(a, c));
+        let (s2, s3) = (_mm256_unpacklo_epi64(b, d), _mm256_unpackhi_epi64(b, d));
+        let (t0, t1) = (_mm256_unpacklo_epi64(e, g), _mm256_unpackhi_epi64(e, g));
+        let (t2, t3) = (_mm256_unpacklo_epi64(f, h), _mm256_unpackhi_epi64(f, h));
+        [
+            _mm256_permute2x128_si256::<0x20>(s0, t0),
+            _mm256_permute2x128_si256::<0x20>(s1, t1),
+            _mm256_permute2x128_si256::<0x20>(s2, t2),
+            _mm256_permute2x128_si256::<0x20>(s3, t3),
+            _mm256_permute2x128_si256::<0x31>(s0, t0),
+            _mm256_permute2x128_si256::<0x31>(s1, t1),
+            _mm256_permute2x128_si256::<0x31>(s2, t2),
+            _mm256_permute2x128_si256::<0x31>(s3, t3),
+        ]
+    }
 
-        use std::arch::x86_64::{
-            __m256i as V, _mm256_add_epi32 as add, _mm256_srai_epi32 as sra,
-            _mm256_sub_epi32 as sub,
-        };
+    /// Clip1 of the samples plus (h + 32) >> 6. The saturation of the packed residual and of
+    /// the sum only moves values that are clipped anyway.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn add_row(out: &mut [u8; 8], h: V) {
+        let r = sra::<6>(add(h, _mm256_set1_epi32(32)));
+        let high = _mm256_extracti128_si256::<1>(r);
+        let r = _mm_packs_epi32(_mm256_castsi256_si128(r), high);
+        let p = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(*out)));
+        let sum = _mm_adds_epi16(p, r);
+        *out = _mm_cvtsi128_si64(_mm_packus_epi16(sum, sum)).to_le_bytes();
+    }
 
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn load(p: &[i32; 8]) -> V {
-            // SAFETY: `p` is 32 readable bytes and the load has no alignment requirement.
-            unsafe { _mm256_loadu_si256(p.as_ptr().cast()) }
+    idct8!("avx2");
+
+    /// `window` starts at the block's first sample and ends with its last.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn block(window: &mut [u8], stride: usize, d: &[i32; 64]) {
+        let mut rows = [_mm256_setzero_si256(); 8];
+        for (v, row) in rows.iter_mut().zip(d.as_chunks::<8>().0) {
+            *v = load(row);
         }
-
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn transpose([r0, r1, r2, r3, r4, r5, r6, r7]: [V; 8]) -> [V; 8] {
-            let (a, b) = (_mm256_unpacklo_epi32(r0, r1), _mm256_unpackhi_epi32(r0, r1));
-            let (c, d) = (_mm256_unpacklo_epi32(r2, r3), _mm256_unpackhi_epi32(r2, r3));
-            let (e, f) = (_mm256_unpacklo_epi32(r4, r5), _mm256_unpackhi_epi32(r4, r5));
-            let (g, h) = (_mm256_unpacklo_epi32(r6, r7), _mm256_unpackhi_epi32(r6, r7));
-            // Columns j and j + 4 of rows 0..4 and of rows 4..8.
-            let (s0, s1) = (_mm256_unpacklo_epi64(a, c), _mm256_unpackhi_epi64(a, c));
-            let (s2, s3) = (_mm256_unpacklo_epi64(b, d), _mm256_unpackhi_epi64(b, d));
-            let (t0, t1) = (_mm256_unpacklo_epi64(e, g), _mm256_unpackhi_epi64(e, g));
-            let (t2, t3) = (_mm256_unpacklo_epi64(f, h), _mm256_unpackhi_epi64(f, h));
-            [
-                _mm256_permute2x128_si256::<0x20>(s0, t0),
-                _mm256_permute2x128_si256::<0x20>(s1, t1),
-                _mm256_permute2x128_si256::<0x20>(s2, t2),
-                _mm256_permute2x128_si256::<0x20>(s3, t3),
-                _mm256_permute2x128_si256::<0x31>(s0, t0),
-                _mm256_permute2x128_si256::<0x31>(s1, t1),
-                _mm256_permute2x128_si256::<0x31>(s2, t2),
-                _mm256_permute2x128_si256::<0x31>(s3, t3),
-            ]
-        }
-
-        /// As in [`super::narrow`], eight samples.
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn add_row(out: &mut [u8; 8], h: V) {
-            let r = sra::<6>(add(h, _mm256_set1_epi32(32)));
-            let high = _mm256_extracti128_si256::<1>(r);
-            let r = _mm_packs_epi32(_mm256_castsi256_si128(r), high);
-            let p = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(*out)));
-            let sum = _mm_adds_epi16(p, r);
-            *out = _mm_cvtsi128_si64(_mm_packus_epi16(sum, sum)).to_le_bytes();
-        }
-
-        idct8!("avx2");
-
-        /// `window` starts at the block's first sample and ends with its last.
-        #[target_feature(enable = "avx2")]
-        pub(in super::super) fn block(window: &mut [u8], stride: usize, d: &[i32; 64]) {
-            let mut rows = [_mm256_setzero_si256(); 8];
-            for (v, row) in rows.iter_mut().zip(d.as_chunks::<8>().0) {
-                *v = load(row);
-            }
-            let m = idct8(transpose(idct8(transpose(rows))));
-            for (i, m) in m.into_iter().enumerate() {
-                let tail = window.get_mut(i * stride..);
-                if let Some(out) = tail.and_then(<[u8]>::first_chunk_mut) {
-                    add_row(out, m);
-                }
+        let m = idct8(transpose(idct8(transpose(rows))));
+        for (i, m) in m.into_iter().enumerate() {
+            let tail = window.get_mut(i * stride..);
+            if let Some(out) = tail.and_then(<[u8]>::first_chunk_mut) {
+                add_row(out, m);
             }
         }
     }
@@ -311,7 +229,17 @@ mod neon {
         *out = vget_lane_u64::<0>(v).to_le_bytes();
     }
 
-    idct4!("neon");
+    /// `idct4` of `crate::transform` in each lane.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn idct4([d0, d1, d2, d3]: [V; 4]) -> [V; 4] {
+        let e0 = add(d0, d2);
+        let e1 = sub(d0, d2);
+        let e2 = sub(sra::<1>(d1), d3);
+        let e3 = add(d1, sra::<1>(d3));
+        [add(e0, e3), add(e1, e2), sub(e1, e2), sub(e0, e3)]
+    }
+
     idct8!("neon");
 
     /// `window` starts at the block's first sample and ends with its last.
@@ -366,7 +294,9 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transform::{idct_add_ref, idct8_add_ref};
+    #[cfg(target_arch = "aarch64")]
+    use crate::transform::idct_add_ref;
+    use crate::transform::idct8_add_ref;
 
     type Kernel<const C: usize> = fn(&mut [u8], usize, usize, usize, &[i32; C]) -> bool;
     type Scalar<const C: usize> = fn(&mut [u8], usize, usize, usize, &[i32; C]);
@@ -438,6 +368,7 @@ mod tests {
     /// plane, sit inside one and do not fit in one.
     #[test]
     fn tier_equals_scalar() {
+        #[cfg(target_arch = "aarch64")]
         check::<4, 16>(add4, idct_add_ref);
         check::<8, 64>(add8, idct8_add_ref);
     }

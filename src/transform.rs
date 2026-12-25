@@ -298,6 +298,7 @@ fn add_rows<const N: usize>(
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
 pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+    #[cfg(target_arch = "aarch64")]
     if simd::transform::add4(plane, stride, x, y, d) {
         return;
     }
