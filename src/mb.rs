@@ -901,8 +901,14 @@ fn b_skip_mb<const MBAFF: bool>(
     qp: u8,
 ) -> Result<()> {
     let pos = mb_pos(f, addr)?;
-    let mut parts = Parts::default();
-    sub_parts(&mut parts, true, [0; 4]);
+    // The four B_Direct_8x8 quadrants of `sub_parts(.., true, [0; 4])`, without zeroing the 16
+    // slots of a `Parts`.
+    let parts = [(0, 0), (8, 0), (0, 8), (8, 8)].map(|(x, y)| Part {
+        rect: (x, y, 8, 8),
+        mb: (x, y, 8, 8),
+        first: true,
+        ..Part::default()
+    });
     let mut cur = MbInfo {
         kind: MbKind::Inter,
         ref_idx: [-1; 4],
@@ -912,7 +918,7 @@ fn b_skip_mb<const MBAFF: bool>(
         field: s.header.field_pic,
         ..MbInfo::default()
     };
-    derive::<MBAFF>(s, f, &mut cur, pos, parts.as_slice())?;
+    derive::<MBAFF>(s, f, &mut cur, pos, &parts)?;
     let info = with_slice(s, cur, qp, chroma_qps(s, qp));
     if let Some(slot) = f.mbs.get_mut(addr) {
         *slot = info;
@@ -1033,6 +1039,16 @@ fn quad((x, y, ..): Rect) -> usize {
 /// Whether the 4x4 block at `(bx, by)` lies inside `rect`.
 fn in_rect((x, y, w, h): Rect, (bx, by): (usize, usize)) -> bool {
     (x..x + w).contains(&bx) && (y..y + h).contains(&by)
+}
+
+/// Bit b is set when the 4x4 block b (luma4x4BlkIdx) lies inside `rect`, whose sides are on
+/// multiples of 4: [`in_rect`] for all 16 blocks at once.
+fn rect_blocks((x, y, w, h): Rect) -> u16 {
+    // The blocks of the first n columns, and of the first n rows, of 4x4 blocks.
+    const COLS: [u16; 5] = [0, 0x0505, 0x0F0F, 0x5F5F, 0xFFFF];
+    const ROWS: [u16; 5] = [0, 0x0033, 0x00FF, 0x33FF, 0xFFFF];
+    let first = |of: &[u16; 5], end: usize| of.get(end / 4).copied().unwrap_or(0);
+    first(&COLS, x + w) & !first(&COLS, x) & first(&ROWS, y + h) & !first(&ROWS, y)
 }
 
 /// The per-list fields of an [`MbInfo`]: list 0 is the old fields, list 1 the `_l1` ones.
@@ -1160,6 +1176,7 @@ fn derive<const MBAFF: bool>(
             }
             continue;
         }
+        let inside = rect_blocks(part.rect);
         for list in 0..2 {
             if (part.mode >> list) & 1 == 0 {
                 continue;
@@ -1171,21 +1188,17 @@ fn derive<const MBAFF: bool>(
             let [dx, dy] = part.mvd.get(list).copied().unwrap_or_default();
             let mv = [px.wrapping_add(dx as i16), py.wrapping_add(dy as i16)];
             let l = lx(cur, list);
-            for (blk, &p) in BLK_XY.iter().enumerate() {
-                if !in_rect(part.rect, p) {
+            for (blk, v) in l.mv.iter_mut().enumerate() {
+                if (inside >> blk) & 1 == 0 {
                     continue;
                 }
-                if let (Some(v), Some(n)) = (l.mv.get_mut(blk), l.ref_id.get_mut(blk / 4)) {
-                    *v = mv;
+                *v = mv;
+                if let Some(n) = l.ref_id.get_mut(blk / 4) {
                     *n = id;
                 }
             }
         }
-        for (blk, &p) in BLK_XY.iter().enumerate() {
-            if in_rect(part.rect, p) {
-                done |= 1u16 << blk;
-            }
-        }
+        done |= inside;
         mc_block(s, f, cur, pos, part.rect)?;
     }
     Ok(())
@@ -1307,8 +1320,9 @@ fn inter_mb<const MBAFF: bool>(
             let dx = e.mvd(mnb, &cur, (x, y), 0, list)?;
             let dy = e.mvd(mnb, &cur, (x, y), 1, list)?;
             let l = lx(&mut cur, list);
-            for (blk, &p) in BLK_XY.iter().enumerate() {
-                if let (true, Some(v)) = (in_rect(part.rect, p), l.mvd.get_mut(blk)) {
+            let inside = rect_blocks(part.rect);
+            for (blk, v) in l.mvd.iter_mut().enumerate() {
+                if (inside >> blk) & 1 != 0 {
                     *v = [abs(dx), abs(dy)];
                 }
             }
@@ -3152,5 +3166,25 @@ mod tests {
         })
         .unwrap();
         assert!(!cur.mbs[0].transform_8x8);
+    }
+
+    #[test]
+    fn rect_blocks_equals_in_rect_for_every_partition() {
+        let steps = [0, 4, 8, 12, 16];
+        for (x, y, w, h) in steps.into_iter().flat_map(|x| {
+            steps.into_iter().flat_map(move |y| {
+                steps
+                    .into_iter()
+                    .flat_map(move |w| steps.into_iter().map(move |h| (x, y, w, h)))
+            })
+        }) {
+            if x + w > 16 || y + h > 16 {
+                continue;
+            }
+            let want = BLK_XY.iter().enumerate().fold(0u16, |m, (b, &p)| {
+                m | (u16::from(in_rect((x, y, w, h), p)) << b)
+            });
+            assert_eq!(rect_blocks((x, y, w, h)), want, "{x} {y} {w} {h}");
+        }
     }
 }
