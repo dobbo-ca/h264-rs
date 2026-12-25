@@ -262,6 +262,7 @@ impl Sps {
             // Nothing else is accepted.
             chroma_format_idc: 1,
             bit_depth: 8,
+            frame_mbs_only: self.frame_mbs_only,
             vui: self.vui,
         }
     }
@@ -844,6 +845,7 @@ pub(crate) mod tests {
             level_idc: 40,
             chroma_format_idc: 1,
             bit_depth: 8,
+            frame_mbs_only: true,
             vui: None,
         };
         assert_eq!(sps.info(), want);
@@ -891,6 +893,7 @@ pub(crate) mod tests {
         for mbaff in [false, true] {
             let sps = parse(&field_coding(mbaff, true, None)).unwrap();
             assert!(!sps.frame_mbs_only);
+            assert!(!sps.info().frame_mbs_only);
             assert_eq!(sps.mb_adaptive_frame_field, mbaff);
             assert_eq!((sps.width_mbs, sps.height_mbs), (11, 18));
             assert_eq!(sps.info().coded_height, 288);

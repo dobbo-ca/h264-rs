@@ -227,6 +227,9 @@ pub struct Info {
     pub chroma_format_idc: u8,
     /// Bit depth of luma and chroma: always 8 in milestone 1.
     pub bit_depth: u8,
+    /// `frame_mbs_only_flag` of the SPS. False means the stream may code fields: its pictures can
+    /// hold two fields of one interlaced frame.
+    pub frame_mbs_only: bool,
     /// The VUI of the SPS; None when `vui_parameters_present_flag` is 0, or when the picture was
     /// decoded with [`Options::metadata`] false.
     pub vui: Option<Vui>,
