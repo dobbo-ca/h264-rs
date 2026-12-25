@@ -28,6 +28,27 @@ jobs:
           rustup toolchain install
           cargo clippy --locked --all-targets
           cargo test --locked --no-run
+  # parity.yml installs ffmpeg from these.
+  ffmpeg-debs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apt-debs
+          key: apt-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: apt-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
+      # autoclean drops superseded debs. partial/ and lock are root's: the cache cannot read them.
+      - run: |
+          sudo apt-get update
+          mkdir -p apt-debs/partial
+          sudo apt-get -o Dir::Cache::Archives="$PWD/apt-debs" install -y --no-install-recommends --download-only ffmpeg
+          sudo apt-get -o Dir::Cache::Archives="$PWD/apt-debs" autoclean
+          sudo rm -rf apt-debs/partial apt-debs/lock
   gates:
     runs-on: ubuntu-24.04
     outputs:
