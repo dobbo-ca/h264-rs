@@ -67,11 +67,10 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): of an MBAFF frame (`mbaff`), CABAC, the 8x8
-/// transform, and a slice that the deblocking filter would have to run on.
-fn supported(mbaff: bool, h: &SliceHeader, pps: &Pps, deblocking: bool) -> Result<()> {
-    let filtered = deblocking && h.disable_deblocking_filter_idc != 1;
-    if mbaff && (pps.cabac || pps.transform_8x8_mode || filtered) {
+/// What is not decoded yet (docs/interlace.md): CABAC and the 8x8 transform in an MBAFF frame
+/// (`mbaff`).
+fn supported(mbaff: bool, pps: &Pps) -> Result<()> {
+    if mbaff && (pps.cabac || pps.transform_8x8_mode) {
         Err(Error::Unsupported("interlace"))
     } else {
         Ok(())
@@ -388,7 +387,7 @@ impl Decoder {
         // PicOrderCnt of the current picture (8-1).
         let poc = self.cur.as_ref().map_or(0, |c| c.poc[0].min(c.poc[1]));
         let mbaff = self.cur.as_ref().is_some_and(|c| c.frame.mbaff);
-        supported(mbaff, &h, pps, self.options.deblocking)?;
+        supported(mbaff, pps)?;
         let (refs, refs_l1) = match h.slice_type {
             SliceType::P => (reflist::p_list(&self.dpb, &h, sps)?, Vec::new()),
             SliceType::B => {
@@ -445,7 +444,7 @@ impl Decoder {
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
         // Before the count: every slice of a refused picture comes here.
         let mbaff = sps.mb_adaptive_frame_field && !h.field_pic;
-        supported(mbaff, h, pps, self.options.deblocking)?;
+        supported(mbaff, pps)?;
         // A field pair counts once.
         if !second {
             self.count = self.count.saturating_add(1);
@@ -540,9 +539,12 @@ impl Decoder {
             return Err(Error::InvalidData("picture not covered by its slices"));
         }
         cur.frame.zero_undecoded();
-        // An MBAFF picture decoded with the filter on has it off in every slice ([`supported`]).
-        if self.options.deblocking && !cur.frame.mbaff {
-            deblock::deblock_frame(&mut cur.frame, cur.parity != 0);
+        if self.options.deblocking {
+            if cur.frame.mbaff {
+                deblock::deblock_mbaff(&mut cur.frame);
+            } else {
+                deblock::deblock_frame(&mut cur.frame, cur.parity != 0);
+            }
         }
         let mut pic = Decoded {
             slot: cur.slot,
@@ -2167,29 +2169,12 @@ mod tests {
     }
 
     #[test]
-    fn mbaff_cabac_the_8x8_transform_and_deblocking_are_unsupported() {
-        let [sps, pps] = field_sets(2, true);
-        let mut dec = api();
-        let r = push_all(&mut dec, &[sps.clone(), pps.clone(), idr_mbaff(0)]);
-        assert_eq!(r.last(), Some(&Err(Error::Unsupported("interlace"))));
-        dec.flush().unwrap();
-        assert!(drain(&mut dec).is_empty());
-        // Without the filter the same picture decodes.
-        let options = Options {
-            deblocking: false,
-            ..Options::default()
-        };
-        let mut dec = Api::new(options, Limits::default()).unwrap();
-        let r = push_all(&mut dec, &[sps, pps, idr_mbaff(0)]);
-        assert_eq!(r, [Ok(()), Ok(()), Ok(())]);
-        let refused = Err(Error::Unsupported("interlace"));
-        let mut h = header(false, 0, 0);
-        h.disable_deblocking_filter_idc = 1;
+    fn mbaff_cabac_and_the_8x8_transform_are_unsupported() {
         for (cabac, transform_8x8) in [(true, false), (false, true)] {
             let mut pps = ps::parse_pps(&pps_rbsp((0, 3), cabac, 0, false, |_| {})).unwrap();
             pps.transform_8x8_mode = transform_8x8;
-            assert_eq!(supported(true, &h, &pps, true), refused);
-            assert_eq!(supported(false, &h, &pps, true), Ok(()));
+            assert_eq!(supported(true, &pps), Err(Error::Unsupported("interlace")));
+            assert_eq!(supported(false, &pps), Ok(()));
         }
     }
 }
