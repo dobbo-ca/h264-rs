@@ -492,11 +492,7 @@ fn mixed_left_edge(
             return 4;
         }
         // The row of 4x4 blocks of p that the lines of the group lie in.
-        let p_row = if cur.field {
-            i % 4
-        } else {
-            2 * bottom + i / 4
-        };
+        let p_row = if cur.field { i % 4 } else { 2 * bottom + i / 4 };
         let (q, p_blks) = (COL_BLKS[0].get(i / 2), COL_BLKS[3].get(p_row));
         let (Some(&q), Some(&p_blk)) = (q, p_blks) else {
             return 0;
@@ -540,11 +536,11 @@ fn mixed_left_edge(
 }
 
 /// The three planes from row `first` on, `step` picture rows from one row to the next.
-fn rows_of<'a>(
-    planes: &'a mut [Vec<u8>; 3],
+fn rows_of(
+    planes: &mut [Vec<u8>; 3],
     stride: [usize; 3],
     (first, step): (usize, usize),
-) -> [(&'a mut [u8], usize); 3] {
+) -> [(&mut [u8], usize); 3] {
     let [y, cb, cr] = planes;
     let [sy, scb, scr] = stride;
     [(y, sy), (cb, scb), (cr, scr)].map(|(plane, stride)| {
@@ -1114,9 +1110,8 @@ mod tests {
             f.mbs[2].qp_c = [0; 2];
             f
         };
-        let rows = |of: &[(usize, u8)]| -> Vec<u8> {
-            of.iter().flat_map(|&(n, v)| vec![v; n]).collect()
-        };
+        let rows =
+            |of: &[(usize, u8)]| -> Vec<u8> { of.iter().flat_map(|&(n, v)| vec![v; n]).collect() };
 
         // A field pair right of a frame pair: both field macroblocks meet the upper one of the
         // left pair in their upper half, its third block row in their lines 4 and 5.
