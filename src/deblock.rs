@@ -145,15 +145,18 @@ fn luma_bs(
     coded_q: u16,
     vertical: bool,
     n: usize,
+    field: bool,
 ) -> [u8; 4] {
     if p.kind.is_intra() || q.kind.is_intra() {
-        return [if n == 0 { 4 } else { 3 }; 4];
+        let strong = n == 0 && (vertical || !field);
+        return [if strong { 4 } else { 3 }; 4];
     }
     // P_Skip (skipped, not B_Skip): one vector and picture for all blocks, no coefficients.
     if n > 0 && q.skip && !q.direct_mb && coded_q == 0 {
         return [0; 4];
     }
     let blks = if vertical { &COL_BLKS } else { &ROW_BLKS };
+    let min_y = if field { 2 } else { 4 };
     let mut bs = [0; 4];
     // p0 of edge 0 lies in the last column or row of the neighbour.
     let (Some(blks_q), Some(blks_p)) = (blks.get(n), blks.get((n + 3) % 4)) else {
@@ -164,7 +167,7 @@ fn luma_bs(
         *s = if ((coded_p >> blk_p) | (coded_q >> blk_q)) & 1 != 0 {
             2
         } else {
-            u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q)))
+            u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q), min_y))
         };
     }
     bs

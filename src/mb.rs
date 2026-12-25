@@ -1407,7 +1407,15 @@ fn reconstruct(
             // The prediction is in the frame already (8.4.2); only the residual is added.
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
                 if tc(blk) != 0 {
-                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), None, m.qp, &scale[3]);
+                    add_block(
+                        py,
+                        sy,
+                        (lx + bx, ly + by),
+                        (lv, m.scan),
+                        None,
+                        m.qp,
+                        &scale[3],
+                    );
                 }
             }
         }
@@ -1415,7 +1423,15 @@ fn reconstruct(
             for (blk, (&mode, &(bx, by))) in modes.iter().zip(&BLK_XY).enumerate() {
                 intra::pred_4x4(py, sy, m.x, m.y, blk, mode, m.nb)?;
                 if let (Some(lv), true) = (res.luma.get(blk), tc(blk) != 0) {
-                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), None, m.qp, &scale[0]);
+                    add_block(
+                        py,
+                        sy,
+                        (lx + bx, ly + by),
+                        (lv, m.scan),
+                        None,
+                        m.qp,
+                        &scale[0],
+                    );
                 }
             }
         }
@@ -1427,7 +1443,15 @@ fn reconstruct(
                 if d != 0 || tc(blk) != 0 {
                     // No AC levels: `lv` may be an earlier macroblock's.
                     let lv = if tc(blk) != 0 { lv } else { &[0; 16] };
-                    add_block(py, sy, (lx + bx, ly + by), (lv, m.scan), Some(d), m.qp, &scale[0]);
+                    add_block(
+                        py,
+                        sy,
+                        (lx + bx, ly + by),
+                        (lv, m.scan),
+                        Some(d),
+                        m.qp,
+                        &scale[0],
+                    );
                 }
             }
         }
