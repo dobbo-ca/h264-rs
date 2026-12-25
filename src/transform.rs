@@ -44,6 +44,14 @@ const ZIGZAG8: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// Table 8-14, 8x8 field scan row: as [`ZIGZAG8`], for the coefficient levels of a field
+/// macroblock.
+const FIELD8: [usize; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3, 18, 41, 49, 57, 26, 11, 4, 19, 34,
+    42, 50, 58, 27, 12, 5, 20, 35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37, 45,
+    53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+];
+
 /// The matrix v of 8-318: columns m0..m5 for qP % 6 = 0..=5.
 const NORM_ADJUST8: [[i32; 6]; 6] = [
     [20, 18, 32, 19, 25, 24],
@@ -372,20 +380,31 @@ pub(crate) fn level_scale_8x8(m: &ScalingMatrix) -> LevelScale8 {
     out
 }
 
-/// Scaling of one 8x8 luma block (8.5.13.1): `c` is LumaLevel8x8 in 8x8 zig-zag scan order
-/// (Table 8-14, frame macroblocks; CAVLC already interleaved by mb.rs), `qp` QP'Y, `ls`
-/// LevelScale8x8 of the block's list (`[0]` Intra_8x8, `[1]` inter). qP >= 36: (c * LS) <<
-/// (qP / 6 - 6) (8-356); otherwise (c * LS + 2^(5 - qP / 6)) >> (6 - qP / 6) (8-357). Returns
-/// d in raster order `8 * i + j` (i row, j column). Wrapping arithmetic.
+/// Scaling of one 8x8 luma block (8.5.13.1): `c` is LumaLevel8x8 in 8x8 scan order (Table
+/// 8-14; CAVLC already interleaved by mb.rs), `qp` QP'Y, `ls` LevelScale8x8 of the block's
+/// list (`[0]` Intra_8x8, `[1]` inter). `field`: the levels are in field scan order, not
+/// zig-zag. qP >= 36: (c * LS) << (qP / 6 - 6) (8-356); otherwise
+/// (c * LS + 2^(5 - qP / 6)) >> (6 - qP / 6) (8-357). Returns d in raster order `8 * i + j`
+/// (i row, j column). Wrapping arithmetic.
+pub(crate) fn dequant_8x8(c: &[i32; 64], qp: u8, ls: &ListScale8, field: bool) -> [i32; 64] {
+    // A copy of the loop per scan, as in `dequant_4x4`.
+    if field {
+        dequant_scan_8x8(c, qp, ls, &FIELD8)
+    } else {
+        dequant_scan_8x8(c, qp, ls, &ZIGZAG8)
+    }
+}
+
+#[inline(always)]
 #[allow(
     clippy::indexing_slicing,
     reason = "fixed-size arrays, every index below 64 or 6"
 )]
-pub(crate) fn dequant_8x8(c: &[i32; 64], qp: u8, ls: &ListScale8) -> [i32; 64] {
+fn dequant_scan_8x8(c: &[i32; 64], qp: u8, ls: &ListScale8, scan: &[usize; 64]) -> [i32; 64] {
     let qp = u32::from(qp.min(51));
     let row = &ls[(qp % 6) as usize];
     let mut d = [0i32; 64];
-    for (&level, &pos) in c.iter().zip(ZIGZAG8.iter()) {
+    for (&level, &pos) in c.iter().zip(scan.iter()) {
         let prod = level.wrapping_mul(row[pos]);
         d[pos] = if qp >= 36 {
             prod.wrapping_shl(qp / 6 - 6)
@@ -720,11 +739,27 @@ mod tests {
         let mut c = [0i32; 64];
         c[0] = 1;
         for (qp, want) in [(0, 5), (35, 288), (36, 320), (51, 1792)] {
-            assert_eq!(dequant_8x8(&c, qp, &ls[0])[0], want);
+            assert_eq!(dequant_8x8(&c, qp, &ls[0], false)[0], want);
         }
         let mut c = [0i32; 64];
         c[3] = 1;
-        assert_eq!(dequant_8x8(&c, 36, &ls[0])[16], 16 * 25);
+        assert_eq!(dequant_8x8(&c, 36, &ls[0], false)[16], 16 * 25);
+    }
+
+    #[test]
+    fn the_8x8_field_scan_places_the_levels_of_table_8_14() {
+        let ls = level_scale_8x8(&flat());
+        // Table 8-14, field row: c_ij of these scan indices, as 10 * i + j.
+        for (idx, v) in [(1, 10), (3, 1), (13, 41), (22, 4), (43, 74), (63, 77)] {
+            let mut c = [0i32; 64];
+            c[idx] = 1;
+            let d = dequant_8x8(&c, 36, &ls[0], true);
+            let want = Some(8 * (v / 10) + v % 10);
+            assert_eq!(d.iter().position(|&v| v != 0), want, "{idx}");
+        }
+        let mut sorted = FIELD8;
+        sorted.sort_unstable();
+        assert!(sorted.iter().copied().eq(0..64));
     }
 
     #[test]
@@ -790,8 +825,10 @@ mod tests {
         let mut plane = [128u8; 64];
         for qp in 0..=u8::MAX {
             for level in [i32::MIN, i32::MAX] {
-                let d = dequant_8x8(&[level; 64], qp, &ls[1]);
-                idct8_add(&mut plane, 8, 0, 0, &d);
+                for field in [false, true] {
+                    let d = dequant_8x8(&[level; 64], qp, &ls[1], field);
+                    idct8_add(&mut plane, 8, 0, 0, &d);
+                }
             }
         }
         idct8_add(&mut plane, 8, 0, 0, &[i32::MIN; 64]);
