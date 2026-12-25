@@ -207,6 +207,9 @@ pub(crate) struct Cabac<'a> {
     /// `max(floor, 7)`: below this `k` needs attention ([`Cabac::settle`]).
     lim: u32,
     ctx: [Ctx; 1024],
+    /// The macroblocks are field coded: residual_block_cabac takes the contexts of Table 9-34
+    /// for field coded blocks. False after [`Cabac::new`].
+    pub(crate) field: bool,
 }
 
 impl<'a> Cabac<'a> {
@@ -227,6 +230,7 @@ impl<'a> Cabac<'a> {
             floor: 0,
             lim: 7,
             ctx: init_contexts(slice_qp, init_idc)?,
+            field: false,
         };
         c.reinit()?;
         Ok(c)

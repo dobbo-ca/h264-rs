@@ -147,6 +147,7 @@ fn decode_slice_cabac(
     let ty = s.header.slice_type;
     let init_idc = (ty != SliceType::I).then_some(s.header.cabac_init_idc);
     let mut c = Cabac::new(r.clone(), s.header.slice_qp, init_idc)?;
+    c.field = s.header.field_pic;
     let mut prev_dqp = false;
     let mut addr = s.header.first_mb_in_slice as usize;
     let mut res = Residual::default();
