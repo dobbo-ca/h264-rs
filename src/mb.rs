@@ -27,6 +27,7 @@ use crate::cavlc;
 use crate::error::{Error, Result};
 use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, RefPic, blk_at};
 use crate::intra::{self, Neighbours};
+use crate::mbaff::{self, FieldSlice};
 use crate::mc;
 use crate::mvpred;
 use crate::ps::Pps;
@@ -87,10 +88,7 @@ pub(crate) fn decode_slice<const MBAFF: bool>(
     f: &mut Frame,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut qp = u8::try_from(s.header.slice_qp)
-        .ok()
-        .filter(|&q| q <= 51)
-        .ok_or(Error::InvalidData("slice QP"))?;
+    let mut qp = slice_qp(s)?;
     if s.pps.cabac {
         return decode_slice_cabac::<MBAFF>(r, s, f, qp, cancel);
     }
@@ -127,6 +125,120 @@ pub(crate) fn decode_slice<const MBAFF: bool>(
         if r.pos() >= stop {
             return Ok(());
         }
+    }
+}
+
+/// SliceQPY of the slice.
+fn slice_qp(s: &SliceCtx<'_>) -> Result<u8> {
+    u8::try_from(s.header.slice_qp)
+        .ok()
+        .filter(|&q| q <= 51)
+        .ok_or(Error::InvalidData("slice QP"))
+}
+
+/// slice_data() (7.3.4) of a CAVLC slice of an MBAFF frame (`f.mbaff`): macroblock pairs, the
+/// top macroblock first. CurrMbAddr is twice the pair, plus 1 for the bottom macroblock, while
+/// `f.mbs` keeps the raster of the frame. `s` is the slice as a frame macroblock sees it, and
+/// `field_poc` holds the order counts of the two fields of the frame. Errors as
+/// [`decode_slice`].
+pub(crate) fn decode_slice_mbaff(
+    r: &mut BitReader<'_>,
+    s: &SliceCtx<'_>,
+    field_poc: [i32; 2],
+    f: &mut Frame,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut qp = slice_qp(s)?;
+    let views = [false, true].map(|bottom| FieldSlice::new(s, field_poc, bottom));
+    let [top, bottom] = &views;
+    let fields = [top.ctx(s), bottom.ctx(s)];
+    let width = f.width_mbs.max(1);
+    // The column and row of the macroblock at CurrMbAddr `addr`, and its place in `f.mbs`.
+    let pos = |addr: usize| {
+        let (pair, b) = (addr / 2, addr % 2);
+        (pair % width, 2 * (pair / width) + b)
+    };
+    let raster = |addr: usize| {
+        let (x, y) = pos(addr);
+        y * width + x
+    };
+    let mut addr = (s.header.first_mb_in_slice as usize).saturating_mul(2);
+    let stop = r.stop_bit().unwrap_or(0);
+    let inter = s.header.slice_type != SliceType::I;
+    let mut res = Residual::default();
+    // mb_field_decoding_flag of the current pair.
+    let mut field = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if inter {
+            let run = r.ue()? as usize;
+            let end = addr
+                .checked_add(run)
+                .filter(|&e| e <= f.mbs.len())
+                .ok_or(Error::InvalidData("mb_skip_run"))?;
+            while addr < end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                if addr.is_multiple_of(2) {
+                    // 7.4.4: a skipped top macroblock before a coded one takes the flag that
+                    // comes before the latter; a skipped pair infers it from its neighbours.
+                    field = if addr + 1 == end && r.pos() < stop {
+                        r.clone().flag()?
+                    } else {
+                        mbaff::inferred_field(f, pos(addr), s.slice_num)
+                    };
+                }
+                let c = view(s, &fields, field, addr);
+                skip_mb::<true>(c, f, raster(addr), qp)?;
+                addr += 1;
+            }
+            if run > 0 && r.pos() >= stop {
+                break;
+            }
+            // mb_field_decoding_flag of a coded bottom macroblock after a skipped top one.
+            if run > 0 && addr % 2 == 1 {
+                field = r.flag()?;
+            }
+        }
+        if addr.is_multiple_of(2) {
+            field = r.flag()?;
+        }
+        let c = view(s, &fields, field, addr);
+        macroblock::<true>(
+            &mut Ent::Vlc(&mut *r),
+            c,
+            f,
+            raster(addr),
+            &mut qp,
+            &mut res,
+        )?;
+        addr += 1;
+        if r.pos() >= stop {
+            break;
+        }
+    }
+    // A slice is a whole number of pairs (3.153).
+    if !addr.is_multiple_of(2) {
+        return Err(Error::InvalidData("slice ends inside a macroblock pair"));
+    }
+    Ok(())
+}
+
+/// The slice as the macroblock at CurrMbAddr `addr` sees it: `frame`, or in a field pair the
+/// context of its parity.
+fn view<'c, 'a>(
+    frame: &'c SliceCtx<'a>,
+    [top, bottom]: &'c [SliceCtx<'a>; 2],
+    field: bool,
+    addr: usize,
+) -> &'c SliceCtx<'a> {
+    match (field, addr % 2) {
+        (false, _) => frame,
+        (true, 0) => top,
+        (true, _) => bottom,
     }
 }
 
@@ -377,6 +489,8 @@ struct Mb {
     qp: u8,
     qp_c: [u8; 2],
     nb: Neighbours,
+    /// In an MBAFF frame `nb.a` is the upper half of the left column and this the lower half.
+    left_lower: bool,
     luma: Luma,
     /// transform_size_8x8_flag.
     t8: bool,
@@ -431,7 +545,9 @@ fn macroblock<const MBAFF: bool>(
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let ty = s.header.slice_type;
     let slice = s.slice_num;
-    let cnb = left_up::<MBAFF>(f, (mb_x, mb_y), slice);
+    let field = s.header.field_pic;
+    let left = MBAFF.then(|| mbaff::left_counts(f, (mb_x, mb_y), field, slice));
+    let cnb = neighbours::<MBAFF>(f, left.as_ref(), (mb_x, mb_y), field, slice);
     let raw = e.mb_type(ty, cnb)?;
     // Tables 7-13 and 7-14: the inter types come first (P 0..=4, B 0..=22), then the intra
     // types of Table 7-11.
@@ -450,15 +566,25 @@ fn macroblock<const MBAFF: bool>(
     // for intra prediction, and (8.3.1.1) sets dcPredModePredictedFlag. nC (a, b) is not
     // affected.
     let cip = s.pps.constrained_intra_pred;
-    let ia = cnb.a.filter(|m| usable(cip, m));
-    let ib = cnb.b.filter(|m| usable(cip, m));
-    let nb = Neighbours {
-        a: ia.is_some(),
-        b: ib.is_some(),
-        c: f.avail::<MBAFF>(mb_x, mb_y, 1, -1, slice)
-            .is_some_and(|m| usable(cip, m)),
-        d: f.avail::<MBAFF>(mb_x, mb_y, -1, -1, slice)
-            .is_some_and(|m| usable(cip, m)),
+    // In an MBAFF frame the left column has a mode per row of blocks and a flag per half.
+    let (ia, ib, nb, left_lower, rows) = if MBAFF {
+        let n = mbaff::intra(f, (mb_x, mb_y), field, slice, cip);
+        let rows = n
+            .left
+            .map(|l| l.and_then(|(m, y)| neighbour_mode(Some(m), 15, y)));
+        (None, n.above, n.nb, n.left_lower, rows)
+    } else {
+        let ia = cnb.a.filter(|m| usable(cip, m));
+        let ib = cnb.b.filter(|m| usable(cip, m));
+        let nb = Neighbours {
+            a: ia.is_some(),
+            b: ib.is_some(),
+            c: f.avail::<MBAFF>(mb_x, mb_y, 1, -1, slice)
+                .is_some_and(|m| usable(cip, m)),
+            d: f.avail::<MBAFF>(mb_x, mb_y, -1, -1, slice)
+                .is_some_and(|m| usable(cip, m)),
+        };
+        (ia, ib, nb, nb.a, [None; 4])
     };
     let i16 = mb_type != 0;
     // 7.3.5: for I_NxN the flag comes before mb_pred().
@@ -472,6 +598,7 @@ fn macroblock<const MBAFF: bool>(
         for (blk, &(bx, by)) in BLK_XY.iter().enumerate().step_by(n) {
             let left = match bx.checked_sub(1) {
                 Some(x) => modes.get(blk_at(x, by)).copied(),
+                None if MBAFF => rows.get(by / 4).copied().flatten(),
                 None => neighbour_mode(ia, 15, by),
             };
             let above = match by.checked_sub(1) {
@@ -504,6 +631,7 @@ fn macroblock<const MBAFF: bool>(
         qp: *qp,
         qp_c,
         nb,
+        left_lower,
         luma: if i16 {
             Luma::I16((t % 4) as u8)
         } else {
@@ -514,7 +642,7 @@ fn macroblock<const MBAFF: bool>(
         cbp_c,
         field: s.header.field_pic,
     };
-    reconstruct(f, s.scale, s.scale8, &m, res)?;
+    reconstruct::<MBAFF>(f, s.scale, s.scale8, &m, res)?;
     let info = MbInfo {
         transform_8x8: t8,
         intra4x4_modes: modes,
@@ -528,6 +656,24 @@ fn macroblock<const MBAFF: bool>(
         *slot = info;
     }
     Ok(())
+}
+
+/// The macroblocks nC and the CABAC contexts read: [`left_up`], or in an MBAFF frame the
+/// stand-in `left` of [`mbaff::left_counts`] and mbAddrB of Table 6-4.
+fn neighbours<'a, const MBAFF: bool>(
+    f: &'a Frame,
+    left: Option<&'a Option<MbInfo>>,
+    pos: (usize, usize),
+    field: bool,
+    slice: u32,
+) -> Nb<'a> {
+    if !MBAFF {
+        return left_up::<MBAFF>(f, pos, slice);
+    }
+    Nb {
+        a: left.and_then(Option::as_ref),
+        b: mbaff::locate(f, pos, field, slice, (0, -1), (16, 16)).map(|(m, ..)| m),
+    }
 }
 
 /// The fields of an [`MbInfo`] that every macroblock kind sets.
@@ -549,6 +695,7 @@ fn with_slice(s: &SliceCtx<'_>, rest: MbInfo, qp_y: u8, qp_c: [u8; 2]) -> MbInfo
         filter_idc: s.header.disable_deblocking_filter_idc,
         filter_offset_a: offset(s.header.slice_alpha_c0_offset_div2),
         filter_offset_b: offset(s.header.slice_beta_offset_div2),
+        field: s.header.field_pic,
         ..rest
     }
 }
@@ -574,7 +721,7 @@ fn left_up<const MBAFF: bool>(f: &Frame, (x, y): (usize, usize), slice: u32) -> 
 
 /// Whether the neighbour `m` may be used for intra prediction: any decoded macroblock, or with
 /// constrained_intra_pred_flag only an intra one.
-fn usable(constrained_intra_pred: bool, m: &MbInfo) -> bool {
+pub(crate) fn usable(constrained_intra_pred: bool, m: &MbInfo) -> bool {
     !constrained_intra_pred || m.kind.is_intra()
 }
 
@@ -634,8 +781,8 @@ fn p_skip_mb<const MBAFF: bool>(
 ) -> Result<()> {
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let rp = ref_pic(s, 0, 0)?;
-    let mv = mvpred::p_skip::<MBAFF>(f, (mb_x, mb_y), s.slice_num);
-    let at = (16 * mb_x, 16 * mb_y);
+    let mv = mvpred::p_skip::<MBAFF>(f, (mb_x, mb_y), s.header.field_pic, s.slice_num);
+    let at = (16 * mb_x, 16 * sample_row(s, f, mb_y));
     let src = [Some((rp.frame, mv)), None];
     let wt = weight::weights(s, [0, -1]);
     let parity = (s.header.parity(), [rp.id & 3, 0]);
@@ -669,6 +816,7 @@ fn b_skip_mb<const MBAFF: bool>(
         skip: true,
         direct: 0xF,
         direct_mb: true,
+        field: s.header.field_pic,
         ..MbInfo::default()
     };
     derive::<MBAFF>(s, f, &mut cur, pos, parts.as_slice())?;
@@ -856,10 +1004,20 @@ fn mc_block(
         *field = rp.id & 3;
     }
     let wt = weight::weights(s, idx);
-    let at = (16 * pos.0 + x, 16 * pos.1 + y);
+    let at = (16 * pos.0 + x, 16 * sample_row(s, f, pos.1) + y);
     let parity = (s.header.parity(), fields);
     mc::predict_bi(f, at, (w, h), src, wt.as_ref(), parity);
     Ok(())
+}
+
+/// The row, in macroblocks, of the samples that a macroblock at row `mb_y` of the slice writes:
+/// a field macroblock of an MBAFF frame writes the rows of its field.
+fn sample_row(s: &SliceCtx<'_>, f: &Frame, mb_y: usize) -> usize {
+    if f.mbaff && s.header.field_pic {
+        mb_y / 2
+    } else {
+        mb_y
+    }
 }
 
 /// Whether the four vectors of a direct quadrant are equal.
@@ -952,7 +1110,9 @@ fn inter_mb<const MBAFF: bool>(
     qp: &mut u8,
     res: &mut Residual,
 ) -> Result<()> {
-    let nb = left_up::<MBAFF>(f, pos, s.slice_num);
+    let field = s.header.field_pic;
+    let left = MBAFF.then(|| mbaff::left_counts(f, pos, field, s.slice_num));
+    let nb = neighbours::<MBAFF>(f, left.as_ref(), pos, field, s.slice_num);
     let is_b = s.header.slice_type == SliceType::B;
     // The shape (0: 16x16, 1: 16x8, 2: 8x16, 3: four 8x8) and the prediction mode masks of the
     // first and second partition.
@@ -1014,6 +1174,7 @@ fn inter_mb<const MBAFF: bool>(
         ref_idx: [-1; 4],
         direct,
         direct_mb: is_b && mb_type == 0,
+        field,
         ..MbInfo::default()
     };
     // ref_idx_l0 of every partition, then ref_idx_l1; then mvd_l0, then mvd_l1.
@@ -1054,7 +1215,7 @@ fn inter_mb<const MBAFF: bool>(
     }
     derive::<MBAFF>(s, f, &mut cur, pos, parts.as_slice())?;
     // `derive` wrote samples, not records: the same neighbours, borrowed again.
-    let nb = left_up::<MBAFF>(f, pos, s.slice_num);
+    let nb = neighbours::<MBAFF>(f, left.as_ref(), pos, field, s.slice_num);
     let cbp = e.cbp(false, nb)?;
     let t8 = cbp & 15 != 0 && s.pps.transform_8x8_mode && no_sub_8x8 && e.transform_8x8(nb)?;
     cur.transform_8x8 = t8;
@@ -1071,13 +1232,14 @@ fn inter_mb<const MBAFF: bool>(
             qp: *qp,
             qp_c,
             nb: Neighbours::default(),
+            left_lower: false,
             luma: Luma::Inter,
             t8,
             chroma_mode: 0,
             cbp_c: cbp >> 4,
             field: s.header.field_pic,
         };
-        reconstruct(f, s.scale, s.scale8, &mb, res)?;
+        reconstruct::<MBAFF>(f, s.scale, s.scale8, &mb, res)?;
         (res.tc, res.cbf)
     };
     let info = MbInfo {
@@ -1120,8 +1282,15 @@ fn pcm(
     }
     for (c, (plane, &stride)) in f.planes.iter_mut().zip(&f.stride).enumerate() {
         let n = if c == 0 { 16 } else { 8 };
+        // The first row of the macroblock and the step to the next one: a field macroblock of an
+        // MBAFF frame has every other row of its pair.
+        let (first, step) = if f.mbaff && s.header.field_pic {
+            (n * (mb_y - mb_y % 2) + mb_y % 2, 2)
+        } else {
+            (n * mb_y, 1)
+        };
         for y in 0..n {
-            let start = (n * mb_y + y) * stride + n * mb_x;
+            let start = (first + step * y) * stride + n * mb_x;
             let row = plane
                 .get_mut(start..start + n)
                 .ok_or(Error::InvalidData("pcm samples"))?;
@@ -1377,19 +1546,36 @@ fn add_block8(
 }
 
 /// Predicts and reconstructs the macroblock into the frame (8.3, 8.5).
-fn reconstruct(
+fn reconstruct<const MBAFF: bool>(
     f: &mut Frame,
     scale: &LevelScale,
     scale8: &LevelScale8,
     m: &Mb,
     res: &Residual,
 ) -> Result<()> {
-    let [sy, sc, _] = f.stride;
+    let [mut sy, mut sc, _] = f.stride;
     let [py, pcb, pcr] = &mut f.planes;
+    let [mut py, mut pcb, mut pcr] = [py, pcb, pcr].map(Vec::as_mut_slice);
+    // The row of the macroblock in the planes it is decoded into. A field macroblock of an MBAFF
+    // frame sees the planes of its field: every other row, from that of its parity.
+    let mut my = m.y;
+    if MBAFF && m.field {
+        let odd = m.y % 2;
+        py = py.get_mut(odd * sy..).unwrap_or_default();
+        pcb = pcb.get_mut(odd * sc..).unwrap_or_default();
+        pcr = pcr.get_mut(odd * sc..).unwrap_or_default();
+        (sy, sc, my) = (2 * sy, 2 * sc, m.y / 2);
+    }
+    // Whether only one half of the left column may be used.
+    let halves = MBAFF && m.nb.a != m.left_lower;
+    let both = Neighbours {
+        a: m.nb.a && (!MBAFF || m.left_lower),
+        ..m.nb
+    };
     let tc = |i: usize| res.tc.get(i).copied().unwrap_or(0);
     // Whether the 8x8 block `b8` has a non-zero level.
     let coded8 = |b8: usize| (4 * b8..4 * b8 + 4).any(|i| tc(i) != 0);
-    let (lx, ly) = (16 * m.x, 16 * m.y);
+    let (lx, ly) = (16 * m.x, 16 * my);
     // The upper-left sample of the 8x8 block `b8` (luma8x8BlkIdx) in the frame.
     let at8 = |b8: usize| (lx + 8 * (b8 % 2), ly + 8 * (b8 / 2));
     let inter = matches!(m.luma, Luma::Inter);
@@ -1405,7 +1591,7 @@ fn reconstruct(
             // Block by block: the next one predicts from this one's reconstruction.
             for (b8, lv) in res.luma8.iter().enumerate() {
                 let mode = modes.get(4 * b8).copied().unwrap_or(2);
-                intra::pred_8x8(py, sy, m.x, m.y, b8, mode, m.nb)?;
+                intra::pred_8x8(py, sy, m.x, my, b8, mode, m.nb)?;
                 if coded8(b8) {
                     add_block8(py, sy, at8(b8), (lv, m.field), m.qp, &scale8[0]);
                 }
@@ -1429,7 +1615,12 @@ fn reconstruct(
         }
         Luma::Nxn(modes) => {
             for (blk, (&mode, &(bx, by))) in modes.iter().zip(&BLK_XY).enumerate() {
-                intra::pred_4x4(py, sy, m.x, m.y, blk, mode, m.nb)?;
+                let nb = if halves && bx == 0 {
+                    half_left(m, by, mode)
+                } else {
+                    m.nb
+                };
+                intra::pred_4x4(py, sy, m.x, my, blk, mode, nb)?;
                 if let (Some(lv), true) = (res.luma.get(blk), tc(blk) != 0) {
                     add_block(
                         py,
@@ -1444,7 +1635,7 @@ fn reconstruct(
             }
         }
         Luma::I16(mode) => {
-            intra::pred_16x16(py, sy, m.x, m.y, *mode, m.nb)?;
+            intra::pred_16x16(py, sy, m.x, my, *mode, both)?;
             let dc = transform::luma_dc(&res.luma_dc, m.qp, &scale[0], m.field);
             for (blk, (lv, &(bx, by))) in res.luma.iter().zip(&BLK_XY).enumerate() {
                 let d = dc.get(blk).copied().unwrap_or(0);
@@ -1466,7 +1657,12 @@ fn reconstruct(
     }
     for (comp, plane) in [pcb, pcr].into_iter().enumerate() {
         if !inter {
-            intra::pred_chroma(plane, sc, m.x, m.y, m.chroma_mode, m.nb)?;
+            if halves && m.chroma_mode == 0 {
+                let left = [m.nb.a, m.left_lower];
+                intra::pred_chroma_dc(plane, sc, m.x, my, left, m.nb.b);
+            } else {
+                intra::pred_chroma(plane, sc, m.x, my, m.chroma_mode, both)?;
+            }
         }
         if m.cbp_c == 0 {
             continue;
@@ -1482,7 +1678,7 @@ fn reconstruct(
         let dc = transform::chroma_dc(dcl, qp, ls);
         for (blk, (lv, d)) in acs.iter().zip(dc).enumerate() {
             if d != 0 || tc(16 + 4 * comp + blk) != 0 {
-                let pos = (8 * m.x + 4 * (blk % 2), 8 * m.y + 4 * (blk / 2));
+                let pos = (8 * m.x + 4 * (blk % 2), 8 * my + 4 * (blk / 2));
                 // As in Intra_16x16 above.
                 let lv = if tc(16 + 4 * comp + blk) != 0 {
                     lv
@@ -1494,6 +1690,17 @@ fn reconstruct(
         }
     }
     Ok(())
+}
+
+/// `m.nb` for the 4x4 block in row `by` of the left column, where only one half of that column
+/// may be used (a field macroblock of an MBAFF frame beside a frame pair): modes 4 to 6 of the
+/// block at row 8 also read p[-1, -1], which lies in the upper half.
+fn half_left(m: &Mb, by: usize, mode: u8) -> Neighbours {
+    let mut a = if by < 8 { m.nb.a } else { m.left_lower };
+    if by == 8 && (4..=6).contains(&mode) {
+        a &= m.nb.a;
+    }
+    Neighbours { a, ..m.nb }
 }
 
 #[cfg(test)]

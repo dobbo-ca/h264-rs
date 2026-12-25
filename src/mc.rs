@@ -315,7 +315,8 @@ fn combine(p: [Option<i32>; 2], wt: Option<(u32, [i32; 2], [i32; 2])>) -> i32 {
 ///   only 8-274, list 1 only 8-275, both 8-276; Clip1 to 0..=255. i32 arithmetic (|w| <= 128,
 ///   logWD <= 7: no overflow).
 /// - `parity` is that of the field `dst` (1 top, 2 bottom) and of the field of each reference
-///   frame to predict from; all 0 for frames.
+///   frame to predict from; all 0 for frames. When `dst` is an MBAFF frame a `dst` parity is
+///   that of a field macroblock, and `(x, y)` counts the rows of its field.
 ///
 /// Never panics: both `refs` None writes nothing; writes outside `dst` are skipped.
 pub(crate) fn predict_bi(
@@ -330,7 +331,15 @@ pub(crate) fn predict_bi(
         return;
     }
     let dst_width_mbs = dst.width_mbs;
-    for (c, (out, out_stride)) in dst.planes.iter_mut().zip(dst.stride).enumerate() {
+    // A field macroblock of an MBAFF frame writes every other row, from that of its parity.
+    let field_mb = dst.mbaff && current != 0;
+    for (c, (out, mut out_stride)) in dst.planes.iter_mut().zip(dst.stride).enumerate() {
+        let mut out = out.as_mut_slice();
+        if field_mb {
+            let first = if current == 2 { out_stride } else { 0 };
+            out = out.get_mut(first..).unwrap_or_default();
+            out_stride *= 2;
+        }
         let sub = if c == 0 { 1 } else { 2 };
         let (bw, bh) = (w / sub, h / sub);
         let (px, py) = (x / sub, y / sub);

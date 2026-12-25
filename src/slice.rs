@@ -1,9 +1,8 @@
 //! The slice header (7.3.3) of frames and fields, with ref_pic_list_modification (7.3.3.1),
 //! pred_weight_table (7.3.3.2) and dec_ref_pic_marking (7.3.3.3), and the range checks of 7.4.3.
 //!
-//! The decoder rejects field and MBAFF pictures after their first header is parsed. SP and SI
-//! slices are `Error::Unsupported`. The lists in a header are bounded by the syntax (at most 32
-//! entries each), so they are covered by `ledger::SMALL`.
+//! SP and SI slices are `Error::Unsupported`. The lists in a header are bounded by the syntax
+//! (at most 32 entries each), so they are covered by `ledger::SMALL`.
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
 

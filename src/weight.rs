@@ -108,6 +108,7 @@ mod tests {
     use super::*;
     use crate::frame::{Frame, RefPic};
     use crate::ledger::Ledger;
+    use crate::mbaff::FieldSlice;
     use crate::poc::tests::header;
     use crate::ps::{ScalingMatrix, parse_pps, tests::pps_rbsp};
     use crate::slice::PredWeights;
@@ -325,5 +326,74 @@ mod tests {
         assert_eq!(luma(1, 2), Some([48, 16]));
         // tb -6, td -8: DistScaleFactor 192.
         assert_eq!(luma(2, 1), Some([16, 48]));
+    }
+
+    /// The weights of a field macroblock of parity `bottom` in the MBAFF slice `s` of a frame
+    /// with the field order counts `poc`.
+    fn field_weights(
+        s: &SliceCtx<'_>,
+        poc: [i32; 2],
+        bottom: bool,
+        ref_idx: [i8; 2],
+    ) -> Option<Weights> {
+        let view = FieldSlice::new(s, poc, bottom);
+        weights(&view.ctx(s), ref_idx)
+    }
+
+    #[test]
+    fn explicit_weights_of_an_mbaff_field_macroblock_are_those_of_ref_idx_over_2() {
+        let none = ((0, false), (0, false));
+        run((SliceType::B, false, 1), table(), 4, none, |s| {
+            for bottom in [false, true] {
+                // 8-284 and 8-285: refIdxL0 3 and refIdxL1 0 use the entries 1 and 0.
+                for (field, frame) in [([3, 0], [1, 0]), ([0, 2], [0, 1]), ([2, -1], [1, -1])] {
+                    let got = field_weights(s, [0, 0], bottom, field);
+                    assert_eq!(got, weights(s, frame), "{bottom} {field:?}");
+                }
+                // Past twice the table.
+                assert_eq!(field_weights(s, [0, 0], bottom, [4, 0]), None);
+            }
+        });
+    }
+
+    #[test]
+    fn implicit_weights_of_an_mbaff_field_macroblock_take_field_order_counts() {
+        // Frame 0 of list 0 has the field POCs 0 and 8, frame 0 of list 1 16 and 24; the current
+        // frame 4 and 12.
+        let (a, b) = (frame(), frame());
+        let rp = |id, frame, field_poc| {
+            Some(RefPic {
+                id,
+                frame,
+                field_poc,
+                long_term: false,
+            })
+        };
+        let none = ((0, false), (0, false));
+        run((SliceType::B, false, 2), None, 4, none, |s| {
+            let (refs, refs_l1) = ([rp(0, &a, [0, 8])], [rp(4, &b, [16, 24])]);
+            let s = SliceCtx {
+                refs: &refs,
+                refs_l1: &refs_l1,
+                ..*s
+            };
+            let w = |w0, w1| {
+                Some(Weights {
+                    log_wd: [5; 3],
+                    w: [[w0, w1]; 3],
+                    o: [[0; 2]; 3],
+                })
+            };
+            // A frame macroblock: POC 4 between frames of POC 0 and 16.
+            assert_eq!(weights(&s, [0, 0]), w(48, 16));
+            let field = |bottom, ref_idx| field_weights(&s, [4, 12], bottom, ref_idx);
+            // The top field, POC 4: refIdx 0 is the top field of the frame, 1 the bottom one.
+            assert_eq!(field(false, [0, 0]), w(48, 16));
+            assert_eq!(field(false, [1, 0]), w(96, -32));
+            assert_eq!(field(false, [0, 1]), w(54, 10));
+            // The bottom field, POC 12: the same parity is the bottom field.
+            assert_eq!(field(true, [0, 0]), w(48, 16));
+            assert_eq!(field(true, [1, 1]), w(16, 48));
+        });
     }
 }
