@@ -81,7 +81,7 @@ pub(crate) struct SliceCtx<'a> {
 /// mb_qp_delta out of the range -26..=25, intra mode needing unavailable samples), truncated
 /// data; whatever [`crate::cavlc`] and [`crate::intra`] return. `cancel` is read before every
 /// macroblock ([`Error::Cancelled`]).
-pub(crate) fn decode_slice(
+pub(crate) fn decode_slice<const MBAFF: bool>(
     r: &mut BitReader<'_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
@@ -92,7 +92,7 @@ pub(crate) fn decode_slice(
         .filter(|&q| q <= 51)
         .ok_or(Error::InvalidData("slice QP"))?;
     if s.pps.cabac {
-        return decode_slice_cabac(r, s, f, qp, cancel);
+        return decode_slice_cabac::<MBAFF>(r, s, f, qp, cancel);
     }
     let mut addr = s.header.first_mb_in_slice as usize;
     let stop = r.stop_bit().unwrap_or(0);
@@ -114,14 +114,14 @@ pub(crate) fn decode_slice(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                skip_mb(s, f, addr, qp)?;
+                skip_mb::<MBAFF>(s, f, addr, qp)?;
                 addr += 1;
             }
             if run > 0 && r.pos() >= stop {
                 return Ok(());
             }
         }
-        macroblock(&mut Ent::Vlc(&mut *r), s, f, addr, &mut qp, &mut res)?;
+        macroblock::<MBAFF>(&mut Ent::Vlc(&mut *r), s, f, addr, &mut qp, &mut res)?;
         // `macroblock` checked addr < the number of macroblocks.
         addr += 1;
         if r.pos() >= stop {
@@ -132,7 +132,7 @@ pub(crate) fn decode_slice(
 
 /// slice_data() (7.3.4) of a CABAC slice: cabac_alignment_one_bits, then per macroblock
 /// mb_skip_flag (P) or macroblock_layer(), then end_of_slice_flag.
-fn decode_slice_cabac(
+fn decode_slice_cabac<const MBAFF: bool>(
     r: &mut BitReader<'_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
@@ -157,7 +157,7 @@ fn decode_slice_cabac(
         }
         let pos = mb_pos(f, addr)?;
         let skipped = ty != SliceType::I && {
-            let nb = left_up(f, pos, s.slice_num);
+            let nb = left_up::<MBAFF>(f, pos, s.slice_num);
             if ty == SliceType::B {
                 cabac_mb::mb_skip_flag_b(&mut c, nb)?
             } else {
@@ -165,11 +165,11 @@ fn decode_slice_cabac(
             }
         };
         if skipped {
-            skip_mb(s, f, addr, qp)?;
+            skip_mb::<MBAFF>(s, f, addr, qp)?;
             prev_dqp = false;
         } else {
             let mut e = Ent::Cabac(&mut c, &mut prev_dqp);
-            macroblock(&mut e, s, f, addr, &mut qp, &mut res)?;
+            macroblock::<MBAFF>(&mut e, s, f, addr, &mut qp, &mut res)?;
         }
         if cabac_mb::end_of_slice_flag(&mut c)? {
             return Ok(());
@@ -331,7 +331,7 @@ impl Ent<'_, '_> {
 
     /// residual() of a macroblock of `kind` into `res`; `nb` holds the left and upper
     /// macroblocks when available, `t8` is transform_size_8x8_flag.
-    fn residual(
+    fn residual<const MBAFF: bool>(
         &mut self,
         i16: bool,
         kind: MbKind,
@@ -341,7 +341,7 @@ impl Ent<'_, '_> {
         res: &mut Residual,
     ) -> Result<()> {
         match self {
-            Self::Vlc(r) => read_residual(r, i16, cbp, nb, t8, res),
+            Self::Vlc(r) => read_residual::<MBAFF>(r, i16, cbp, nb, t8, res),
             Self::Cabac(c, _) => read_residual_cabac(c, i16, kind, cbp, nb, t8, res),
         }
     }
@@ -420,7 +420,7 @@ impl Default for Residual {
 }
 
 /// One macroblock_layer() (7.3.5) at `addr`: parse, reconstruct, record.
-fn macroblock(
+fn macroblock<const MBAFF: bool>(
     e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
@@ -431,7 +431,7 @@ fn macroblock(
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let ty = s.header.slice_type;
     let slice = s.slice_num;
-    let cnb = left_up(f, (mb_x, mb_y), slice);
+    let cnb = left_up::<MBAFF>(f, (mb_x, mb_y), slice);
     let raw = e.mb_type(ty, cnb)?;
     // Tables 7-13 and 7-14: the inter types come first (P 0..=4, B 0..=22), then the intra
     // types of Table 7-11.
@@ -441,7 +441,7 @@ fn macroblock(
         SliceType::B => 23,
     };
     let Some(mb_type) = raw.checked_sub(intra_base) else {
-        return inter_mb(e, s, f, (addr, (mb_x, mb_y)), raw, qp, res);
+        return inter_mb::<MBAFF>(e, s, f, (addr, (mb_x, mb_y)), raw, qp, res);
     };
     if mb_type == 25 {
         return pcm(e, s, f, addr, (mb_x, mb_y));
@@ -455,9 +455,9 @@ fn macroblock(
     let nb = Neighbours {
         a: ia.is_some(),
         b: ib.is_some(),
-        c: f.avail(mb_x, mb_y, 1, -1, slice)
+        c: f.avail::<MBAFF>(mb_x, mb_y, 1, -1, slice)
             .is_some_and(|m| usable(cip, m)),
-        d: f.avail(mb_x, mb_y, -1, -1, slice)
+        d: f.avail::<MBAFF>(mb_x, mb_y, -1, -1, slice)
             .is_some_and(|m| usable(cip, m)),
     };
     let i16 = mb_type != 0;
@@ -496,7 +496,7 @@ fn macroblock(
     };
     qp_delta(e, qp, i16 || cbp_l != 0 || cbp_c != 0)?;
     let kind = if i16 { MbKind::I16x16 } else { MbKind::I4x4 };
-    e.residual(i16, kind, (cbp_l, cbp_c), cnb, t8, res)?;
+    e.residual::<MBAFF>(i16, kind, (cbp_l, cbp_c), cnb, t8, res)?;
     let qp_c = chroma_qps(s, *qp);
     let m = Mb {
         x: mb_x,
@@ -565,10 +565,10 @@ fn mb_pos(f: &Frame, addr: usize) -> Result<(usize, usize)> {
 }
 
 /// mbAddrA and mbAddrB of the macroblock at `(x, y)` of slice `slice`, borrowed from `f`.
-fn left_up(f: &Frame, (x, y): (usize, usize), slice: u32) -> Nb<'_> {
+fn left_up<const MBAFF: bool>(f: &Frame, (x, y): (usize, usize), slice: u32) -> Nb<'_> {
     Nb {
-        a: f.avail(x, y, -1, 0, slice),
-        b: f.avail(x, y, 0, -1, slice),
+        a: f.avail::<MBAFF>(x, y, -1, 0, slice),
+        b: f.avail::<MBAFF>(x, y, 0, -1, slice),
     }
 }
 
@@ -616,20 +616,25 @@ fn ref_pic<'a>(s: &SliceCtx<'a>, list: usize, idx: i8) -> Result<RefPic<'a>> {
 }
 
 /// A skipped macroblock of a P or B slice.
-fn skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
+fn skip_mb<const MBAFF: bool>(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
     if s.header.slice_type == SliceType::B {
-        b_skip_mb(s, f, addr, qp)
+        b_skip_mb::<MBAFF>(s, f, addr, qp)
     } else {
-        p_skip_mb(s, f, addr, qp)
+        p_skip_mb::<MBAFF>(s, f, addr, qp)
     }
 }
 
 /// A P_Skip macroblock (8.4.1.1) at `addr`: refIdxL0 0, the predicted vector, no residual,
 /// QPY = QPY,PRED.
-fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
+fn p_skip_mb<const MBAFF: bool>(
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    addr: usize,
+    qp: u8,
+) -> Result<()> {
     let (mb_x, mb_y) = mb_pos(f, addr)?;
     let rp = ref_pic(s, 0, 0)?;
-    let mv = mvpred::p_skip(f, (mb_x, mb_y), s.slice_num);
+    let mv = mvpred::p_skip::<MBAFF>(f, (mb_x, mb_y), s.slice_num);
     let at = (16 * mb_x, 16 * mb_y);
     let src = [Some((rp.frame, mv)), None];
     let wt = weight::weights(s, [0, -1]);
@@ -649,7 +654,12 @@ fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()>
 
 /// A B_Skip macroblock (8.4.1.2) at `addr`: the four quadrants in direct mode, no residual,
 /// QPY = QPY,PRED.
-fn b_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()> {
+fn b_skip_mb<const MBAFF: bool>(
+    s: &SliceCtx<'_>,
+    f: &mut Frame,
+    addr: usize,
+    qp: u8,
+) -> Result<()> {
     let pos = mb_pos(f, addr)?;
     let mut parts = Parts::default();
     sub_parts(&mut parts, true, [0; 4]);
@@ -661,7 +671,7 @@ fn b_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()>
         direct_mb: true,
         ..MbInfo::default()
     };
-    derive(s, f, &mut cur, pos, parts.as_slice())?;
+    derive::<MBAFF>(s, f, &mut cur, pos, parts.as_slice())?;
     let info = with_slice(s, cur, qp, chroma_qps(s, qp));
     if let Some(slot) = f.mbs.get_mut(addr) {
         *slot = info;
@@ -860,7 +870,7 @@ fn uniform(mvs: &[[i16; 2]; 4]) -> bool {
 /// The motion (8.4.1) and prediction (8.4.2) of every partition, in order, once all syntax of
 /// the macroblock is known: direct quadrants by [`mvpred::direct`], the others as mvLX = mvpLX +
 /// mvd_lX (wrapping). Writes the motion into `cur`; `parts` must have its `mvd` filled in.
-fn derive(
+fn derive<const MBAFF: bool>(
     s: &SliceCtx<'_>,
     f: &mut Frame,
     cur: &mut MbInfo,
@@ -872,7 +882,7 @@ fn derive(
         let (x, y, ..) = part.rect;
         let q = quad(part.rect);
         if part.mode == 0 {
-            let d = mvpred::direct(s, f, pos, q)?;
+            let d = mvpred::direct::<MBAFF>(s, f, pos, q)?;
             for (list, (&r, mvs)) in d.ref_idx.iter().zip(&d.mv).enumerate() {
                 if r < 0 {
                     continue;
@@ -905,7 +915,8 @@ fn derive(
             }
             let r = cur.ref_idx_lx(list).get(q).copied().unwrap_or(-1);
             let id = ref_pic(s, list, r)?.id;
-            let [px, py] = mvpred::predict(f, cur, done, pos, s.slice_num, part.rect, (list, r));
+            let [px, py] =
+                mvpred::predict::<MBAFF>(f, cur, done, pos, s.slice_num, part.rect, (list, r));
             let [dx, dy] = part.mvd.get(list).copied().unwrap_or_default();
             let mv = [px.wrapping_add(dx as i16), py.wrapping_add(dy as i16)];
             let l = lx(cur, list);
@@ -932,7 +943,7 @@ fn derive(
 /// An inter macroblock of mb_type `mb_type`, Table 7-13 0..=4 (P) or Table 7-14 0..=22 (B):
 /// mb_pred() / sub_mb_pred() syntax (7.3.5.1, 7.3.5.2), the motion and prediction of each
 /// partition, coded_block_pattern (Inter column), mb_qp_delta, residual and reconstruction.
-fn inter_mb(
+fn inter_mb<const MBAFF: bool>(
     e: &mut Ent<'_, '_>,
     s: &SliceCtx<'_>,
     f: &mut Frame,
@@ -941,7 +952,7 @@ fn inter_mb(
     qp: &mut u8,
     res: &mut Residual,
 ) -> Result<()> {
-    let nb = left_up(f, pos, s.slice_num);
+    let nb = left_up::<MBAFF>(f, pos, s.slice_num);
     let is_b = s.header.slice_type == SliceType::B;
     // The shape (0: 16x16, 1: 16x8, 2: 8x16, 3: four 8x8) and the prediction mode masks of the
     // first and second partition.
@@ -1041,9 +1052,9 @@ fn inter_mb(
             }
         }
     }
-    derive(s, f, &mut cur, pos, parts.as_slice())?;
+    derive::<MBAFF>(s, f, &mut cur, pos, parts.as_slice())?;
     // `derive` wrote samples, not records: the same neighbours, borrowed again.
-    let nb = left_up(f, pos, s.slice_num);
+    let nb = left_up::<MBAFF>(f, pos, s.slice_num);
     let cbp = e.cbp(false, nb)?;
     let t8 = cbp & 15 != 0 && s.pps.transform_8x8_mode && no_sub_8x8 && e.transform_8x8(nb)?;
     cur.transform_8x8 = t8;
@@ -1053,7 +1064,7 @@ fn inter_mb(
     let (total_coeff, cbf) = if cbp == 0 {
         ([0; 24], 0)
     } else {
-        e.residual(false, MbKind::Inter, (cbp & 15, cbp >> 4), nb, t8, res)?;
+        e.residual::<MBAFF>(false, MbKind::Inter, (cbp & 15, cbp >> 4), nb, t8, res)?;
         let mb = Mb {
             x: pos.0,
             y: pos.1,
@@ -1144,7 +1155,7 @@ fn pcm(
 /// into `res`; `nb` holds the left and upper macroblocks when available (for nC). With `t8`
 /// (transform_size_8x8_flag) the four 4x4 blocks of each 8x8 block are also interleaved into
 /// `luma8` (7.3.5.3.1); nC and `tc` stay per 4x4 block.
-fn read_residual(
+fn read_residual<const MBAFF: bool>(
     r: &mut BitReader<'_>,
     i16: bool,
     (cbp_l, cbp_c): (u8, u8),
@@ -1154,14 +1165,14 @@ fn read_residual(
 ) -> Result<()> {
     res.tc = [0; 24];
     if i16 {
-        let n = nc(&res.tc, a, b, 0, (0, 0));
+        let n = nc::<MBAFF>(&res.tc, a, b, 0, (0, 0));
         cavlc::residual_block(r, n, &mut res.luma_dc)?;
     }
     for (blk, (lv, &(x, y))) in res.luma.iter_mut().zip(&BLK_XY).enumerate() {
         if (cbp_l >> (blk / 4)) & 1 == 0 {
             continue;
         }
-        let n = nc(&res.tc, a, b, 0, (x / 4, y / 4));
+        let n = nc::<MBAFF>(&res.tc, a, b, 0, (x / 4, y / 4));
         let t = if i16 {
             read_ac(r, n, lv)?
         } else {
@@ -1188,7 +1199,7 @@ fn read_residual(
     if cbp_c == 2 {
         for (comp, blocks) in res.chroma_ac.iter_mut().enumerate() {
             for (blk, lv) in blocks.iter_mut().enumerate() {
-                let n = nc(&res.tc, a, b, comp + 1, (blk % 2, blk / 2));
+                let n = nc::<MBAFF>(&res.tc, a, b, comp + 1, (blk % 2, blk / 2));
                 let t = read_ac(r, n, lv)?;
                 if let Some(c) = res.tc.get_mut(16 + 4 * comp + blk) {
                     *c = t;
@@ -1308,7 +1319,7 @@ fn read_ac(r: &mut BitReader<'_>, nc: i32, lv: &mut [i32; 16]) -> Result<u8> {
 
 /// nC (9.2.1) of the block at `(bx, by)`, in units of 4 samples, of component `comp` (0 luma,
 /// 1 Cb, 2 Cr) from the running counts `tc` of this macroblock and the neighbours' records.
-fn nc(
+fn nc<const MBAFF: bool>(
     tc: &[u8; 24],
     a: Option<&MbInfo>,
     b: Option<&MbInfo>,
@@ -1583,22 +1594,22 @@ mod tests {
         a.total_coeff[5] = 4;
         b.total_coeff[10] = 2;
         let tc = [0u8; 24];
-        assert_eq!(nc(&tc, Some(&a), Some(&b), 0, (0, 0)), 3);
-        assert_eq!(nc(&tc, Some(&a), None, 0, (0, 0)), 4);
-        assert_eq!(nc(&tc, None, Some(&b), 0, (0, 0)), 2);
-        assert_eq!(nc(&tc, None, None, 0, (0, 0)), 0);
+        assert_eq!(nc::<false>(&tc, Some(&a), Some(&b), 0, (0, 0)), 3);
+        assert_eq!(nc::<false>(&tc, Some(&a), None, 0, (0, 0)), 4);
+        assert_eq!(nc::<false>(&tc, None, Some(&b), 0, (0, 0)), 2);
+        assert_eq!(nc::<false>(&tc, None, None, 0, (0, 0)), 0);
         // Inside the macroblock: block 3 at (1, 1) sees blocks 2 (left) and 1 (above).
         let mut tc = [0u8; 24];
         tc[2] = 5;
         tc[1] = 2;
-        assert_eq!(nc(&tc, None, None, 0, (1, 1)), 4);
+        assert_eq!(nc::<false>(&tc, None, None, 0, (1, 1)), 4);
         // Cb block 0: the left neighbour is the left macroblock's Cb block 1 (index 17).
         a.total_coeff[17] = 7;
-        assert_eq!(nc(&tc, Some(&a), None, 1, (0, 0)), 7);
+        assert_eq!(nc::<false>(&tc, Some(&a), None, 1, (0, 0)), 7);
         // Cr block 3 at (1, 1): left is Cr block 2 (index 22), above is block 1 (index 21).
         tc[22] = 1;
         tc[21] = 2;
-        assert_eq!(nc(&tc, None, None, 2, (1, 1)), 2);
+        assert_eq!(nc::<false>(&tc, None, None, 2, (1, 1)), 2);
     }
 
     #[test]
@@ -1824,7 +1835,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
+        decode_slice::<false>(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
     }
 
     #[test]
@@ -1848,7 +1859,7 @@ mod tests {
         };
         let mut cur = frame(1, 1);
         let mut r = BitReader::new(&[0x80]);
-        let got = decode_slice(&mut r, &s, &mut cur, &AtomicBool::new(true));
+        let got = decode_slice::<false>(&mut r, &s, &mut cur, &AtomicBool::new(true));
         assert_eq!(got, Err(Error::Cancelled));
     }
 
@@ -2036,7 +2047,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut r, &s, f, &AtomicBool::new(false))
+        decode_slice::<false>(&mut r, &s, f, &AtomicBool::new(false))
     }
 
     fn bins(e: &mut Encoder, v: &[(usize, bool)]) {
@@ -2234,7 +2245,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference,
         };
-        decode_slice(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
+        decode_slice::<false>(&mut BitReader::new(&bytes), &s, f, &AtomicBool::new(false))
     }
 
     fn untouched(_: &mut Pps, _: &mut SliceHeader) {}
@@ -2536,7 +2547,7 @@ mod tests {
             poc: 0,
             direct_8x8_inference: true,
         };
-        decode_slice(&mut r, &s, f, &AtomicBool::new(false))
+        decode_slice::<false>(&mut r, &s, f, &AtomicBool::new(false))
     }
 
     #[test]
@@ -2683,7 +2694,7 @@ mod tests {
         let bytes = w.finish();
         let mut r = BitReader::new(&bytes);
         let mut res = Residual::default();
-        read_residual(&mut r, false, (0b0010, 0), Nb::default(), true, &mut res).unwrap();
+        read_residual::<false>(&mut r, false, (0b0010, 0), Nb::default(), true, &mut res).unwrap();
         let mut want = [0i32; 64];
         want[1] = 1;
         assert_eq!(res.luma8[1], want);
@@ -2694,7 +2705,7 @@ mod tests {
             total_coeff: res.tc,
             ..MbInfo::default()
         };
-        assert_eq!(nc(&[0; 24], Some(&a), None, 0, (0, 0)), 1);
+        assert_eq!(nc::<false>(&[0; 24], Some(&a), None, 0, (0, 0)), 1);
     }
 
     #[test]
