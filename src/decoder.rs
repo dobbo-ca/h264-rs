@@ -2136,6 +2136,37 @@ mod tests {
     }
 
     #[test]
+    fn an_mbaff_slice_that_ends_inside_a_pair_is_an_error() {
+        // The top macroblock of pair 0 and no bottom one: coded, in a field pair of an I slice,
+        // and skipped in a P slice.
+        let mut i = mbaff_header(7, true, 0, 0);
+        i.flag(false); // no_output_of_prior_pics_flag
+        i.flag(false); // long_term_reference_flag
+        i.se(0);
+        i.ue(1);
+        i.flag(true); // mb_field_decoding_flag
+        i.ue(25); // mb_type I_PCM
+        i.align();
+        (0..384).for_each(|_| i.u(8, 5));
+        let mut p = mbaff_header(5, false, 1, 4);
+        p.flag(false); // num_ref_idx_active_override_flag
+        p.flag(false); // ref_pic_list_modification_flag_l0
+        p.flag(false); // adaptive_ref_pic_marking_mode_flag
+        p.se(0);
+        p.ue(1);
+        p.ue(1); // mb_skip_run
+        for slice in [nal_unit(0x65, &i.finish()), nal_unit(0x41, &p.finish())] {
+            let [sps, pps] = field_sets(2, true);
+            let mut dec = api();
+            let r = push_all(&mut dec, &[sps, pps, idr_mbaff(1), slice]);
+            let odd = Err(Error::InvalidData("slice ends inside a macroblock pair"));
+            assert_eq!(r, [Ok(()), Ok(()), Ok(()), odd]);
+            dec.flush().unwrap();
+            assert_eq!(drain(&mut dec).len(), 1);
+        }
+    }
+
+    #[test]
     fn mbaff_cabac_the_8x8_transform_and_deblocking_are_unsupported() {
         let [sps, pps] = field_sets(2, true);
         let mut dec = api();

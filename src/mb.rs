@@ -196,7 +196,7 @@ pub(crate) fn decode_slice_mbaff(
                 addr += 1;
             }
             if run > 0 && r.pos() >= stop {
-                return Ok(());
+                break;
             }
             // mb_field_decoding_flag of a coded bottom macroblock after a skipped top one.
             if run > 0 && addr % 2 == 1 {
@@ -217,9 +217,14 @@ pub(crate) fn decode_slice_mbaff(
         )?;
         addr += 1;
         if r.pos() >= stop {
-            return Ok(());
+            break;
         }
     }
+    // A slice is a whole number of pairs (3.153).
+    if !addr.is_multiple_of(2) {
+        return Err(Error::InvalidData("slice ends inside a macroblock pair"));
+    }
+    Ok(())
 }
 
 /// The slice as the macroblock at CurrMbAddr `addr` sees it: `frame`, or in a field pair the
