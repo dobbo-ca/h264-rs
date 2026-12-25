@@ -131,6 +131,10 @@ that shows no gain over the scalar code is not merged.
 thread, same host: x86_64 35.4 -> 35.7 fps, arm64 45.1 -> 45.3), so they are not merged. Step 8
 gave x86_64 33.6 -> 40.1 and arm64 35.4 -> 39.3.
 
+**Step 9 again:** after the later bit reader, MC, deblocking and CABAC changes, scaling, transform and
+add were 6-12% of the self time, and the transform and add kernels are in `src/simd/transform.rs`.
+Dequantisation stays scalar.
+
 - **0.** Hosted CPUs vary: this clip gave 13.2 fps here, 14.0 and 15.7 in `benchmarks.md`. A step
   worth a few percent can only be judged against its base in the same run.
 - **1.** One `fetch` function returns `(slice, stride)` for the `(w+5) x (h+5)` window: the plane
