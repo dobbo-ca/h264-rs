@@ -50,10 +50,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
+      # ci-cache.yml saves the ffmpeg debs from main: the apt mirror once served them at 30 kB/s
+      # (36 min). apt checks each against the index and downloads only what is missing or changed.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apt-debs
+          key: apt-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: apt-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
       - name: Install ffmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          mkdir -p apt-debs/partial
+          sudo apt-get -o Dir::Cache::Archives="$PWD/apt-debs" install -y --no-install-recommends ffmpeg
           echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
       - name: Install the Rust toolchain
         run: rustup toolchain install && rustc --version > /dev/null
