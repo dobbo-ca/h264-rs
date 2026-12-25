@@ -90,7 +90,13 @@ mod tests {
 
     /// `(xN, yN)`, currMbFrameFlag, mbIsTopMbFlag, mbAddrXFrameFlag (None: not relevant), and
     /// mbAddrX, whether mbAddrN is mbAddrX + 1, yM (None: not available).
-    type Row = ((isize, isize), bool, bool, Option<bool>, Option<(Pair, bool, isize)>);
+    type Row = (
+        (isize, isize),
+        bool,
+        bool,
+        Option<bool>,
+        Option<(Pair, bool, isize)>,
+    );
 
     fn check(max: (isize, isize), rows: &[Row]) {
         for &(n, frame, top, x_frame, want) in rows {
