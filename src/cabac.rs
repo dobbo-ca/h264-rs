@@ -306,11 +306,64 @@ impl<'a> Cabac<'a> {
         Ok(())
     }
 
+    /// The engine registers, for a loop of bins ([`Engine`]).
+    pub(crate) fn engine(&mut self) -> Engine<'_, 'a> {
+        Engine {
+            range: self.range,
+            value: self.value,
+            k: self.k,
+            lim: self.lim,
+            c: self,
+        }
+    }
+
+    /// [`Engine::decision`] for one bin.
+    pub(crate) fn decision(&mut self, ctx_idx: usize) -> Result<bool> {
+        self.engine().decision(ctx_idx)
+    }
+
+    /// [`Engine::bypass`] for one bin.
+    pub(crate) fn bypass(&mut self) -> Result<bool> {
+        self.engine().bypass()
+    }
+
+    /// DecodeTerminate (9.3.3.2.4), ctxIdx 276: end_of_slice_flag and the I_PCM bin of mb_type.
+    /// On true there is no renormalisation and the spec bit position is just past the last
+    /// flushed bit (the rbsp_stop_one_bit for end_of_slice_flag).
+    pub(crate) fn terminate(&mut self) -> Result<bool> {
+        self.range -= 2;
+        if self.value >= u64::from(self.range) << self.k {
+            return Ok(true);
+        }
+        if self.range < 256 {
+            self.range <<= 1;
+            self.k = self.k.saturating_sub(1);
+            if self.k < self.lim {
+                self.settle()?;
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The arithmetic decoding registers of a [`Cabac`], copied out so that a loop of bins keeps
+/// them in machine registers; dropping it stores them back, also after an error.
+pub(crate) struct Engine<'c, 'a> {
+    c: &'c mut Cabac<'a>,
+    range: u32,
+    value: u64,
+    k: u32,
+    lim: u32,
+}
+
+impl Engine<'_, '_> {
     /// DecodeDecision (9.3.3.2.1) with the context variable `ctx_idx`, which is updated
     /// (9.3.3.2.1.1), then RenormD (9.3.3.2.2). `ctx_idx` is never 276; an index past 1023 is
     /// InvalidData("ctxIdx").
+    #[inline(always)]
     pub(crate) fn decision(&mut self, ctx_idx: usize) -> Result<bool> {
         let ctx = self
+            .c
             .ctx
             .get_mut(ctx_idx)
             .ok_or(Error::InvalidData("ctxIdx"))?;
@@ -340,6 +393,7 @@ impl<'a> Cabac<'a> {
     }
 
     /// DecodeBypass (9.3.3.2.3).
+    #[inline(always)]
     pub(crate) fn bypass(&mut self) -> Result<bool> {
         self.k = self.k.saturating_sub(1);
         let scaled = u64::from(self.range) << self.k;
@@ -353,22 +407,20 @@ impl<'a> Cabac<'a> {
         Ok(bin)
     }
 
-    /// DecodeTerminate (9.3.3.2.4), ctxIdx 276: end_of_slice_flag and the I_PCM bin of mb_type.
-    /// On true there is no renormalisation and the spec bit position is just past the last
-    /// flushed bit (the rbsp_stop_one_bit for end_of_slice_flag).
-    pub(crate) fn terminate(&mut self) -> Result<bool> {
-        self.range -= 2;
-        if self.value >= u64::from(self.range) << self.k {
-            return Ok(true);
-        }
-        if self.range < 256 {
-            self.range <<= 1;
-            self.k = self.k.saturating_sub(1);
-            if self.k < self.lim {
-                self.settle()?;
-            }
-        }
-        Ok(false)
+    /// [`Cabac::settle`] on the copied registers.
+    #[inline(always)]
+    fn settle(&mut self) -> Result<()> {
+        (self.c.value, self.c.k) = (self.value, self.k);
+        let done = self.c.settle();
+        (self.value, self.k, self.lim) = (self.c.value, self.c.k, self.c.lim);
+        done
+    }
+}
+
+impl Drop for Engine<'_, '_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        (self.c.range, self.c.value, self.c.k) = (self.range, self.value, self.k);
     }
 }
 
@@ -679,6 +731,54 @@ mod tests {
                 }
             }
             assert_eq!(rf.ctx, nw.ctx, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_held_engine_matches_reference_engine() {
+        for seed in 1..300u64 {
+            let mut s = seed;
+            // Short streams end inside a run of bins, long ones refill inside one.
+            let len =
+                2 + (lcg(&mut s) % 48) as usize + if seed.is_multiple_of(5) { 600 } else { 0 };
+            let data: Vec<u8> = (0..len).map(|_| (lcg(&mut s) >> 5) as u8).collect();
+            let a0 = RefCabac::new(BitReader::new(&data), 26, Some(0));
+            let b0 = Cabac::new(BitReader::new(&data), 26, Some(0));
+            let (Ok(mut rf), Ok(mut nw)) = (a0, b0) else {
+                continue;
+            };
+            let mut failed = false;
+            for run in 0..40 {
+                let mut held = nw.engine();
+                for st in 0..1 + lcg(&mut s) % 60 {
+                    let r = lcg(&mut s);
+                    let i = (r >> 8) as usize % 1025;
+                    // Index 1024 is past the contexts; the reference would panic on it.
+                    let (x, y) = match r % 3 {
+                        0 | 1 if i == 1024 => (Err(Error::InvalidData("ctxIdx")), held.decision(i)),
+                        0 | 1 => (rf.decision(i), held.decision(i)),
+                        _ => (rf.bypass(), held.bypass()),
+                    };
+                    assert_eq!(x, y, "seed {seed} run {run} step {st}");
+                    failed = x == Err(TRUNCATED);
+                    if x.is_err() {
+                        break;
+                    }
+                }
+                drop(held);
+                assert_eq!(rf.ctx, nw.ctx, "seed {seed} run {run}");
+                if failed {
+                    // Past the end the engine stays failed.
+                    assert!(nw.bypass().is_err(), "seed {seed} run {run}");
+                    break;
+                }
+                assert_eq!(rf.r.pos(), nw.spec_pos(), "seed {seed} run {run}");
+                let (x, y) = (rf.terminate(), nw.terminate());
+                assert_eq!(x, y, "seed {seed} run {run}");
+                if x != Ok(false) {
+                    break;
+                }
+            }
         }
     }
 

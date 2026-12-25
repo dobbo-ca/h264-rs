@@ -132,6 +132,15 @@ fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2], min_y: i32) -> bool {
     }
 }
 
+/// Every 4x4 block of `m` has the same motion, so [`motion_differs`] is false between any two
+/// of them.
+fn uniform_motion(m: &MbInfo) -> bool {
+    (0..2).all(|list| {
+        let (idx, id, mv) = (m.ref_idx_lx(list), m.ref_id_lx(list), m.mv_lx(list));
+        *idx == [idx[0]; 4] && *id == [id[0]; 4] && *mv == [mv[0]; 16]
+    })
+}
+
 /// The bS (8.7.2.1) of each 4-sample segment of luma edge `n` (0..4), vertical or horizontal, of
 /// `q`; `p` is the left or upper macroblock for `n` 0 and `q` itself otherwise, `coded_p` and
 /// `coded_q` their [`coded_mask`], `field` set in a field picture or for a field
@@ -158,6 +167,8 @@ fn luma_bs(
     }
     let blks = if vertical { &COL_BLKS } else { &ROW_BLKS };
     let min_y = if field { 2 } else { 4 };
+    // Inside a macroblock of one motion only the coefficients can give a bS.
+    let still = n > 0 && uniform_motion(q);
     let mut bs = [0; 4];
     // p0 of edge 0 lies in the last column or row of the neighbour.
     let (Some(blks_q), Some(blks_p)) = (blks.get(n), blks.get((n + 3) % 4)) else {
@@ -168,7 +179,7 @@ fn luma_bs(
         *s = if ((coded_p >> blk_p) | (coded_q >> blk_q)) & 1 != 0 {
             2
         } else {
-            u8::from(motion_differs(motion(p, blk_p), motion(q, blk_q), min_y))
+            u8::from(!still && motion_differs(motion(p, blk_p), motion(q, blk_q), min_y))
         };
     }
     bs
@@ -1439,6 +1450,11 @@ mod tests {
                     m.ref_idx_l1[q] = rng.pick(&[-1, -1, 0]) as i8;
                     m.ref_id[q] = rng.pick(&[1, 1, 2]) as u8;
                     m.ref_id_l1[q] = rng.pick(&[1, 1, 2]) as u8;
+                }
+                // One picture per list half the time: with uniform vectors, one motion.
+                if rng.below(2) == 0 {
+                    (m.ref_idx, m.ref_idx_l1) = ([m.ref_idx[0]; 4], [m.ref_idx_l1[0]; 4]);
+                    (m.ref_id, m.ref_id_l1) = ([m.ref_id[0]; 4], [m.ref_id_l1[0]; 4]);
                 }
             }
         }
