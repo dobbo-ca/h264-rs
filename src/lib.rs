@@ -175,10 +175,15 @@ impl Default for Options {
     }
 }
 
-/// The VUI (E.1.1) fields about colour and chroma siting. An absent field has the value E.2.1
-/// infers for it.
+/// The VUI (E.1.1) fields about the sample aspect ratio, colour and chroma siting. An absent
+/// field has the value E.2.1 infers for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vui {
+    /// `aspect_ratio_idc` (Table E-1; 0, unspecified, when absent; 255 is Extended_SAR).
+    pub aspect_ratio_idc: u8,
+    /// `(sar_width, sar_height)` as coded, only when `aspect_ratio_idc` is 255; either may be 0
+    /// (unspecified).
+    pub aspect_ratio: Option<(u16, u16)>,
     /// `video_full_range_flag` (false when absent).
     pub video_full_range: bool,
     /// `colour_primaries` (2, unspecified, when absent).
@@ -387,7 +392,9 @@ impl Decoder {
     /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
     /// such a picture is [`Error::InvalidData`] (so is a picture split over two calls, and a
     /// CAVLC slice read past its rbsp_stop_one_bit), and a NAL unit of SVC, MVC, 3D-AVC or an
-    /// auxiliary picture is [`Error::Unsupported`].
+    /// auxiliary picture is [`Error::Unsupported`]. So is a picture before the first IDR picture.
+    /// A frame_num gap when the SPS does not set `gaps_in_frame_num_value_allowed_flag` (a lost
+    /// picture, 8.2.5.2) is [`Error::InvalidData`].
     ///
     /// A failing push drops the picture it fails on and reads no further NAL unit of `data`.
     /// The pictures finished before it and the parameter sets stay, and the next push goes on;

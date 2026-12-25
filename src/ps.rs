@@ -289,14 +289,20 @@ fn hrd_parameters(r: &mut BitReader) -> Result<u32> {
 fn vui_parameters(r: &mut BitReader) -> Result<VuiKept> {
     // E.2.1: what an absent field is inferred to be.
     let mut vui = Vui {
+        aspect_ratio_idc: 0,
+        aspect_ratio: None,
         video_full_range: false,
         colour_primaries: 2,
         transfer_characteristics: 2,
         matrix_coeffs: 2,
         chroma_sample_loc_type_top: 0,
     };
-    if r.flag()? && r.byte()? == 255 {
-        r.skip(32)?; // Extended_SAR: sar_width, sar_height
+    if r.flag()? {
+        vui.aspect_ratio_idc = r.byte()?;
+        if vui.aspect_ratio_idc == 255 {
+            // Extended_SAR: sar_width, sar_height.
+            vui.aspect_ratio = Some((r.u(16)? as u16, r.u(16)? as u16));
+        }
     }
     if r.flag()? {
         r.flag()?; // overscan_appropriate_flag
@@ -1147,6 +1153,8 @@ pub(crate) mod tests {
         assert_eq!(sps.max_dec_frame_buffering, Some(4));
         assert_eq!(sps.dpb_frames(), 4);
         let vui = Vui {
+            aspect_ratio_idc: 255,
+            aspect_ratio: Some((4, 3)),
             video_full_range: false,
             colour_primaries: 1,
             transfer_characteristics: 1,
@@ -1187,6 +1195,8 @@ pub(crate) mod tests {
         });
         let sps = parse(&rbsp).unwrap();
         let vui = Vui {
+            aspect_ratio_idc: 0,
+            aspect_ratio: None,
             video_full_range: true,
             colour_primaries: 9,
             transfer_characteristics: 16,
