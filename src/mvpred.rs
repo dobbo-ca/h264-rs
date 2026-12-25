@@ -258,6 +258,9 @@ pub(crate) fn direct(
     };
     // The records of a bottom field are in the second half of its woven frame.
     let half = pic1.frame.height_mbs / 2 * usize::from(bottom);
+    // The co-located macroblock when vertMvScale is One_To_One: looked up once, this is the
+    // progressive path.
+    let same = pic1.frame.mb(mb_x, mb_y + half);
     // The co-located block of subMbPartIdx i (8.4.1.2.1): mbAddrCol and yM by Table 8-8.
     let col = |i: usize| {
         let blk = if s.direct_8x8_inference {
@@ -265,11 +268,13 @@ pub(crate) fn direct(
         } else {
             4 * q + i
         };
+        if let VertMvScale::OneToOne = scale {
+            return col_block(same, blk);
+        }
         let (x, y) = BLK_XY.get(blk).copied().unwrap_or_default();
         let (row, blk) = match scale {
-            VertMvScale::OneToOne => (mb_y, blk),
             VertMvScale::FrmToFld => (2 * mb_y + y / 8, blk_at(x, 2 * y % 16)),
-            VertMvScale::FldToFrm => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
+            _ => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
         };
         col_block(pic1.frame.mb(mb_x, row + half), blk)
     };
