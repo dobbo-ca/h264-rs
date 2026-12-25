@@ -580,6 +580,8 @@ struct Mb {
     nb: Neighbours,
     /// In an MBAFF frame `nb.a` is the upper half of the left column and this the lower half.
     left_lower: bool,
+    /// [`mbaff::Intra::corner`].
+    corner: bool,
     luma: Luma,
     /// transform_size_8x8_flag.
     t8: bool,
@@ -655,13 +657,17 @@ fn macroblock<const MBAFF: bool>(
     // for intra prediction, and (8.3.1.1) sets dcPredModePredictedFlag. nC (a, b) is not
     // affected.
     let cip = s.pps.constrained_intra_pred;
+    let i16 = mb_type != 0;
+    // 7.3.5: for I_NxN the flag comes before mb_pred().
+    let t8 = !i16 && s.pps.transform_8x8_mode && e.transform_8x8(cnb)?;
     // In an MBAFF frame the left column has a mode per row of blocks and a flag per half.
-    let (ia, ib, nb, left_lower, rows) = if MBAFF {
+    let (ia, ib, nb, left_lower, corner, rows) = if MBAFF {
         let n = mbaff::intra(f, (mb_x, mb_y), field, slice, cip);
-        let rows = n
-            .left
-            .map(|l| l.and_then(|(m, y)| neighbour_mode(Some(m), 15, y)));
-        (None, n.above, n.nb, n.left_lower, rows)
+        let rows = std::array::from_fn(|i| {
+            let l = n.left.get(i).copied().flatten();
+            l.and_then(|l| mbaff_left_mode(l, i, field, t8))
+        });
+        (None, n.above, n.nb, n.left_lower, n.corner, rows)
     } else {
         let ia = cnb.a.filter(|m| usable(cip, m));
         let ib = cnb.b.filter(|m| usable(cip, m));
@@ -673,11 +679,8 @@ fn macroblock<const MBAFF: bool>(
             d: f.avail::<MBAFF>(mb_x, mb_y, -1, -1, slice)
                 .is_some_and(|m| usable(cip, m)),
         };
-        (ia, ib, nb, nb.a, [None; 4])
+        (ia, ib, nb, nb.a, nb.a, [None; 4])
     };
-    let i16 = mb_type != 0;
-    // 7.3.5: for I_NxN the flag comes before mb_pred().
-    let t8 = !i16 && s.pps.transform_8x8_mode && e.transform_8x8(cnb)?;
     let mut modes = [0u8; 16];
     if !i16 {
         // One mode per 4x4 block, or per 8x8 block (8.3.2.1), stored in all four of its
@@ -721,6 +724,7 @@ fn macroblock<const MBAFF: bool>(
         qp_c,
         nb,
         left_lower,
+        corner,
         luma: if i16 {
             Luma::I16((t % 4) as u8)
         } else {
@@ -1333,6 +1337,7 @@ fn inter_mb<const MBAFF: bool>(
             qp_c,
             nb: Neighbours::default(),
             left_lower: false,
+            corner: false,
             luma: Luma::Inter,
             t8,
             chroma_mode: 0,
@@ -1361,6 +1366,16 @@ fn neighbour_mode(m: Option<&MbInfo>, x: usize, y: usize) -> Option<u8> {
         MbKind::I4x4 => m.intra4x4_modes.get(blk_at(x, y)).copied().unwrap_or(2),
         _ => 2,
     })
+}
+
+/// intraMxMPredModeA left of row `i` of 4x4 blocks of a macroblock of an MBAFF frame, a field
+/// macroblock with `field`, from the neighbour there and yW ([`mbaff::Intra::left`]). With `t8`
+/// (Intra_8x8) it is that of the upper right 4x4 block of the 8x8 block holding yW, but of the
+/// lower right one for luma8x8BlkIdx 2 of a frame macroblock beside a field one (8-72).
+fn mbaff_left_mode((m, yw): (&MbInfo, usize), i: usize, field: bool, t8: bool) -> Option<u8> {
+    let lower = i == 2 && !field && m.field;
+    let y = if t8 && !lower { yw & !7 } else { yw };
+    neighbour_mode(Some(m), 15, y)
 }
 
 /// An I_PCM macroblock (7.3.5, 8.3.5): alignment, then the samples as coded.
@@ -1691,7 +1706,16 @@ fn reconstruct<const MBAFF: bool>(
             // Block by block: the next one predicts from this one's reconstruction.
             for (b8, lv) in res.luma8.iter().enumerate() {
                 let mode = modes.get(4 * b8).copied().unwrap_or(2);
-                intra::pred_8x8(py, sy, m.x, my, b8, mode, m.nb)?;
+                if MBAFF && b8 == 2 {
+                    // The lower half of the left column, and the corner in its row 7.
+                    let nb = Neighbours {
+                        a: m.left_lower,
+                        ..m.nb
+                    };
+                    intra::pred_8x8_corner(py, sy, m.x, my, b8, mode, (nb, m.corner))?;
+                } else {
+                    intra::pred_8x8(py, sy, m.x, my, b8, mode, m.nb)?;
+                }
                 if coded8(b8) {
                     add_block8(py, sy, at8(b8), (lv, m.field), m.qp, &scale8[0]);
                 }
@@ -1891,6 +1915,24 @@ mod tests {
         // Table 9-4 (a), Intra_4x4 column.
         assert_eq!(CBP_INTRA.get(..4), Some(&[47, 31, 15, 0][..]));
         assert_eq!(CBP_INTRA.get(47), Some(&41));
+    }
+
+    #[test]
+    fn mbaff_left_mode_of_an_8x8_block_is_that_of_one_4x4_block_of_the_neighbour() {
+        let m = MbInfo {
+            kind: MbKind::I4x4,
+            intra4x4_modes: std::array::from_fn(|i| i as u8),
+            field: true,
+            ..MbInfo::default()
+        };
+        // A frame macroblock beside a field one: blocks 5, 13, but 7 and 15 for block 2.
+        assert_eq!(mbaff_left_mode((&m, 0), 0, false, true), Some(5));
+        assert_eq!(mbaff_left_mode((&m, 8), 0, false, true), Some(13));
+        assert_eq!(mbaff_left_mode((&m, 4), 2, false, true), Some(7));
+        assert_eq!(mbaff_left_mode((&m, 12), 2, false, true), Some(15));
+        // A field macroblock, and Intra_4x4 in the current one.
+        assert_eq!(mbaff_left_mode((&m, 4), 2, true, true), Some(5));
+        assert_eq!(mbaff_left_mode((&m, 4), 1, false, false), Some(7));
     }
 
     #[test]
