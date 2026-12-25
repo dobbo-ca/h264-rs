@@ -463,7 +463,8 @@ impl Decoder {
         }
         // A reference frame that lost its second field, sent again (docs/decisions/0004).
         if self.tag.is_some() && !second && !h.idr && nal_ref_idc != 0 {
-            self.dpb.forget_damaged(h.frame_num, sps.log2_max_frame_num);
+            let lg = sps.log2_max_frame_num;
+            self.dpb.forget_damaged(h.frame_num, h.parity(), lg);
         }
         if !h.idr {
             let (lg, n) = (sps.log2_max_frame_num, sps.max_num_ref_frames);
@@ -1727,6 +1728,15 @@ mod tests {
         // The P field takes the bottom field of the IDR frame.
         let want = [(0, 0, [128, 128]), (0, 4, [50, 128])];
         assert_eq!(pull_pairs(&mut dec), want);
+        // The second field alone, after a picture that is no reference, does not replace it.
+        let mut dec = mp4(4, &sets);
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame()).unwrap();
+        push(top()).unwrap();
+        assert!(push(vec![0x41]).is_err());
+        push(field(false, false, 2, 8, 0, &[1])).unwrap();
+        let lost = Err(Error::InvalidData("reference field lost"));
+        assert_eq!(push(p_field(true, 1, 5)), lost);
         // Sent again, the frame fails at its first field: it is a lost picture.
         let mut dec = mp4(4, &sets);
         let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);

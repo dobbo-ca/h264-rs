@@ -371,16 +371,19 @@ impl Dpb {
         self.entries.retain(|e| e.output || e.is_reference());
     }
 
-    /// The damaged frame of `frame_num`, the last reference frame, is sent again: what is left
-    /// of it goes and PrevRefFrameNum steps back, as if it had never come. Should it fail again,
-    /// the next frame_num is a gap.
-    pub(crate) fn forget_damaged(&mut self, frame_num: u32, log2_max_frame_num: u32) {
+    /// The damaged frame of `frame_num`, the last reference frame, is sent again, as a frame
+    /// (`parity` 0) or from its first field: what is left of it goes and PrevRefFrameNum steps
+    /// back, as if it had never come. Should it fail again, the next frame_num is a gap. The
+    /// other field alone does not replace it.
+    pub(crate) fn forget_damaged(&mut self, frame_num: u32, parity: u8, log2_max_frame_num: u32) {
         if frame_num != self.prev_ref_frame_num {
             return;
         }
         let len = self.entries.len();
-        self.entries
-            .retain(|e| !(e.damaged && e.frame_num == frame_num));
+        self.entries.retain(|e| {
+            let first = parity == 0 || e.marking(parity) != Marking::Unused;
+            !(e.damaged && e.frame_num == frame_num && first)
+        });
         if self.entries.len() < len {
             let max = max_frame_num(log2_max_frame_num);
             let prev = (i64::from(frame_num) + max - 1) % max;

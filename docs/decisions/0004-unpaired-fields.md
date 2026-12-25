@@ -17,9 +17,9 @@ In a push, a lost field is not hidden as an unpaired one:
   another picture starts. Sending the pair again from its first field works.
 - P and B pictures are refused while the first field of a frame that lost its second is still a
   reference: a frame reference list would skip that frame, a field list would miss the lost field.
-- Such a frame that is sent again, before another reference picture, replaces the old first
-  field, so the P fields of the pair decode. Should its first field fail then, the next
-  reference picture is a frame_num gap.
+- Such a frame that is sent again from its first field, before another reference picture,
+  replaces the old one, so the P fields of the pair decode. Should that field fail then, the
+  next reference picture is a frame_num gap.
 
 ## Why
 
