@@ -115,6 +115,17 @@ pub(crate) struct SliceHeader {
     pub header_bits: usize,
 }
 
+impl SliceHeader {
+    /// The parity of the picture: 0 a frame, 1 a top field, 2 a bottom field.
+    pub(crate) fn parity(&self) -> u8 {
+        match (self.field_pic, self.bottom_field) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+}
+
 /// Parses the slice header in the RBSP of a slice NAL unit (nal_unit_type 1 or 5) against the
 /// parameter sets in `sets`.
 pub(crate) fn parse(

@@ -1729,7 +1729,7 @@ mod tests {
         Some(RefPic {
             id,
             frame: f,
-            poc: 0,
+            field_poc: [0; 2],
             long_term: false,
         })
     }
@@ -2149,7 +2149,7 @@ mod tests {
         Some(RefPic {
             id,
             frame: f,
-            poc,
+            field_poc: [poc; 2],
             long_term: false,
         })
     }

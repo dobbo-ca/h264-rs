@@ -74,7 +74,7 @@ fn explicit(s: &SliceCtx<'_>, r0: Option<usize>, r1: Option<usize>) -> Option<We
 fn implicit(s: &SliceCtx<'_>, i0: usize, i1: usize) -> Option<Weights> {
     let p0 = s.refs.get(i0)?.as_ref()?;
     let p1 = s.refs_l1.get(i1)?.as_ref()?;
-    let dsf = dist_scale_factor(s.poc, p0.poc, p1.poc).map(|d| d >> 2);
+    let dsf = dist_scale_factor(s.poc, p0.poc(), p1.poc()).map(|d| d >> 2);
     let (w0, w1) = match dsf {
         Some(d) if !p0.long_term && !p1.long_term && (-64..=128).contains(&d) => (64 - d, d),
         _ => (32, 32),
@@ -161,7 +161,7 @@ mod tests {
             Some(RefPic {
                 id,
                 frame,
-                poc,
+                field_poc: [poc; 2],
                 long_term,
             })
         };

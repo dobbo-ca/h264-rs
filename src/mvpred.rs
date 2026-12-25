@@ -295,7 +295,7 @@ pub(crate) fn direct(
     let dsf = if pic0.long_term {
         None
     } else {
-        dist_scale_factor(s.poc, pic0.poc, pic1.poc)
+        dist_scale_factor(s.poc, pic0.poc(), pic1.poc())
     };
     // (mvL0, mvL1) of one component of mvCol: 8-199 and 8-200, or 8-195 and 8-196.
     let split = |m: i16| match dsf {
@@ -497,7 +497,7 @@ mod tests {
         Some(RefPic {
             id,
             frame: f,
-            poc,
+            field_poc: [poc; 2],
             long_term,
         })
     }

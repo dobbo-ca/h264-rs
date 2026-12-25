@@ -1,13 +1,13 @@
 //! The decoded picture buffer of an output-order conforming decoder (C.4) and decoded reference
-//! picture marking (8.2.5) for frames: the gaps in frame_num process (8.2.5.2, C.4.2), the
-//! sliding window (8.2.5.3), memory_management_control_operation 1 to 6 (8.2.5.4), removal
-//! before storage (C.4.4: IDR, no_output_of_prior_pics_flag, mmco5), storage (C.4.5.1,
-//! C.4.5.2) and "bumping" (C.4.5.3).
+//! picture marking (8.2.5) of frames and fields: the gaps in frame_num process (8.2.5.2, C.4.2),
+//! the sliding window (8.2.5.3), memory_management_control_operation 1 to 6 (8.2.5.4), removal
+//! before storage (C.4.4: IDR, no_output_of_prior_pics_flag, mmco5), storage (C.4.5.1, C.4.5.2)
+//! and "bumping" (C.4.5.3).
 //!
 //! Frame storage: a pool of at most `dpb_frames + 1` (so at most 17) [`Frame`]s, each charged
 //! to the ledger by [`Frame::new`]. A DPB [`Entry`] names its frame by pool slot, and that slot
-//! number is the reference picture identity [`RefPic::id`](crate::frame::RefPic::id). The
-//! picture being decoded borrows a free frame from the pool ([`Dpb::take_frame`]; C.4.3: it is
+//! number is in the reference picture identity [`RefPic::id`](crate::frame::RefPic::id). The
+//! frame being decoded borrows a free frame from the pool ([`Dpb::take_frame`]; C.4.3: it is
 //! not in the DPB yet) and gives it back with [`Dpb::finish_picture`]. A slot index instead of
 //! an `Arc<Frame>`: the identity the bS needs comes for free, buffers are reused instead of
 //! reallocated per picture, the pool size is a hard bound, and the borrow of the reference
@@ -28,7 +28,7 @@ const MAX_SLOTS: u8 = 17;
 /// and its [`Frame::tag`].
 pub(crate) type OutQueue = VecDeque<(Picture, Held, u64)>;
 
-/// The reference marking of a frame (8.2.5).
+/// The reference marking of a field (8.2.5); a frame has that of its two fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Marking {
     /// "unused for reference".
@@ -39,17 +39,20 @@ pub(crate) enum Marking {
     Long(u32),
 }
 
-/// One non-empty frame buffer of C.4: a decoded frame or a "non-existing" frame (8.2.5.2).
+/// One non-empty frame buffer of C.4: a decoded frame, one field or a field pair, or a
+/// "non-existing" frame (8.2.5.2).
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
-    /// Pool slot of the samples, the [`RefPic::id`](crate::frame::RefPic::id); None for a
+    /// Pool slot of the samples, in the [`RefPic::id`](crate::frame::RefPic::id); None for a
     /// "non-existing" frame, which has no samples and is never output.
     pub slot: Option<u8>,
     /// FrameNum: frame_num of the frame (0 for the frame of an mmco5 picture, 8.2.1).
     pub frame_num: u32,
-    pub marking: Marking,
-    /// PicOrderCnt (after the mmco5 reset for an mmco5 picture: 0).
-    pub poc: i32,
+    /// Of the top and the bottom field; a field that was not decoded is unused.
+    pub marking: [Marking; 2],
+    /// TopFieldOrderCnt and BottomFieldOrderCnt, after the mmco5 reset for an mmco5 picture. A
+    /// field without the other has its own value in both places.
+    pub poc: [i32; 2],
     /// "needed for output".
     pub output: bool,
     /// The output facts of the SPS the frame was decoded with, for cropping at output.
@@ -57,13 +60,133 @@ pub(crate) struct Entry {
     pub crop: [u32; 4],
 }
 
+impl Entry {
+    /// PicOrderCnt of the frame or field pair, or of the lone field (8-1).
+    pub(crate) fn poc(&self) -> i32 {
+        self.poc[0].min(self.poc[1])
+    }
+
+    /// The marking of field `parity` (1 top, 2 bottom). For the frame (0): that of both fields
+    /// when they agree, else unused (a frame needs both, 8.2.4.2.1).
+    pub(crate) fn marking(&self, parity: u8) -> Marking {
+        let [top, bottom] = self.marking;
+        match parity {
+            1 => top,
+            2 => bottom,
+            _ if top == bottom => top,
+            _ => Marking::Unused,
+        }
+    }
+
+    /// Marks field `parity`, or both for the frame (0).
+    fn mark(&mut self, parity: u8, marking: Marking) {
+        match parity {
+            1 => self.marking[0] = marking,
+            2 => self.marking[1] = marking,
+            _ => self.marking = [marking; 2],
+        }
+    }
+
+    /// LongTermFrameIdx when a field is long-term.
+    pub(crate) fn long_term_frame_idx(&self) -> Option<u32> {
+        self.marking.iter().find_map(|&m| match m {
+            Marking::Long(idx) => Some(idx),
+            _ => None,
+        })
+    }
+
+    /// Some field is used for reference.
+    fn is_reference(&self) -> bool {
+        self.marking != [Marking::Unused; 2]
+    }
+}
+
+/// The picture numbers (8.2.4.1) as the current picture counts them: of frames for a frame, of
+/// single fields for a field.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PicNums {
+    frame_num: u32,
+    /// Of the current picture: 0 a frame, 1 a top field, 2 a bottom field.
+    pub parity: u8,
+    max_frame_num: i64,
+}
+
+impl PicNums {
+    pub(crate) fn new(frame_num: u32, parity: u8, log2_max_frame_num: u32) -> Self {
+        Self {
+            frame_num,
+            parity,
+            max_frame_num: max_frame_num(log2_max_frame_num),
+        }
+    }
+
+    /// CurrPicNum.
+    pub(crate) fn current(self) -> i64 {
+        let n = i64::from(self.frame_num);
+        if self.parity == 0 { n } else { 2 * n + 1 }
+    }
+
+    /// MaxPicNum.
+    pub(crate) fn max(self) -> i64 {
+        if self.parity == 0 {
+            self.max_frame_num
+        } else {
+            2 * self.max_frame_num
+        }
+    }
+
+    /// The parities of the pictures the current one can name.
+    pub(crate) fn parities(self) -> &'static [u8] {
+        if self.parity == 0 { &[0] } else { &[1, 2] }
+    }
+
+    /// FrameNumWrap of the short-term frame with `frame_num` (8-27).
+    pub(crate) fn frame_num_wrap(self, frame_num: u32) -> i64 {
+        let n = i64::from(frame_num);
+        if frame_num > self.frame_num {
+            n - self.max_frame_num
+        } else {
+            n
+        }
+    }
+
+    /// PicNum (8-28, 8-30, 8-31) of the frame or field `parity` of `e` when it is short-term.
+    pub(crate) fn pic_num(self, e: &Entry, parity: u8) -> Option<i64> {
+        (e.marking(parity) == Marking::Short).then(|| {
+            let wrap = self.frame_num_wrap(e.frame_num);
+            if self.parity == 0 {
+                wrap
+            } else {
+                2 * wrap + i64::from(parity == self.parity)
+            }
+        })
+    }
+
+    /// LongTermPicNum (8-29, 8-32, 8-33) of the frame or field `parity` of `e` when it is
+    /// long-term.
+    pub(crate) fn long_term_pic_num(self, e: &Entry, parity: u8) -> Option<u32> {
+        match e.marking(parity) {
+            Marking::Long(idx) if self.parity == 0 => Some(idx),
+            Marking::Long(idx) => Some(
+                idx.saturating_mul(2)
+                    .saturating_add(u32::from(parity == self.parity)),
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// A picture that has just been decoded and deblocked, with what marking and storage need.
+/// The second field of a pair has the slot of the first, which the DPB may still hold: such a
+/// picture is never an IDR picture and has no mmco5 (3.37).
 pub(crate) struct Decoded {
     /// The slot and frame from [`Dpb::take_frame`].
     pub slot: u8,
     pub frame: Frame,
-    /// PicOrderCnt from `PocState::next` (0 for an mmco5 picture).
-    pub poc: i32,
+    /// The field order counts from `PocState::next`, before the mmco5 reset.
+    pub poc: [i32; 2],
+    /// 0 a frame, 1 a top field, 2 a bottom field.
+    pub parity: u8,
     /// nal_ref_idc != 0.
     pub reference: bool,
     pub idr: bool,
@@ -100,12 +223,6 @@ pub(crate) struct Dpb {
 /// MaxFrameNum (or MaxPicNum) of a frame_num of `log2` bits.
 fn max_frame_num(log2: u32) -> i64 {
     1i64 << log2.min(16)
-}
-
-/// FrameNumWrap (8.2.4.1) of the short-term frame with `frame_num` while decoding `cur`.
-fn frame_num_wrap(frame_num: u32, cur: u32, max: i64) -> i64 {
-    let n = i64::from(frame_num);
-    if frame_num > cur { n - max } else { n }
 }
 
 impl Dpb {
@@ -182,15 +299,15 @@ impl Dpb {
         }
         while unused != cur {
             let n = u32::try_from(unused).map_err(|_| Error::InvalidData("frame_num"))?;
-            self.sliding_window(n, max, max_num_ref_frames)?;
-            self.entries
-                .retain(|e| e.output || e.marking != Marking::Unused);
+            let nums = PicNums::new(n, 0, log2_max_frame_num);
+            self.sliding_window(nums, max_num_ref_frames)?;
+            self.entries.retain(|e| e.output || e.is_reference());
             self.make_room(out)?;
             self.entries.push(Entry {
                 slot: None,
                 frame_num: n,
-                marking: Marking::Short,
-                poc: 0,
+                marking: [Marking::Short; 2],
+                poc: [0; 2],
                 output: false,
                 info: info.clone(),
                 crop: [0; 4],
@@ -240,9 +357,13 @@ impl Dpb {
     ///    all unused, then after the MMCOs bump everything out; the stored entry has
     ///    frame_num 0 and POC 0); mmco6 marks the current picture long-term. Then the frame
     ///    buffers neither needed for output nor used for reference are emptied.
-    /// 3. Storage: a reference picture bumps until a buffer is free and is stored "needed for
-    ///    output"; a non-reference picture follows C.4.5.2 (output at once when the DPB is full
-    ///    and its POC is below every waiting picture's, else bump and store).
+    /// 3. Storage: a second field joins the buffer of its first without bumping (C.4.5.1). Else a
+    ///    reference picture bumps until a buffer is free and is stored "needed for output"; a
+    ///    non-reference picture follows C.4.5.2 (output at once when the DPB is full and its POC
+    ///    is below every waiting picture's, else bump and store).
+    ///
+    /// A field is marked alone (8.2.5): the sliding window does not run for a second field whose
+    /// first is short-term, and mmco 1, 2 and 3 act on one field.
     ///
     /// Output pictures are cropped copies ([`Frame::output`]) appended to `out`. Errors:
     /// [`Error::InvalidData`] for an MMCO that names no picture or a full DPB that bumping
@@ -252,6 +373,7 @@ impl Dpb {
             slot,
             mut frame,
             mut poc,
+            parity,
             reference,
             idr,
             mut frame_num,
@@ -262,7 +384,7 @@ impl Dpb {
             dpb_frames,
             log2_max_frame_num,
         } = pic;
-        let max = max_frame_num(log2_max_frame_num);
+        let nums = PicNums::new(frame_num, parity, log2_max_frame_num);
         let mut cur = if reference {
             Marking::Short
         } else {
@@ -281,7 +403,7 @@ impl Dpb {
             let changed = self.last_idr.is_some_and(|last| last != dims);
             self.last_idr = Some(dims);
             for e in &mut self.entries {
-                e.marking = Marking::Unused;
+                e.marking = [Marking::Unused; 2];
             }
             if !(no_output || changed) {
                 while self.bump(out)? {}
@@ -298,38 +420,61 @@ impl Dpb {
                 self.max_long_term_frame_idx = None;
             }
         } else if reference {
+            // The entry of the first field when this is the second: no other entry has its slot.
+            let first = self.entries.iter().position(|e| e.slot == Some(slot));
             match &marking {
                 Some(RefMarking::Adaptive(ops)) => {
-                    let (cleared, long) = self.adaptive(ops, frame_num, max)?;
+                    let (cleared, long) = self.adaptive(ops, nums, first)?;
                     mmco5 = cleared;
                     if let Some(idx) = long {
                         cur = Marking::Long(idx);
                     }
                 }
-                _ => self.sliding_window(frame_num, max, max_num_ref_frames)?,
+                _ => {
+                    // 8.2.5.3: a short-term first field takes the second with it.
+                    let joins = first
+                        .and_then(|i| self.entries.get(i))
+                        .is_some_and(|e| e.marking(3 - parity) == Marking::Short);
+                    if !joins {
+                        self.sliding_window(nums, max_num_ref_frames)?;
+                    }
+                }
             }
         }
         if mmco5 {
-            // 8.2.1: the picture is inferred to have had frame_num 0 and POC 0.
+            // 8.2.1: the picture is inferred to have had frame_num 0, and its order counts
+            // become relative to its own PicOrderCnt.
             frame_num = 0;
-            poc = 0;
+            let temp = poc[0].min(poc[1]);
+            poc = poc.map(|p| p.saturating_sub(temp));
         }
         if reference {
             self.prev_ref_frame_num = frame_num;
         }
-        self.entries
-            .retain(|e| e.output || e.marking != Marking::Unused);
+        self.entries.retain(|e| e.output || e.is_reference());
         if mmco5 {
             while self.bump(out)? {}
         }
 
+        // C.4.5.1: the second field goes into the frame buffer of the first.
+        if let Some(e) = self.entries.iter_mut().find(|e| e.slot == Some(slot)) {
+            e.mark(parity, cur);
+            match parity {
+                2 => e.poc[1] = poc[1],
+                _ => e.poc[0] = poc[0],
+            }
+            e.output = true;
+            self.put_frame(slot, frame);
+            return Ok(());
+        }
         if reference {
             self.make_room(out)?;
         } else {
             // C.4.5.2.
+            let lowest = poc[0].min(poc[1]);
             while self.entries.len() >= self.size {
-                if self.entries.iter().all(|e| !e.output || poc < e.poc) {
-                    out.push_back(frame.output(&info, crop, poc, &self.ledger)?);
+                if self.entries.iter().all(|e| !e.output || lowest < e.poc()) {
+                    out.push_back(frame.output(&info, crop, lowest, &self.ledger)?);
                     self.put_frame(slot, frame);
                     return Ok(());
                 }
@@ -337,15 +482,17 @@ impl Dpb {
             }
         }
         self.put_frame(slot, frame);
-        self.entries.push(Entry {
+        let mut entry = Entry {
             slot: Some(slot),
             frame_num,
-            marking: cur,
+            marking: [Marking::Unused; 2],
             poc,
             output: true,
             info,
             crop,
-        });
+        };
+        entry.mark(parity, cur);
+        self.entries.push(entry);
         Ok(())
     }
 
@@ -386,7 +533,7 @@ impl Dpb {
             .iter()
             .enumerate()
             .filter(|(_, e)| e.output)
-            .min_by_key(|(_, e)| e.poc)
+            .min_by_key(|(_, e)| e.poc())
         else {
             return Ok(false);
         };
@@ -394,8 +541,8 @@ impl Dpb {
             .slot
             .and_then(|s| self.pool.get_mut(usize::from(s)).and_then(Option::as_mut))
             .ok_or(Error::InvalidData("DPB frame"))?;
-        out.push_back(frame.output(&e.info, e.crop, e.poc, &self.ledger)?);
-        let unused = e.marking == Marking::Unused;
+        out.push_back(frame.output(&e.info, e.crop, e.poc(), &self.ledger)?);
+        let unused = !e.is_reference();
         if unused {
             self.entries.remove(i);
         } else if let Some(e) = self.entries.get_mut(i) {
@@ -404,97 +551,113 @@ impl Dpb {
         Ok(true)
     }
 
-    /// 8.2.5.3: when the reference frames fill Max(max_num_ref_frames, 1), the short-term frame
-    /// with the smallest FrameNumWrap becomes unused (`cur` is the current frame_num).
-    fn sliding_window(&mut self, cur: u32, max: i64, max_num_ref_frames: u32) -> Result<()> {
-        let refs = self
-            .entries
-            .iter()
-            .filter(|e| e.marking != Marking::Unused)
-            .count();
+    /// 8.2.5.3: when the reference frames, field pairs and lone fields fill
+    /// Max(max_num_ref_frames, 1), the one with a short-term field and the smallest FrameNumWrap
+    /// becomes unused, both fields.
+    fn sliding_window(&mut self, cur: PicNums, max_num_ref_frames: u32) -> Result<()> {
+        let refs = self.entries.iter().filter(|e| e.is_reference()).count();
         if refs < max_num_ref_frames.max(1) as usize {
             return Ok(());
         }
         let victim = self
             .entries
             .iter_mut()
-            .filter(|e| e.marking == Marking::Short)
-            .min_by_key(|e| frame_num_wrap(e.frame_num, cur, max));
+            .filter(|e| e.marking.contains(&Marking::Short))
+            .min_by_key(|e| cur.frame_num_wrap(e.frame_num));
         match victim {
             Some(e) => {
-                e.marking = Marking::Unused;
+                e.marking = [Marking::Unused; 2];
                 Ok(())
             }
             None => Err(Error::InvalidData("sliding window")),
         }
     }
 
-    /// Index of the short-term entry with PicNum `cur - (diff_minus1 + 1)` (8-39).
-    fn short_index(&self, cur: u32, diff_minus1: u32, max: i64) -> Result<usize> {
-        let pic_num_x = i64::from(cur) - (i64::from(diff_minus1) + 1);
+    /// The short-term frame or field with PicNum `CurrPicNum - (diff_minus1 + 1)` (8-39): the
+    /// index of its entry, and its parity.
+    fn short_pic(&self, cur: PicNums, diff_minus1: u32) -> Result<(usize, u8)> {
+        let pic_num_x = cur.current() - (i64::from(diff_minus1) + 1);
         self.entries
             .iter()
-            .position(|e| {
-                e.marking == Marking::Short && frame_num_wrap(e.frame_num, cur, max) == pic_num_x
-            })
+            .enumerate()
+            .flat_map(|(i, e)| cur.parities().iter().map(move |&p| (i, e, p)))
+            .find(|&(_, e, p)| cur.pic_num(e, p) == Some(pic_num_x))
+            .map(|(i, _, p)| (i, p))
             .ok_or(Error::InvalidData("memory_management_control_operation"))
     }
 
-    /// Marks the frame holding LongTermFrameIdx `idx`, if any, unused for reference.
-    fn free_long_idx(&mut self, idx: u32) {
-        for e in &mut self.entries {
-            if e.marking == Marking::Long(idx) {
-                e.marking = Marking::Unused;
+    /// Marks every field holding LongTermFrameIdx `idx` unused for reference, except in the
+    /// entry `keep`: that of the picture about to get the index, whose other field keeps it.
+    fn free_long_idx(&mut self, idx: u32, keep: Option<usize>) {
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if Some(i) == keep {
+                continue;
+            }
+            for m in &mut e.marking {
+                if *m == Marking::Long(idx) {
+                    *m = Marking::Unused;
+                }
             }
         }
     }
 
-    /// 8.2.5.4 with `cur` the frame_num of the current picture. Returns whether an mmco5 was
-    /// seen and the LongTermFrameIdx given to the current picture by an mmco6.
-    fn adaptive(&mut self, ops: &[Mmco], cur: u32, max: i64) -> Result<(bool, Option<u32>)> {
+    /// 8.2.5.4 for the current picture `cur`, `first` the entry of its first field when it is a
+    /// second field. Returns whether an mmco5 was seen and the LongTermFrameIdx given to the
+    /// current picture by an mmco6.
+    fn adaptive(
+        &mut self,
+        ops: &[Mmco],
+        cur: PicNums,
+        first: Option<usize>,
+    ) -> Result<(bool, Option<u32>)> {
         let mut mmco5 = false;
         let mut cur_long = None;
         for op in ops {
             match *op {
                 Mmco::ShortUnused { diff_minus1 } => {
-                    let i = self.short_index(cur, diff_minus1, max)?;
+                    let (i, p) = self.short_pic(cur, diff_minus1)?;
                     if let Some(e) = self.entries.get_mut(i) {
-                        e.marking = Marking::Unused;
+                        e.mark(p, Marking::Unused);
                     }
                 }
                 Mmco::LongUnused { long_term_pic_num } => {
-                    let e = self
+                    let (e, p) = self
                         .entries
                         .iter_mut()
-                        .find(|e| e.marking == Marking::Long(long_term_pic_num))
+                        .find_map(|e| {
+                            let p = *cur.parities().iter().find(|&&p| {
+                                cur.long_term_pic_num(e, p) == Some(long_term_pic_num)
+                            })?;
+                            Some((e, p))
+                        })
                         .ok_or(Error::InvalidData("memory_management_control_operation"))?;
-                    e.marking = Marking::Unused;
+                    e.mark(p, Marking::Unused);
                 }
                 Mmco::ShortToLong {
                     diff_minus1,
                     long_term_frame_idx,
                 } => {
-                    let i = self.short_index(cur, diff_minus1, max)?;
+                    let (i, p) = self.short_pic(cur, diff_minus1)?;
                     if self.entries.get(i).is_none_or(|e| e.slot.is_none()) {
                         return Err(Error::InvalidData("long-term index of a missing frame"));
                     }
-                    self.free_long_idx(long_term_frame_idx);
+                    self.free_long_idx(long_term_frame_idx, Some(i));
                     if let Some(e) = self.entries.get_mut(i) {
-                        e.marking = Marking::Long(long_term_frame_idx);
+                        e.mark(p, Marking::Long(long_term_frame_idx));
                     }
                 }
                 Mmco::MaxLongIdx { plus1 } => {
                     let max_idx = plus1.checked_sub(1);
                     self.max_long_term_frame_idx = max_idx;
-                    for e in &mut self.entries {
-                        if matches!(e.marking, Marking::Long(i) if max_idx.is_none_or(|m| i > m)) {
-                            e.marking = Marking::Unused;
+                    for m in self.entries.iter_mut().flat_map(|e| &mut e.marking) {
+                        if matches!(*m, Marking::Long(i) if max_idx.is_none_or(|x| i > x)) {
+                            *m = Marking::Unused;
                         }
                     }
                 }
                 Mmco::ClearAll => {
                     for e in &mut self.entries {
-                        e.marking = Marking::Unused;
+                        e.marking = [Marking::Unused; 2];
                     }
                     self.max_long_term_frame_idx = None;
                     mmco5 = true;
@@ -502,7 +665,7 @@ impl Dpb {
                 Mmco::CurToLong {
                     long_term_frame_idx,
                 } => {
-                    self.free_long_idx(long_term_frame_idx);
+                    self.free_long_idx(long_term_frame_idx, first);
                     cur_long = Some(long_term_frame_idx);
                 }
             }
@@ -554,12 +717,31 @@ pub(crate) mod tests {
         marking: Option<RefMarking>,
         cfg: (usize, u32),
     ) -> Result<()> {
-        let (slot, mut frame) = d.take_frame(1, 1)?;
+        put_pic(d, out, (0, None), [poc; 2], frame_num, marking, cfg).map(drop)
+    }
+
+    /// [`put`] of a frame or a field: `parity` 0 a frame, 1 a top and 2 a bottom field, and
+    /// `first` the slot of the first field when this is the second. Returns the slot.
+    pub(crate) fn put_pic(
+        d: &mut Dpb,
+        out: &mut OutQueue,
+        (parity, first): (u8, Option<u8>),
+        poc: [i32; 2],
+        frame_num: u32,
+        marking: Option<RefMarking>,
+        cfg: (usize, u32),
+    ) -> Result<u8> {
+        let (slot, mut frame) = match first {
+            None => d.take_frame(1, 1)?,
+            // As weaving the second field will: the frame of the first, out of the pool.
+            Some(slot) => (slot, d.pool[usize::from(slot)].take().unwrap()),
+        };
         frame.planes[0][0] = frame_num as u8;
         let pic = Decoded {
             slot,
             frame,
             poc,
+            parity,
             reference: marking.is_some(),
             idr: matches!(marking, Some(RefMarking::Idr { .. })),
             frame_num,
@@ -570,7 +752,7 @@ pub(crate) mod tests {
             dpb_frames: cfg.0,
             log2_max_frame_num: 4,
         };
-        d.finish_picture(pic, out)
+        d.finish_picture(pic, out).map(|()| slot)
     }
 
     fn pocs(out: &OutQueue) -> Vec<i32> {
@@ -583,15 +765,31 @@ pub(crate) mod tests {
 
     /// (frame_num, marking) of every entry.
     fn state(d: &Dpb) -> Vec<(u32, Marking)> {
+        d.entries
+            .iter()
+            .map(|e| (e.frame_num, e.marking(0)))
+            .collect()
+    }
+
+    /// (frame_num, [top, bottom] marking) of every entry.
+    fn fields(d: &Dpb) -> Vec<(u32, [Marking; 2])> {
         d.entries.iter().map(|e| (e.frame_num, e.marking)).collect()
+    }
+
+    /// A reference field of the pair of `frame_num` (`at` as in [`put_pic`]) with adaptive
+    /// marking `ops`, in a DPB of 4 frames.
+    fn field(d: &mut Dpb, at: (u8, Option<u8>), frame_num: u32, ops: Vec<Mmco>) -> Result<u8> {
+        let mut out = OutQueue::new();
+        let marking = Some(RefMarking::Adaptive(ops));
+        put_pic(d, &mut out, at, [0; 2], frame_num, marking, (4, 4))
     }
 
     fn ent(frame_num: u32, marking: Marking) -> Entry {
         Entry {
             slot: Some(frame_num as u8),
             frame_num,
-            marking,
-            poc: 0,
+            marking: [marking; 2],
+            poc: [0; 2],
             output: false,
             info: info(),
             crop: [0; 4],
@@ -747,7 +945,7 @@ pub(crate) mod tests {
         adaptive(&mut d, 4, vec![Mmco::MaxLongIdx { plus1: 2 }]).unwrap();
         assert_eq!(d.max_long_term_frame_idx(), Some(1));
         assert_eq!(d.entries.len(), 3);
-        assert_eq!(d.entries[1].marking, Marking::Long(1));
+        assert_eq!(d.entries[1].marking, [Marking::Long(1); 2]);
         let mut d = built(long());
         adaptive(&mut d, 4, vec![Mmco::MaxLongIdx { plus1: 0 }]).unwrap();
         assert_eq!(d.max_long_term_frame_idx(), None);
@@ -765,7 +963,7 @@ pub(crate) mod tests {
         put(&mut d, &mut out, 7, 2, Some(ops), cfg).unwrap();
         assert_eq!(pocs(&out), [0, 2]);
         assert_eq!(state(&d), [(0, Marking::Short)]);
-        assert_eq!(d.entries[0].poc, 0);
+        assert_eq!(d.entries[0].poc, [0; 2]);
         assert_eq!(d.prev_ref_frame_num, 0);
         assert_eq!(d.max_long_term_frame_idx(), None);
     }
@@ -852,5 +1050,165 @@ pub(crate) mod tests {
         d.flush(&mut out).unwrap();
         let want: Vec<i32> = (0..20).map(|i| 2 * i).collect();
         assert_eq!(pocs(&out), want);
+    }
+
+    const UNUSED: Marking = Marking::Unused;
+    const SHORT: Marking = Marking::Short;
+
+    fn to_long(diff_minus1: u32, long_term_frame_idx: u32) -> Mmco {
+        Mmco::ShortToLong {
+            diff_minus1,
+            long_term_frame_idx,
+        }
+    }
+
+    fn cur_to_long(long_term_frame_idx: u32) -> Mmco {
+        Mmco::CurToLong {
+            long_term_frame_idx,
+        }
+    }
+
+    #[test]
+    fn a_second_field_joins_the_first_without_window_or_bumping() {
+        let mut d = new_dpb();
+        let mut out = OutQueue::new();
+        let cfg = (1, 1);
+        let sliding = || Some(RefMarking::SlidingWindow);
+        // An IDR pair with equal field order counts.
+        let slot = put_pic(&mut d, &mut out, (1, None), [0; 2], 0, idr(false), cfg).unwrap();
+        put_pic(&mut d, &mut out, (2, Some(slot)), [0; 2], 0, sliding(), cfg).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(fields(&d), [(0, [SHORT; 2])]);
+        // The window drops the first pair for the first field of the next; storing it bumps.
+        let slot = put_pic(&mut d, &mut out, (1, None), [5; 2], 1, sliding(), cfg).unwrap();
+        assert_eq!(pocs(&out), [0]);
+        put_pic(&mut d, &mut out, (2, Some(slot)), [4; 2], 1, sliding(), cfg).unwrap();
+        assert_eq!(fields(&d), [(1, [SHORT; 2])]);
+        assert_eq!(d.entries[0].poc, [5, 4]);
+        d.flush(&mut out).unwrap();
+        // One picture per pair, with the lower of the two counts.
+        assert_eq!(pocs(&out), [0, 4]);
+    }
+
+    #[test]
+    fn a_lone_field_is_output_with_its_own_order_count() {
+        for marking in [idr(false), None] {
+            let mut d = new_dpb();
+            let mut out = OutQueue::new();
+            put_pic(&mut d, &mut out, (2, None), [6; 2], 0, marking, (2, 1)).unwrap();
+            d.flush(&mut out).unwrap();
+            assert_eq!(pocs(&out), [6]);
+        }
+    }
+
+    #[test]
+    fn a_long_term_first_field_leaves_the_window_to_the_second() {
+        let mut d = new_dpb();
+        let mut out = OutQueue::new();
+        let cfg = (4, 2);
+        let sliding = || Some(RefMarking::SlidingWindow);
+        put_pic(&mut d, &mut out, (0, None), [0; 2], 0, idr(false), cfg).unwrap();
+        let ops = vec![Mmco::MaxLongIdx { plus1: 1 }, cur_to_long(0)];
+        let marking = Some(RefMarking::Adaptive(ops));
+        let slot = put_pic(&mut d, &mut out, (1, None), [2; 2], 1, marking, cfg).unwrap();
+        put_pic(&mut d, &mut out, (2, Some(slot)), [3; 2], 1, sliding(), cfg).unwrap();
+        // Two reference frames fill max_num_ref_frames: the short-term one goes.
+        let want = [(0, [UNUSED; 2]), (1, [Marking::Long(0), SHORT])];
+        assert_eq!(fields(&d), want);
+    }
+
+    #[test]
+    fn mmco1_marks_one_field_unused() {
+        let mut d = built(vec![ent(1, SHORT), ent(2, SHORT)]);
+        // Top field: CurrPicNum 9, the bottom field of frame_num 2 has PicNum 4.
+        let ops = vec![Mmco::ShortUnused { diff_minus1: 4 }];
+        let slot = field(&mut d, (1, None), 4, ops).unwrap();
+        let want = [(1, [SHORT; 2]), (2, [SHORT, UNUSED]), (4, [SHORT, UNUSED])];
+        assert_eq!(fields(&d), want);
+        // The second field removes the first: opposite parity, PicNum 8.
+        let ops = vec![Mmco::ShortUnused { diff_minus1: 0 }];
+        field(&mut d, (2, Some(slot)), 4, ops).unwrap();
+        assert_eq!(fields(&d)[2], (4, [UNUSED, SHORT]));
+    }
+
+    #[test]
+    fn mmco2_marks_one_long_term_field_unused() {
+        let mut d = built(vec![ent(1, Marking::Long(0)), ent(2, Marking::Long(1))]);
+        // Top field: LongTermPicNum 2 is the bottom field of LongTermFrameIdx 1.
+        let op = Mmco::LongUnused {
+            long_term_pic_num: 2,
+        };
+        field(&mut d, (1, None), 3, vec![op]).unwrap();
+        assert_eq!(fields(&d)[1], (2, [Marking::Long(1), UNUSED]));
+        let op = Mmco::LongUnused {
+            long_term_pic_num: 2,
+        };
+        let err = field(&mut d, (1, None), 4, vec![op]).unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidData("memory_management_control_operation")
+        );
+    }
+
+    #[test]
+    fn mmco3_keeps_the_index_of_the_other_field_of_the_frame() {
+        let mut d = built(vec![ent(1, SHORT), ent(2, Marking::Long(1))]);
+        // Top field, CurrPicNum 9: the top field of frame_num 1 (PicNum 3) takes index 1 from
+        // the other frame.
+        let slot = field(&mut d, (1, None), 4, vec![to_long(5, 1)]).unwrap();
+        let long = Marking::Long(1);
+        assert_eq!(fields(&d), [(1, [long, SHORT]), (4, [SHORT, UNUSED])]);
+        // Bottom field: the bottom field of frame_num 1 (PicNum 3) takes it too.
+        field(&mut d, (2, Some(slot)), 4, vec![to_long(5, 1)]).unwrap();
+        assert_eq!(fields(&d), [(1, [long; 2]), (4, [SHORT; 2])]);
+    }
+
+    #[test]
+    fn mmco4_trims_single_fields() {
+        let mut mixed = ent(2, Marking::Long(1));
+        mixed.marking[1] = SHORT;
+        let mut d = built(vec![ent(1, Marking::Long(0)), mixed]);
+        field(&mut d, (1, None), 4, vec![Mmco::MaxLongIdx { plus1: 1 }]).unwrap();
+        assert_eq!(fields(&d)[1], (2, [UNUSED, SHORT]));
+    }
+
+    #[test]
+    fn mmco5_makes_the_order_counts_relative_to_the_picture() {
+        let mut d = new_dpb();
+        let mut out = OutQueue::new();
+        let cfg = (4, 4);
+        let clear = || Some(RefMarking::Adaptive(vec![Mmco::ClearAll]));
+        put(&mut d, &mut out, 0, 0, idr(false), cfg).unwrap();
+        put_pic(&mut d, &mut out, (1, None), [10; 2], 1, clear(), cfg).unwrap();
+        assert_eq!(pocs(&out), [0]);
+        assert_eq!(fields(&d), [(0, [SHORT, UNUSED])]);
+        assert_eq!(d.entries[0].poc, [0; 2]);
+        put_pic(&mut d, &mut out, (0, None), [7, 5], 1, clear(), cfg).unwrap();
+        assert_eq!(d.entries[0].poc, [2, 0]);
+    }
+
+    #[test]
+    fn mmco6_on_a_second_field_keeps_the_index_of_the_first() {
+        let mut d = built(vec![ent(3, Marking::Long(0))]);
+        let slot = field(&mut d, (1, None), 4, vec![cur_to_long(0)]).unwrap();
+        assert_eq!(fields(&d), [(4, [Marking::Long(0), UNUSED])]);
+        field(&mut d, (2, Some(slot)), 4, vec![cur_to_long(0)]).unwrap();
+        assert_eq!(fields(&d), [(4, [Marking::Long(0); 2])]);
+    }
+
+    #[test]
+    fn an_idr_field_with_long_term_reference_is_long_term_zero() {
+        let mut d = new_dpb();
+        let mut out = OutQueue::new();
+        let cfg = (2, 1);
+        let m = Some(RefMarking::Idr {
+            no_output_of_prior_pics: false,
+            long_term_reference: true,
+        });
+        let slot = put_pic(&mut d, &mut out, (1, None), [0; 2], 0, m, cfg).unwrap();
+        assert_eq!(fields(&d), [(0, [Marking::Long(0), UNUSED])]);
+        let marking = Some(RefMarking::Adaptive(vec![cur_to_long(0)]));
+        put_pic(&mut d, &mut out, (2, Some(slot)), [0; 2], 0, marking, cfg).unwrap();
+        assert_eq!(fields(&d), [(0, [Marking::Long(0); 2])]);
     }
 }
