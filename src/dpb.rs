@@ -55,6 +55,8 @@ pub(crate) struct Entry {
     pub poc: [i32; 2],
     /// "needed for output".
     pub output: bool,
+    /// The second field failed, so the frame is half what the stream meant it to be.
+    pub damaged: bool,
     /// The output facts of the SPS the frame was decoded with, for cropping at output.
     pub info: Info,
     pub crop: [u32; 4],
@@ -322,6 +324,7 @@ impl Dpb {
                 marking: [Marking::Short; 2],
                 poc: [0; 2],
                 output: false,
+                damaged: false,
                 info: info.clone(),
                 crop: [0; 4],
             });
@@ -358,12 +361,18 @@ impl Dpb {
     }
 
     /// The second field of the frame in `slot` failed: the frame is not output. Its first
-    /// field stays a reference.
+    /// field stays a reference, and the frame counts as damaged while it is one.
     pub(crate) fn cancel_output(&mut self, slot: u8) {
         for e in self.entries.iter_mut().filter(|e| e.slot == Some(slot)) {
             e.output = false;
+            e.damaged = true;
         }
         self.entries.retain(|e| e.output || e.is_reference());
+    }
+
+    /// Whether a damaged frame is still used for reference.
+    pub(crate) fn is_damaged(&self) -> bool {
+        self.entries.iter().any(|e| e.damaged && e.is_reference())
     }
 
     /// C.4.4 then C.4.5 for the picture just decoded, in this order:
@@ -520,6 +529,7 @@ impl Dpb {
             marking: [Marking::Unused; 2],
             poc,
             output: true,
+            damaged: false,
             info,
             crop,
         };
@@ -823,6 +833,7 @@ pub(crate) mod tests {
             marking: [marking; 2],
             poc: [0; 2],
             output: false,
+            damaged: false,
             info: info(),
             crop: [0; 4],
         }

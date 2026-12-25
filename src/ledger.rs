@@ -36,6 +36,12 @@ impl Ledger {
         self.peak.load(Ordering::Relaxed)
     }
 
+    /// The bytes booked now.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
     /// Books `n` bytes for the rest of the call.
     pub(crate) fn reserve(&self, n: usize) -> Result<(), Error> {
         let n = n as u64;

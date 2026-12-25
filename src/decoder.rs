@@ -80,6 +80,11 @@ fn supported(h: &SliceHeader, sps: &Sps, pps: &Pps) -> Result<()> {
     }
 }
 
+/// The frame_num of the second field after a first field with these: 0 after an mmco5 (7.4.3).
+fn second_frame_num(frame_num: u32, marking: &Option<RefMarking>) -> u32 {
+    if mmco5(marking) { 0 } else { frame_num }
+}
+
 /// A decoded first field, woven into its frame, that its second field may follow.
 struct FirstField {
     /// The pool slot of the frame.
@@ -152,6 +157,9 @@ pub(crate) struct Decoder {
     cur: Option<Current>,
     /// The first field of a frame, until its second field or another picture.
     first: Option<FirstField>,
+    /// After a push lost a field: the parity, frame_num and non-reference class of a field of
+    /// that frame that must not be decoded without it, until another picture starts.
+    lost: Option<(u8, u32, bool)>,
     /// The half-height frame that fields are decoded and deblocked in, reused.
     scratch: Option<Frame>,
     /// With `Options::metadata`, the SEI messages waiting for the next picture.
@@ -181,6 +189,7 @@ impl Decoder {
             poc: PocState::default(),
             cur: None,
             first: None,
+            lost: None,
             scratch: None,
             sei: None,
             count: 0,
@@ -202,6 +211,7 @@ impl Decoder {
         // A picture push_nal left open is finished under its own rules: no tag, zero fill.
         let before = self.finish_picture();
         self.tag = Some(tag);
+        let mut sliced = false;
         let r = nals
             .try_for_each(|nal| {
                 if cancel.load(Ordering::Relaxed) {
@@ -212,11 +222,17 @@ impl Decoder {
                 if matches!(nal.kind, 14 | 15 | 19..=21) {
                     return Err(Error::Unsupported("SVC, MVC or auxiliary picture"));
                 }
+                sliced |= matches!(nal.kind, 1 | 5);
                 self.push_nal(&nal, cancel)
             })
             .and_then(|()| self.finish_picture());
-        if r.is_err() {
+        if let Err(e) = &r {
             self.drop_picture();
+            // What failed may have been the second field of the open first one. A push
+            // cancelled before its first slice can be sent again.
+            if sliced || *e != Error::Cancelled {
+                self.discard_field();
+            }
         }
         self.tag = None;
         before.and(r)
@@ -232,10 +248,28 @@ impl Decoder {
     /// Drops the picture under construction, if any, and the SEI messages waiting for one. A
     /// frame whose second field is dropped is not output.
     pub(crate) fn drop_picture(&mut self) {
-        if self.cur.take().is_some_and(|c| c.second) {
-            self.discard_field();
+        if let Some(cur) = self.cur.take() {
+            self.abandon(&cur);
         }
         self.sei = None;
+    }
+
+    /// What goes with a dropped picture: of a field, the frame it shares with the other one.
+    fn abandon(&mut self, cur: &Current) {
+        if cur.second {
+            self.discard_field();
+        } else if cur.parity != 0 {
+            let frame_num = second_frame_num(cur.id.frame_num, &cur.marking);
+            self.lose_field(3 - cur.parity, frame_num, cur.id.non_ref);
+        }
+    }
+
+    /// In a push: the field of `parity` with this frame_num and reference class is what is left
+    /// of a frame that lost a field.
+    fn lose_field(&mut self, parity: u8, frame_num: u32, non_ref: bool) {
+        if self.tag.is_some() {
+            self.lost = Some((parity, frame_num, non_ref));
+        }
     }
 
     /// The most bytes booked in the ledger at once ([`Ledger::peak`]).
@@ -328,9 +362,21 @@ impl Decoder {
                 let closed = self.close_field();
                 *finished = finished.clone().and(closed);
             }
+            let lost = Some((h.parity(), h.frame_num, nal.ref_idc == 0));
+            if self.tag.is_some() && !h.idr && self.lost == lost {
+                // The picture before may be the one that lost it: its error comes first.
+                let e = Error::InvalidData("other field of the frame lost");
+                return finished.clone().and(Err(e));
+            }
+            self.lost = None;
             let started = self.start_picture(&h, id, nal.ref_idc, second);
-            if started.is_err() && second {
-                self.discard_field();
+            if started.is_err() {
+                if second {
+                    self.discard_field();
+                } else if h.field_pic {
+                    let frame_num = second_frame_num(h.frame_num, &h.marking);
+                    self.lose_field(3 - h.parity(), frame_num, nal.ref_idc == 0);
+                }
             }
             started?;
         }
@@ -338,6 +384,10 @@ impl Decoder {
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
         // Every slice: a later one of a field picture may be a P slice.
         supported(&h, sps, pps)?;
+        // A frame that lost its second field is no reference frame, so lists would skip it.
+        if self.tag.is_some() && h.slice_type != SliceType::I && self.dpb.is_damaged() {
+            return Err(Error::InvalidData("reference field lost"));
+        }
         // PicOrderCnt of the current picture (8-1).
         let poc = self.cur.as_ref().map_or(0, |c| c.poc[0].min(c.poc[1]));
         let (refs, refs_l1) = match h.slice_type {
@@ -433,6 +483,12 @@ impl Decoder {
                 }
             }
         } else {
+            // A field frame of another size would stay charged for nothing.
+            let (w, height) = (sps.width_mbs as usize, sps.height_mbs as usize);
+            let stale = |f: &Frame| f.width_mbs != w || 2 * f.height_mbs != height;
+            if self.scratch.as_ref().is_some_and(stale) {
+                self.scratch = None;
+            }
             let (slot, frame) = self.dpb.take_frame(sps.width_mbs, sps.height_mbs)?;
             (slot, frame, None)
         };
@@ -470,9 +526,7 @@ impl Decoder {
             return Ok(());
         };
         if self.tag.is_some() && cur.frame.mbs.iter().any(|m| m.kind == MbKind::NotDecoded) {
-            if cur.second {
-                self.discard_field();
-            }
+            self.abandon(&cur);
             return Err(Error::InvalidData("picture not covered by its slices"));
         }
         cur.frame.zero_undecoded();
@@ -513,22 +567,22 @@ impl Decoder {
         let mut first = FirstField {
             slot: pic.slot,
             parity: pic.parity,
-            frame_num: if mmco5(&pic.marking) {
-                0
-            } else {
-                pic.frame_num
-            },
+            frame_num: second_frame_num(pic.frame_num, &pic.marking),
             size: (woven.width_mbs, woven.height_mbs),
             waiting: None,
         };
         self.scratch = Some(std::mem::replace(&mut pic.frame, woven));
-        if pic.reference {
-            self.dpb.finish_picture(pic, &mut self.out)?;
+        let stored = if pic.reference {
+            self.dpb.finish_picture(pic, &mut self.out)
         } else {
             first.waiting = Some(pic);
-        }
+            Ok(())
+        };
         self.first = Some(first);
-        Ok(())
+        if stored.is_err() {
+            self.discard_field();
+        }
+        stored
     }
 
     /// Weaves the second field `pic` into the frame of the first and hands the pair to the DPB.
@@ -537,6 +591,7 @@ impl Decoder {
             return Err(Error::InvalidData("second field without a first"));
         };
         let parity = pic.parity;
+        let (frame_num, non_ref) = (first.frame_num, first.waiting.is_some());
         let (mut pair, mut field) = match first.waiting {
             // A non-reference pair: C.4.5.2 once, with the order counts of both fields.
             Some(mut pair) => {
@@ -557,7 +612,11 @@ impl Decoder {
         let woven = pair.frame.weave(&mut field, parity, false);
         self.scratch = Some(field);
         let stored = self.dpb.finish_picture(pair, &mut self.out);
-        woven.and(stored)
+        let r = woven.and(stored);
+        if r.is_err() {
+            self.lose_field(parity, frame_num, non_ref);
+        }
+        r
     }
 
     /// Ends the wait for a second field: the frame keeps its one field.
@@ -570,10 +629,12 @@ impl Decoder {
 
     /// The second field failed: the frame is not output. A reference first field stays one.
     fn discard_field(&mut self) {
-        if let Some(first) = self.first.take()
-            && first.waiting.is_none()
-        {
-            self.dpb.cancel_output(first.slot);
+        if let Some(first) = self.first.take() {
+            let non_ref = first.waiting.is_some();
+            self.lose_field(3 - first.parity, first.frame_num, non_ref);
+            if !non_ref {
+                self.dpb.cancel_output(first.slot);
+            }
         }
     }
 }
@@ -1546,22 +1607,122 @@ mod tests {
         let sets = field_sets(2, false);
         let cancel = AtomicBool::new(false);
         let short = Err(Error::InvalidData("picture not covered by its slices"));
-        // The first field is a reference (it stays one) or not.
-        for ref_idc in [2, 0] {
+        let lost = Err(Error::InvalidData("other field of the frame lost"));
+        // The first field is a reference (it stays one) or not; the second does not cover the
+        // frame, or its slice header cannot be read.
+        for (ref_idc, cut) in [(2, false), (0, false), (2, true), (0, true)] {
             let mut dec = mp4(4, &sets);
             let mut push = |nal: Vec<u8>, tag| dec.push(&sample(4, &[nal]), tag, &cancel);
             push(field(false, true, 0, 0, 2, &[10, 10]), 0).unwrap();
             push(field(true, false, 0, 1, 2, &[20, 20]), 1).unwrap();
             push(field(false, false, 1, 4, ref_idc, &[30, 30]), 2).unwrap();
-            // Coverage is checked per field.
-            assert_eq!(push(field(true, false, 1, 5, ref_idc, &[40]), 3), short);
+            if cut {
+                assert!(push(vec![0x41], 3).is_err());
+            } else {
+                // Coverage is checked per field.
+                assert_eq!(push(field(true, false, 1, 5, ref_idc, &[40]), 3), short);
+            }
+            // Sent again, the second field does not become a frame of its own.
+            assert_eq!(push(field(true, false, 1, 5, ref_idc, &[40, 40]), 3), lost);
             let next = if ref_idc == 0 { 1 } else { 2 };
             push(field(false, false, next, 8, 2, &[50, 50]), 4).unwrap();
             push(field(true, false, next, 9, 2, &[60, 60]), 5).unwrap();
             dec.flush().unwrap();
             let got: Vec<_> = pull_all(&mut dec);
-            assert_eq!(got, [(0, 0), (4, 8)], "nal_ref_idc {ref_idc}");
+            assert_eq!(got, [(0, 0), (4, 8)], "nal_ref_idc {ref_idc}, cut {cut}");
         }
+    }
+
+    #[test]
+    fn a_push_cancelled_before_its_first_slice_can_be_sent_again() {
+        let mut dec = mp4(4, &field_sets(1, false));
+        let [top, bottom, ..] = two_pairs();
+        let cancel = AtomicBool::new(false);
+        dec.push(&sample(4, &[top]), 0, &cancel).unwrap();
+        let bottom = sample(4, &[bottom]);
+        let cancelled = dec.push(&bottom, 1, &AtomicBool::new(true));
+        assert_eq!(cancelled, Err(Error::Cancelled));
+        dec.push(&bottom, 1, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_pairs(&mut dec), [(0, 0, [10, 20])]);
+    }
+
+    #[test]
+    fn the_other_field_of_a_lost_first_field_is_refused() {
+        let sets = field_sets(2, false);
+        let cancel = AtomicBool::new(false);
+        let short = Err(Error::InvalidData("picture not covered by its slices"));
+        let lost = Err(Error::InvalidData("other field of the frame lost"));
+        let gap = Err(Error::InvalidData("frame_num gap"));
+        for ref_idc in [2, 0] {
+            let mut dec = mp4(4, &sets);
+            let mut push = |nal: Vec<u8>, tag| dec.push(&sample(4, &[nal]), tag, &cancel);
+            push(field(false, true, 0, 0, 2, &[10, 10]), 0).unwrap();
+            push(field(true, false, 0, 1, 2, &[20, 20]), 1).unwrap();
+            assert_eq!(push(field(false, false, 1, 4, ref_idc, &[30]), 2), short);
+            assert_eq!(push(field(true, false, 1, 5, ref_idc, &[40, 40]), 3), lost);
+            // A lost reference frame is a gap for the next one.
+            if ref_idc != 0 {
+                assert_eq!(push(field(false, false, 2, 8, 2, &[1, 1]), 4), gap);
+            }
+            // Sent again from its first field, the frame decodes.
+            push(field(false, false, 1, 4, ref_idc, &[50, 50]), 5).unwrap();
+            push(field(true, false, 1, 5, ref_idc, &[60, 60]), 6).unwrap();
+            dec.flush().unwrap();
+            let got: Vec<_> = pull_all(&mut dec);
+            assert_eq!(got, [(0, 0), (5, 4)], "nal_ref_idc {ref_idc}");
+        }
+    }
+
+    /// A P frame of two skipped macroblocks in a field coded stream.
+    fn p_frame(frame_num: u32, lsb: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(5); // slice_type: P
+        w.ue(0);
+        w.u(4, frame_num);
+        w.flag(false); // field_pic_flag
+        w.u(6, lsb);
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        w.se(0);
+        w.ue(1);
+        w.ue(2); // mb_skip_run
+        nal_unit(0x41, &w.finish())
+    }
+
+    #[test]
+    fn a_p_picture_after_a_lost_reference_field_is_refused() {
+        let mut dec = mp4(4, &field_sets(1, false));
+        let cancel = AtomicBool::new(false);
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame()).unwrap();
+        push(field(false, false, 1, 4, 2, &[10])).unwrap();
+        let refused = Err(Error::Unsupported("interlace"));
+        assert_eq!(push(p_field(true, 1, 5)), refused);
+        let lost = Err(Error::InvalidData("reference field lost"));
+        assert_eq!(push(p_frame(2, 8)), lost);
+    }
+
+    #[test]
+    fn a_size_change_to_frames_frees_the_field_scratch() {
+        // The bytes booked after an IDR frame of 3x1 macroblocks has been taken.
+        let frames = |dec: &mut Api| {
+            let mut nals = param_sets_for(66, (3, 1), false).to_vec();
+            nals.push(idr_mbs(2, 3));
+            assert!(push_all(dec, &nals).iter().all(|r| r.is_ok()));
+            dec.flush().unwrap();
+            drain(dec);
+            dec.inner.ledger.used()
+        };
+        let want = frames(&mut api());
+        let mut dec = api();
+        let [top, bottom, ..] = two_pairs();
+        let mut nals = field_sets(1, false).to_vec();
+        nals.extend([top, bottom]);
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        assert_eq!(frames(&mut dec), want);
     }
 
     #[test]

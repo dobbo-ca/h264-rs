@@ -9,6 +9,15 @@ copied to the missing row beside it, and the frame's POC is that of the field. T
 missing first field and a missing second field. A second field that fails to decode is not the
 same: its frame is not output, and the first field stays a reference.
 
+In a push, a lost field is not hidden as an unpaired one:
+
+- A push that fails also drops the open first field (not one cancelled before its first slice,
+  which can be sent again).
+- The other field of a failed one, and a failed second field sent again, are refused until
+  another picture starts. Sending the pair again from its first field works.
+- P and B pictures are refused while the first field of a frame that lost its second is still a
+  reference: a frame reference list would skip that frame.
+
 ## Why
 
 C.4 outputs a non-paired field like a frame, but does not say what the missing rows hold. Copying
@@ -26,4 +35,4 @@ compare with; we keep the frame, because C.4 outputs it and dropping it loses a 
 No conformance stream has an unpaired field. `tests/parity/run.sh` makes two from `FI1_Sony_E`
 (the second field of the second pair and the first field of the fifth removed). We must give 17
 frames, as Annex B and as MP4 samples, and those without the second and fifth must equal ffmpeg's
-15. A unit test in `decoder.rs` checks the copied rows.
+15. Unit tests in `decoder.rs` check the copied rows and the refusals after a lost field.

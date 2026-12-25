@@ -396,7 +396,10 @@ impl Decoder {
     /// next picture. The pair gives one [`Picture`], with the tag of the call that held its
     /// first field; the tag of a call that held only the second field never comes back. A field
     /// that the next picture does not complete (or [`Decoder::flush`] ends) is output alone,
-    /// its rows repeated. When the second field fails, its frame is not output.
+    /// its rows repeated. When the second field fails, its frame is not output, and P and B
+    /// pictures are [`Error::InvalidData`] while its first field is still a reference. The other
+    /// field of a failed one (and a failed second field sent again) is [`Error::InvalidData`]
+    /// until another picture starts; a field whose slice header was never read is not known.
     ///
     /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
     /// such a picture (a field on its own, of a pair) is [`Error::InvalidData`] (so is a picture
