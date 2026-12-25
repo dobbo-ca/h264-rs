@@ -37,8 +37,8 @@ pub(crate) enum Block {
     ChromaDc(usize),
     /// ChromaACLevel[iCbCr][chroma4x4BlkIdx]: ctxBlockCat 4, 15 coefficients.
     ChromaAc(usize, usize),
-    /// LumaLevel8x8[luma8x8BlkIdx] (transform_size_8x8_flag 1, frame macroblock): ctxBlockCat
-    /// 5, 64 coefficients in 8x8 zig-zag scan order, no coded_block_flag in 4:2:0 (7.3.5.3.3).
+    /// LumaLevel8x8[luma8x8BlkIdx] (transform_size_8x8_flag 1): ctxBlockCat 5, 64
+    /// coefficients in 8x8 scan order, no coded_block_flag in 4:2:0 (7.3.5.3.3).
     Luma8x8(usize),
 }
 
@@ -636,6 +636,14 @@ const SIG8: [u8; 63] = [
     13, 11, 14, 10, 12,
 ];
 
+/// Table 9-43, ctxIdxInc of significant_coeff_flag by levelListIdx 0..=62, field coded
+/// macroblocks (ctxBlockCat 5).
+const SIG8_FIELD: [u8; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8,
+    11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 14, 14, 14, 14, 14,
+];
+
 /// Table 9-43, ctxIdxInc of last_significant_coeff_flag by levelListIdx 0..=62 (ctxBlockCat 5).
 const LAST8: [u8; 63] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -649,10 +657,9 @@ const LAST8: [u8; 63] = [
 /// unavailable neighbour counts 1 for an intra and 0 for an inter macroblock);
 /// significant_coeff_flag, last_significant_coeff_flag and coeff_abs_level_minus1 by 9.3.3.1.3,
 /// coeff_sign_flag bypass. `Luma8x8` has no coded_block_flag and takes the ctxIdxInc of the
-/// first two from Table 9-43. With `c.field` the two flags of the other blocks have the contexts
-/// of field coded blocks (Table 9-34); `Luma8x8` is for frame coded blocks only. `coeff` shorter
-/// than maxNumCoeff, or a level magnitude above 2^16 (bounded Exp-Golomb suffix), is
-/// InvalidData.
+/// first two from Table 9-43. With `c.field` the two flags have the contexts of field coded blocks
+/// (Table 9-34), and `Luma8x8` takes the field column of Table 9-43. `coeff` shorter than
+/// maxNumCoeff, or a level magnitude above 2^16 (bounded Exp-Golomb suffix), is InvalidData.
 pub(crate) fn residual_block(
     c: &mut Cabac<'_>,
     nb: Nb<'_>,
@@ -678,14 +685,15 @@ pub(crate) fn residual_block(
         // ctxBlockCat 5 has its own ctxIdxOffsets (below) and no offset per category.
         Block::Luma8x8(_) => (0, 0, 0),
     };
-    // ctxBlockCat 5: no coded_block_flag in 4:2:0; significant_coeff_flag 402,
-    // last_significant_coeff_flag 417, coeff_abs_level_minus1 426 (Table 9-34).
+    // ctxBlockCat 5: no coded_block_flag in 4:2:0; significant_coeff_flag 402 (field coded 436),
+    // last_significant_coeff_flag 417 (451), coeff_abs_level_minus1 426 (Table 9-34).
     let cat5 = matches!(blk, Block::Luma8x8(_));
     if !cat5 && !c.decision(85 + cbf_off + cbf_inc(nb, cur, blk))? {
         return Ok(0);
     }
     let (sig_base, last_base, abs_base) = if cat5 {
-        (402, 417, 426)
+        let (sig, last) = if c.field { (436, 451) } else { (402, 417) };
+        (sig, last, 426)
     } else {
         let (sig, last) = if c.field { (277, 338) } else { (105, 166) };
         (sig + sig_off, last + sig_off, 227 + abs_off)
@@ -693,10 +701,11 @@ pub(crate) fn residual_block(
     let chroma_dc = matches!(blk, Block::ChromaDc(_));
     let mut sig = [false; 64];
     let mut end = n - 1;
+    let sig8 = if c.field { &SIG8_FIELD } else { &SIG8 };
     for (i, s) in sig.iter_mut().enumerate().take(n - 1) {
         let table = |t: &[u8; 63]| usize::from(t.get(i).copied().unwrap_or(0));
         let (inc, last_inc) = match blk {
-            Block::Luma8x8(_) => (table(&SIG8), table(&LAST8)),
+            Block::Luma8x8(_) => (table(sig8), table(&LAST8)),
             Block::ChromaDc(_) => (i.min(2), i.min(2)),
             _ => (i, i),
         };
@@ -1252,7 +1261,9 @@ mod tests {
         for (i, &l) in lv.iter().enumerate().take(n - 1) {
             let inc = if cdc { i.min(2) } else { i };
             let (sig_ctx, last_ctx) = if cat5 {
-                (402 + usize::from(SIG8[i]), 417 + usize::from(LAST8[i]))
+                let (sig, last) = if field { (436, 451) } else { (402, 417) };
+                let sig8 = if field { &SIG8_FIELD } else { &SIG8 };
+                (sig + usize::from(sig8[i]), last + usize::from(LAST8[i]))
             } else {
                 let (sig, last) = if field { (277, 338) } else { (105, 166) };
                 (sig + sig_off + inc, last + sig_off + inc)
@@ -1291,9 +1302,13 @@ mod tests {
     }
 
     #[test]
-    fn table_9_43_frame_and_last_columns() {
+    fn table_9_43_columns() {
         let sum = |t: &[u8; 63]| t.iter().map(|&v| u32::from(v)).sum::<u32>();
         assert_eq!((sum(&SIG8), sum(&LAST8)), (471, 199));
+        assert_eq!(sum(&SIG8_FIELD), 554);
+        for (i, sig) in [(5, 3), (14, 4), (31, 11), (32, 9), (45, 13), (62, 14)] {
+            assert_eq!(SIG8_FIELD[i], sig, "levelListIdx {i}");
+        }
         for (i, sig, last) in [
             (0, 0, 0),
             (1, 1, 1),
@@ -1364,10 +1379,6 @@ mod tests {
         ];
         let cur = mb(MbKind::Inter);
         for (blk, field) in blocks.iter().flat_map(|&b| [(b, false), (b, true)]) {
-            // No field coded 8x8 block yet.
-            if field && matches!(blk, Block::Luma8x8(_)) {
-                continue;
-            }
             let n = blk.max_num_coeff();
             let mut cases: Vec<Vec<i32>> = vec![vec![0; n]];
             // Without a coded_block_flag an 8x8 block cannot be all zero.

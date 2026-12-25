@@ -382,7 +382,7 @@ struct Mb {
     t8: bool,
     chroma_mode: u8,
     cbp_c: u8,
-    /// A field macroblock: its coefficient levels are in field scan order (Table 8-13).
+    /// A field macroblock: its coefficient levels are in field scan order (Tables 8-13, 8-14).
     field: bool,
 }
 
@@ -393,7 +393,7 @@ struct Residual {
     luma_dc: [i32; 16],
     /// By luma4x4BlkIdx; for Intra_16x16 the AC levels sit at 1..16.
     luma: [[i32; 16]; 16],
-    /// By luma8x8BlkIdx, in 8x8 zig-zag scan order; used with transform_size_8x8_flag.
+    /// By luma8x8BlkIdx, in 8x8 scan order; used with transform_size_8x8_flag.
     luma8: [[i32; 64]; 4],
     chroma_dc: [[i32; 4]; 2],
     /// By component then chroma4x4BlkIdx, AC levels at 1..16.
@@ -1357,11 +1357,11 @@ fn add_block8(
     plane: &mut [u8],
     stride: usize,
     (x, y): (usize, usize),
-    lv: &[i32; 64],
+    (lv, field): (&[i32; 64], bool),
     qp: u8,
     ls: &ListScale8,
 ) {
-    let d = transform::dequant_8x8(lv, qp, ls);
+    let d = transform::dequant_8x8(lv, qp, ls, field);
     transform::idct8_add(plane, stride, x, y, &d);
 }
 
@@ -1386,7 +1386,7 @@ fn reconstruct(
         Luma::Inter if m.t8 => {
             for (b8, lv) in res.luma8.iter().enumerate() {
                 if coded8(b8) {
-                    add_block8(py, sy, at8(b8), lv, m.qp, &scale8[1]);
+                    add_block8(py, sy, at8(b8), (lv, m.field), m.qp, &scale8[1]);
                 }
             }
         }
@@ -1396,7 +1396,7 @@ fn reconstruct(
                 let mode = modes.get(4 * b8).copied().unwrap_or(2);
                 intra::pred_8x8(py, sy, m.x, m.y, b8, mode, m.nb)?;
                 if coded8(b8) {
-                    add_block8(py, sy, at8(b8), lv, m.qp, &scale8[0]);
+                    add_block8(py, sy, at8(b8), (lv, m.field), m.qp, &scale8[0]);
                 }
             }
         }

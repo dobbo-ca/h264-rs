@@ -19,7 +19,7 @@ use crate::frame::{Frame, MbKind};
 use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
 use crate::poc::PocState;
-use crate::ps::{self, ParamSets, Pps, Sps};
+use crate::ps::{self, ParamSets, Sps};
 use crate::sei::{self, Sei};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
@@ -65,15 +65,9 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures with 8x8
-/// transforms.
-fn supported(h: &SliceHeader, sps: &Sps, pps: &Pps) -> Result<()> {
-    let ok = if h.field_pic {
-        !pps.transform_8x8_mode
-    } else {
-        !sps.mb_adaptive_frame_field
-    };
-    if ok {
+/// What is not decoded yet (docs/interlace.md): MBAFF frames.
+fn supported(h: &SliceHeader, sps: &Sps) -> Result<()> {
+    if h.field_pic || !sps.mb_adaptive_frame_field {
         Ok(())
     } else {
         Err(Error::Unsupported("interlace"))
@@ -440,7 +434,7 @@ impl Decoder {
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
         // Before the count: every slice of a refused picture comes here.
-        supported(h, sps, pps)?;
+        supported(h, sps)?;
         // A field pair counts once.
         if !second {
             self.count = self.count.saturating_add(1);
