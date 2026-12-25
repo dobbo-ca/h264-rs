@@ -66,10 +66,10 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
 }
 
 /// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures other than I
-/// slices with CAVLC and 4x4 transforms.
+/// and P slices with CAVLC and 4x4 transforms.
 fn supported(h: &SliceHeader, sps: &Sps, pps: &Pps) -> Result<()> {
     let ok = if h.field_pic {
-        h.slice_type == SliceType::I && !pps.cabac && !pps.transform_8x8_mode
+        h.slice_type != SliceType::B && !pps.cabac && !pps.transform_8x8_mode
     } else {
         !sps.mb_adaptive_frame_field
     };
@@ -382,9 +382,10 @@ impl Decoder {
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
-        // Every slice: a later one of a field picture may be a P slice.
+        // Every slice: a later one of a field picture may be a B slice.
         supported(&h, sps, pps)?;
-        // A frame that lost its second field is no reference frame, so lists would skip it.
+        // A frame that lost its second field is no reference frame, so frame lists would skip it,
+        // and field lists would miss the lost field.
         if self.tag.is_some() && h.slice_type != SliceType::I && self.dpb.is_damaged() {
             return Err(Error::InvalidData("reference field lost"));
         }
@@ -459,6 +460,10 @@ impl Decoder {
         // be missing without an error (the leading B pictures of an open GOP).
         if self.tag.is_some() && !h.idr && !self.dpb.has_idr() {
             return Err(Error::Unsupported("first picture is not IDR"));
+        }
+        // A reference frame that lost its second field, sent again (docs/decisions/0004).
+        if self.tag.is_some() && !second && !h.idr && nal_ref_idc != 0 {
+            self.dpb.forget_damaged(h.frame_num, sps.log2_max_frame_num);
         }
         if !h.idr {
             let (lg, n) = (sps.log2_max_frame_num, sps.max_num_ref_frames);
@@ -1699,10 +1704,129 @@ mod tests {
         let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
         push(idr_frame()).unwrap();
         push(field(false, false, 1, 4, 2, &[10])).unwrap();
-        let refused = Err(Error::Unsupported("interlace"));
-        assert_eq!(push(p_field(true, 1, 5)), refused);
+        // The second field cannot be read.
+        assert!(push(vec![0x41]).is_err());
         let lost = Err(Error::InvalidData("reference field lost"));
         assert_eq!(push(p_frame(2, 8)), lost);
+        assert_eq!(push(p_field(false, 2, 8)), lost);
+    }
+
+    #[test]
+    fn a_pair_sent_again_replaces_what_is_left_of_it() {
+        let sets = field_sets(1, false);
+        let cancel = AtomicBool::new(false);
+        let top = || field(false, false, 1, 4, 2, &[50]);
+        let mut dec = mp4(4, &sets);
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame()).unwrap();
+        push(top()).unwrap();
+        assert!(push(vec![0x41]).is_err());
+        push(top()).unwrap();
+        push(p_field(true, 1, 5)).unwrap();
+        dec.flush().unwrap();
+        // The P field takes the bottom field of the IDR frame.
+        let want = [(0, 0, [128, 128]), (0, 4, [50, 128])];
+        assert_eq!(pull_pairs(&mut dec), want);
+        // Sent again, the frame fails at its first field: it is a lost picture.
+        let mut dec = mp4(4, &sets);
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame()).unwrap();
+        push(top()).unwrap();
+        assert!(push(vec![0x41]).is_err());
+        assert!(push(field(false, false, 1, 4, 2, &[])).is_err());
+        let gap = Err(Error::InvalidData("frame_num gap"));
+        assert_eq!(push(p_frame(2, 8)), gap);
+    }
+
+    #[test]
+    fn a_p_field_predicts_from_the_fields_of_its_list() {
+        let mut dec = mp4(4, &field_sets(1, false));
+        let cancel = AtomicBool::new(false);
+        let fields = [
+            field(false, true, 0, 0, 2, &[10]),
+            // The only reference is the first field of the frame.
+            p_field(true, 0, 1),
+            field(false, false, 1, 4, 2, &[30]),
+            field(true, false, 1, 5, 2, &[40]),
+            // The field of the same parity comes first.
+            p_field(false, 2, 8),
+            p_field(true, 2, 9),
+        ];
+        for (tag, f) in (0..).zip(&fields) {
+            let data = sample(4, std::slice::from_ref(f));
+            dec.push(&data, tag, &cancel).unwrap();
+        }
+        dec.flush().unwrap();
+        let want = [(0, 0, [10, 10]), (2, 4, [30, 40]), (4, 8, [30, 40])];
+        assert_eq!(pull_pairs(&mut dec), want);
+    }
+
+    /// A P field of frame_num 1 with explicit weights and one P_L0_16x16 macroblock of
+    /// ref_idx_l0 1 (of 2), without a vector difference or residual. The weights of index 1
+    /// over 32: luma 16 + 5, Cb 8 - 2, Cr 24 + 3.
+    fn weighted_p_field(bottom: bool, lsb: u32) -> Vec<u8> {
+        let mut w = field_header(5, bottom, false, 1, lsb);
+        w.flag(true); // num_ref_idx_active_override_flag
+        w.ue(1);
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.ue(5); // luma_log2_weight_denom
+        w.ue(5); // chroma_log2_weight_denom
+        w.flag(true); // index 0: luma 64, default chroma
+        w.se(64);
+        w.se(0);
+        w.flag(false);
+        w.flag(true); // index 1
+        w.se(16);
+        w.se(5);
+        w.flag(true);
+        w.se(8);
+        w.se(-2);
+        w.se(24);
+        w.se(3);
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        w.se(0);
+        w.ue(1);
+        w.ue(0); // mb_skip_run
+        w.ue(0); // mb_type P_L0_16x16
+        w.flag(false); // ref_idx_l0 1
+        w.se(0);
+        w.se(0);
+        w.ue(0); // coded_block_pattern 0 (Inter)
+        nal_unit(0x41, &w.finish())
+    }
+
+    #[test]
+    fn explicit_weights_in_fields_go_by_the_index_in_the_field_list() {
+        let [sps, _] = field_sets(1, false);
+        let [_, pps] = param_sets(true);
+        let mut dec = mp4(4, &[sps, pps]);
+        let cancel = AtomicBool::new(false);
+        for nal in [
+            field(false, true, 0, 0, 2, &[100]),
+            field(true, false, 0, 1, 2, &[200]),
+            // Index 1 is the bottom field of the IDR frame: ((200 * 16 + 16) >> 5) + 5.
+            weighted_p_field(false, 4),
+            // Index 1 is the first field of this frame: ((105 * 16 + 16) >> 5) + 5, and from
+            // its chroma 48 and 153.
+            weighted_p_field(true, 5),
+        ] {
+            dec.push(&sample(4, &[nal]), 0, &cancel).unwrap();
+        }
+        dec.flush().unwrap();
+        // [top, bottom] of Y, Cb and Cr.
+        let want = [
+            [[100, 200], [100, 200], [100, 200]],
+            [[105, 58], [48, 10], [153, 118]],
+        ];
+        for planes in want {
+            let (_, p) = dec.pull().unwrap();
+            for (plane, pair) in p.planes.iter().zip(planes) {
+                for (y, row) in plane.data.chunks(plane.width as usize).enumerate() {
+                    assert!(row.iter().all(|&s| s == pair[y % 2]), "row {y}: {row:?}");
+                }
+            }
+        }
+        assert!(dec.pull().is_none());
     }
 
     #[test]
@@ -1755,17 +1879,30 @@ mod tests {
         assert_eq!(pull_sei(&mut dec), want);
     }
 
+    /// The header of a B field slice, without slice_data().
+    fn b_field(bottom: bool, frame_num: u32, lsb: u32) -> Vec<u8> {
+        let mut w = field_header(6, bottom, false, frame_num, lsb);
+        w.flag(true); // direct_spatial_mv_pred_flag
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.flag(false); // ref_pic_list_modification_flag_l1
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        w.se(0);
+        w.ue(1);
+        nal_unit(0x41, &w.finish())
+    }
+
     #[test]
-    fn p_fields_and_mbaff_frames_are_unsupported() {
+    fn b_fields_and_mbaff_frames_are_unsupported() {
         let refused = Err(Error::Unsupported("interlace"));
-        // A frame of a stream that may hold fields decodes; a P field is refused, and as a
+        // A frame of a stream that may hold fields decodes; a B field is refused, and as a
         // second field it takes the frame with it.
         let mut nals = field_sets(1, false).to_vec();
         nals.extend([
             idr_frame(),
-            p_field(false, 1, 2),
+            b_field(false, 1, 2),
             field(false, false, 1, 4, 2, &[10]),
-            p_field(true, 1, 5),
+            b_field(true, 1, 5),
         ]);
         let mut dec = api();
         let r = push_all(&mut dec, &nals);

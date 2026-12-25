@@ -17,6 +17,10 @@ use std::array::from_fn;
 /// 6-tap filter.
 const WINDOW: usize = 21 * 21;
 
+/// The parities [`predict_bi`] takes for frames.
+#[cfg(test)]
+const FRAMES: (u8, [u8; 2]) = (0, [0; 2]);
+
 /// One plane of the reference picture; reads outside it are clamped (8-239, 8-240, 8-262 to
 /// 8-269). `w` and `h` are at least 1.
 struct Ref<'a> {
@@ -192,7 +196,8 @@ fn chroma<const W: usize>(buf: &mut [u8; 256], win: Win<'_>, bh: usize, (fx, fy)
 /// (8.4.1.4, frames).
 ///
 /// Reference reads: luma xInt = Clip3(0, 16 * src.width_mbs - 1, ..), yInt with
-/// 16 * src.height_mbs; chroma with 8 * width_mbs, 8 * height_mbs. No read is ever outside
+/// 16 * src.height_mbs; chroma with 8 * width_mbs, 8 * height_mbs (a field of `src` has half the
+/// height). No read is ever outside
 /// `src`, whatever `mv` is (i32 arithmetic: |mv| <= 32768, picture <= 16384 samples). Writes
 /// outside `dst` are skipped. Nothing fails, so there is no Result.
 #[cfg(test)]
@@ -203,12 +208,13 @@ pub(crate) fn predict(
     (w, h): (usize, usize),
     mv: [i16; 2],
 ) {
-    predict_bi(dst, (x, y), (w, h), [Some((src, mv)), None], None);
+    predict_bi(dst, (x, y), (w, h), [Some((src, mv)), None], None, FRAMES);
 }
 
 /// Interpolates component `c` of the partition at `(px, py)` of size `(bw, bh)` (component
-/// samples) from `src` displaced by `mv` into `buf`, row stride `bw`. False when `src` has no
-/// samples of that component.
+/// samples) from `src` displaced by `mv` into `buf`, row stride `bw`. `field` is the parity of
+/// the field of `src` to read (1 top, 2 bottom) and `current` that of the field being predicted,
+/// both 0 in a frame. False when `src` has no samples of that component.
 fn interpolate(
     buf: &mut [u8; 256],
     src: &Frame,
@@ -216,6 +222,7 @@ fn interpolate(
     (px, py): (usize, usize),
     (bw, bh): (usize, usize),
     mv: [i16; 2],
+    [field, current]: [u8; 2],
 ) -> bool {
     if src.width_mbs == 0 || src.height_mbs == 0 {
         return false;
@@ -224,13 +231,24 @@ fn interpolate(
         return false;
     };
     let sub = if c == 0 { 1 } else { 2 };
-    let r = Ref {
+    let mut r = Ref {
         data,
         stride,
         w: (16 * src.width_mbs / sub) as i32,
         h: (16 * src.height_mbs / sub) as i32,
     };
-    let [mvx, mvy] = mv.map(i32::from);
+    let [mvx, mut mvy] = mv.map(i32::from);
+    // A field is every other row of its frame (8.4.2.1), and between fields of opposite parity
+    // the chroma vector moves by a quarter of a chroma row (Table 8-10).
+    if field != 0 {
+        let first = if field == 2 { stride } else { 0 };
+        r.data = data.get(first..).unwrap_or_default();
+        r.stride = 2 * stride;
+        r.h /= 2;
+        if c > 0 {
+            mvy += 2 * (i32::from(current) - i32::from(field));
+        }
+    }
     // Bits of the vector below a whole sample; samples the filter reads besides the block,
     // and how many of them lie before it.
     let (shift, extra, lead) = if c == 0 { (2, 5, 2) } else { (3, 1, 0) };
@@ -296,6 +314,8 @@ fn combine(p: [Option<i32>; 2], wt: Option<(u32, [i32; 2], [i32; 2])>) -> i32 {
 /// - `wt` Some: weighted prediction (8.4.2.3.2) per component with its logWD, w and o: list 0
 ///   only 8-274, list 1 only 8-275, both 8-276; Clip1 to 0..=255. i32 arithmetic (|w| <= 128,
 ///   logWD <= 7: no overflow).
+/// - `parity` is that of the field `dst` (1 top, 2 bottom) and of the field of each reference
+///   frame to predict from; all 0 for frames.
 ///
 /// Never panics: both `refs` None writes nothing; writes outside `dst` are skipped.
 pub(crate) fn predict_bi(
@@ -304,6 +324,7 @@ pub(crate) fn predict_bi(
     (w, h): (usize, usize),
     refs: [Option<(&Frame, [i16; 2])>; 2],
     wt: Option<&Weights>,
+    (current, fields): (u8, [u8; 2]),
 ) {
     if refs.iter().all(Option::is_none) {
         return;
@@ -315,9 +336,10 @@ pub(crate) fn predict_bi(
         let (px, py) = (x / sub, y / sub);
         let mut bufs = [[0u8; 256]; 2];
         let mut have = [false; 2];
-        for ((buf, have), r) in bufs.iter_mut().zip(&mut have).zip(refs) {
+        for (((buf, have), r), field) in bufs.iter_mut().zip(&mut have).zip(refs).zip(fields) {
             if let Some((src, mv)) = r {
-                *have = interpolate(buf, src, c, (px, py), (bw, bh), mv);
+                let parity = [field, current];
+                *have = interpolate(buf, src, c, (px, py), (bw, bh), mv, parity);
             }
         }
         let wp = wt.map(|t| {
@@ -507,7 +529,7 @@ mod tests {
     /// Predicts the 8x8 partition at (8, 8) and returns luma (9, 9) and Cb (5, 5).
     fn run(refs: [Option<(&Frame, [i16; 2])>; 2], w: Option<&Weights>) -> [u8; 2] {
         let mut dst = flat(9);
-        predict_bi(&mut dst, (8, 8), (8, 8), refs, w);
+        predict_bi(&mut dst, (8, 8), (8, 8), refs, w, FRAMES);
         [px(&dst, 0, 9, 9), px(&dst, 1, 5, 5)]
     }
 
@@ -531,7 +553,7 @@ mod tests {
         let mut d1 = flat(0);
         predict(&mut d0, &src, (16, 0), (16, 16), [-5, 6]);
         let refs = [None, Some((&src, [-5, 6]))];
-        predict_bi(&mut d1, (16, 0), (16, 16), refs, None);
+        predict_bi(&mut d1, (16, 0), (16, 16), refs, None, FRAMES);
         assert_eq!(d0.planes, d1.planes);
     }
 
@@ -539,7 +561,7 @@ mod tests {
     fn only_the_partition_is_written_and_no_reference_writes_nothing() {
         let a = flat(40);
         let mut dst = flat(9);
-        predict_bi(&mut dst, (8, 8), (8, 8), [Some((&a, [0, 0])), None], None);
+        predict_bi(&mut dst, (8, 8), (8, 8), [Some((&a, [0, 0])), None], None, FRAMES);
         assert_eq!([px(&dst, 0, 8, 8), px(&dst, 0, 15, 15)], [40, 40]);
         assert_eq!(
             [px(&dst, 0, 7, 8), px(&dst, 0, 8, 16), px(&dst, 1, 4, 3)],
@@ -548,7 +570,7 @@ mod tests {
         assert_eq!(px(&dst, 1, 4, 4), 40);
         let before = dst.planes.clone();
         let w = wt(5, [32, 32], [0; 2]);
-        predict_bi(&mut dst, (0, 0), (16, 16), [None, None], Some(&w));
+        predict_bi(&mut dst, (0, 0), (16, 16), [None, None], Some(&w), FRAMES);
         assert_eq!(dst.planes, before);
     }
 
@@ -745,10 +767,54 @@ mod tests {
                             let sub = if c == 0 { 1 } else { 2 };
                             let (at, size) = ((16 / sub, 16 / sub), (w / sub, h / sub));
                             let mut got = [0; 256];
-                            assert!(interpolate(&mut got, src, c, at, size, mv));
+                            assert!(interpolate(&mut got, src, c, at, size, mv, [0; 2]));
                             let want = expected(src, c, at, size, mv);
                             assert_eq!(got, want, "c {c} size {size:?} mv {mv:?}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_reference_reads_its_rows_and_shifts_chroma_by_parity() {
+        let src = noise(3, false);
+        let l = Arc::new(Ledger::default());
+        l.reset(1 << 20).unwrap();
+        for parity in [1u8, 2] {
+            // The field as a frame of its own.
+            let mut field = Frame::new(4, 2, &l).unwrap();
+            for c in 0..3 {
+                let stride = src.stride[c];
+                let rows = src.planes[c].chunks(stride).skip(usize::from(parity - 1));
+                let to = field.planes[c].chunks_mut(stride);
+                for (to, from) in to.zip(rows.step_by(2)) {
+                    to.copy_from_slice(from);
+                }
+            }
+            for current in [1u8, 2] {
+                // Table 8-10, by the parity of the reference and of the current field.
+                let shift = match (parity, current) {
+                    (1, 2) => 2,
+                    (2, 1) => -2,
+                    _ => 0,
+                };
+                for [mvx, mvy] in [[0, 0], [5, -3], [-400, 400], [13, 22], [0, 2]] {
+                    for c in 0..3 {
+                        let (at, size) = if c == 0 {
+                            ((16, 0), (16, 16))
+                        } else {
+                            ((8, 0), (8, 8))
+                        };
+                        let dy = if c == 0 { 0 } else { shift };
+                        let (mut got, mut want) = ([0; 256], [0; 256]);
+                        let mv = [mvx, mvy];
+                        let fields = [parity, current];
+                        assert!(interpolate(&mut got, &src, c, at, size, mv, fields));
+                        let mv = [mvx, mvy + dy];
+                        assert!(interpolate(&mut want, &field, c, at, size, mv, [0; 2]));
+                        assert_eq!(got, want, "c {c} fields {fields:?} mv {mv:?}");
                     }
                 }
             }
@@ -921,7 +987,7 @@ mod tests {
                 for t in &weights {
                     let mut got = noise(5, false);
                     let mut want = noise(5, false);
-                    predict_bi(&mut got, (x, y), (w, h), refs, t.as_ref());
+                    predict_bi(&mut got, (x, y), (w, h), refs, t.as_ref(), FRAMES);
                     for (c, p) in samples.iter().enumerate() {
                         let sub = if c == 0 { 1 } else { 2 };
                         let (bw, stride) = (w / sub, want.stride[c]);

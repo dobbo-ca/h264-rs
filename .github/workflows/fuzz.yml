@@ -51,23 +51,26 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-v1
-      # Seeds: the bitstreams of the m1a conformance streams, and FI1_Sony_E (field pictures, i1a).
+      # Seeds: the bitstreams of the m1a conformance streams, FI1_Sony_E (I fields, i1a) and MR6_BT_B
+      # (P fields, i1b; small pictures, so a cut seed still holds many of them).
       - id: seeds
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz-seeds
-          key: fuzz-seeds-i1a-${{ hashFiles('tests/parity/corpus.toml') }}
+          key: fuzz-seeds-i1b-${{ hashFiles('tests/parity/corpus.toml') }}
       - if: steps.seeds.outputs.cache-hit != 'true'
         name: Fetch the seed streams
         run: |
           sh tests/parity/fetch.sh fuzz-data "m1a i1a"
           mkdir -p fuzz-seeds
           find fuzz-data/x -type f \( -name '*.264' -o -name '*.jsv' \) -exec cp {} fuzz-seeds/ \;
+          sh tests/parity/fetch.sh fuzz-data i1b
+          cp fuzz-data/x/MR6_BT_B/MR6_BT_B.h264 fuzz-seeds/
       - if: steps.seeds.outputs.cache-hit != 'true' && !inputs.ref && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz-seeds
-          key: fuzz-seeds-i1a-${{ hashFiles('tests/parity/corpus.toml') }}
+          key: fuzz-seeds-i1b-${{ hashFiles('tests/parity/corpus.toml') }}
       - name: Fuzz
         run: |
           seeds=fuzz-seeds

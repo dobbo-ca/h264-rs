@@ -371,6 +371,23 @@ impl Dpb {
         self.entries.retain(|e| e.output || e.is_reference());
     }
 
+    /// The damaged frame of `frame_num`, the last reference frame, is sent again: what is left
+    /// of it goes and PrevRefFrameNum steps back, as if it had never come. Should it fail again,
+    /// the next frame_num is a gap.
+    pub(crate) fn forget_damaged(&mut self, frame_num: u32, log2_max_frame_num: u32) {
+        if frame_num != self.prev_ref_frame_num {
+            return;
+        }
+        let len = self.entries.len();
+        self.entries
+            .retain(|e| !(e.damaged && e.frame_num == frame_num));
+        if self.entries.len() < len {
+            let max = max_frame_num(log2_max_frame_num);
+            let prev = (i64::from(frame_num) + max - 1) % max;
+            self.prev_ref_frame_num = u32::try_from(prev).unwrap_or(0);
+        }
+    }
+
     /// Whether a damaged frame is still used for reference.
     pub(crate) fn is_damaged(&self) -> bool {
         self.entries.iter().any(|e| e.damaged && e.is_reference())
