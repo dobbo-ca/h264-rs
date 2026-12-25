@@ -191,7 +191,8 @@ enum VertMvScale {
 /// mvCol, refIdxCol and the `RefPic::id` of refPicCol (8.4.1.2.1, 10114) for 4x4 block `blk`
 /// of the co-located macroblock `col`: intra (or not decoded, or outside the picture) gives a
 /// zero vector and refIdxCol -1; otherwise list 0 when its refIdx is >= 0, else list 1.
-fn col_block(col: Option<&MbInfo>, blk: usize) -> ([i16; 2], i8, u8) {
+#[inline(always)]
+fn col_block((col, blk): (Option<&MbInfo>, usize)) -> ([i16; 2], i8, u8) {
     let Some(m) = col.filter(|m| m.kind == MbKind::Inter) else {
         return ([0, 0], -1, 0);
     };
@@ -206,6 +207,25 @@ fn col_block(col: Option<&MbInfo>, blk: usize) -> ([i16; 2], i8, u8) {
         ref_idx,
         m.ref_id_lx(list).get(q).copied().unwrap_or(0),
     )
+}
+
+/// colPic's macroblock and block for block `blk` of the macroblock at `(mb_x, mb_y)` when
+/// vertMvScale is not One_To_One: mbAddrCol and yM by Table 8-8. Out of line, so that the
+/// progressive path of [`direct`] stays small enough to be inlined.
+#[inline(never)]
+fn col_scaled(
+    pic: &Frame,
+    (mb_x, mb_y): (usize, usize),
+    half: usize,
+    scale: VertMvScale,
+    blk: usize,
+) -> (Option<&MbInfo>, usize) {
+    let (x, y) = BLK_XY.get(blk).copied().unwrap_or_default();
+    let (row, blk) = match scale {
+        VertMvScale::FrmToFld => (2 * mb_y + y / 8, blk_at(x, 2 * y % 16)),
+        _ => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
+    };
+    (pic.mb(mb_x, row + half), blk)
 }
 
 /// MinPositive (8-187).
@@ -261,22 +281,17 @@ pub(crate) fn direct(
     // The co-located macroblock when vertMvScale is One_To_One: looked up once, this is the
     // progressive path.
     let same = pic1.frame.mb(mb_x, mb_y + half);
-    // The co-located block of subMbPartIdx i (8.4.1.2.1): mbAddrCol and yM by Table 8-8.
+    // Where the co-located block of subMbPartIdx i is (8.4.1.2.1), as [`col_block`] takes it.
     let col = |i: usize| {
         let blk = if s.direct_8x8_inference {
             5 * q
         } else {
             4 * q + i
         };
-        if let VertMvScale::OneToOne = scale {
-            return col_block(same, blk);
+        match scale {
+            VertMvScale::OneToOne => (same, blk),
+            _ => col_scaled(pic1.frame, (mb_x, mb_y), half, scale, blk),
         }
-        let (x, y) = BLK_XY.get(blk).copied().unwrap_or_default();
-        let (row, blk) = match scale {
-            VertMvScale::FrmToFld => (2 * mb_y + y / 8, blk_at(x, 2 * y % 16)),
-            _ => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
-        };
-        col_block(pic1.frame.mb(mb_x, row + half), blk)
     };
     let mut out = Direct {
         ref_idx: [0, 0],
@@ -306,7 +321,7 @@ pub(crate) fn direct(
             }
             let mvp = predict(f, &cur, 0, pos, slice, (0, 0, 16, 16), (list, *r));
             for (i, mv) in mvs.iter_mut().enumerate() {
-                let (mv_col, ref_idx_col, _) = col(i);
+                let (mv_col, ref_idx_col, _) = col_block(col(i));
                 let col_zero = !pic1.long_term
                     && ref_idx_col == 0
                     && mv_col.iter().all(|c| c.unsigned_abs() <= 1);
@@ -316,7 +331,7 @@ pub(crate) fn direct(
         return Ok(out);
     }
     // 8.4.1.2.3: refIdxL0 is the same for the whole quadrant (it is the quadrant's refPicCol).
-    let (_, ref_idx_col, ref_id_col) = col(0);
+    let (_, ref_idx_col, ref_id_col) = col_block(col(0));
     let ref_idx_l0 = if ref_idx_col < 0 {
         0
     } else {
@@ -355,7 +370,7 @@ pub(crate) fn direct(
     };
     let [m0, m1] = &mut out.mv;
     for i in 0..4 {
-        let [cx, cy] = col(i).0;
+        let [cx, cy] = col_block(col(i)).0;
         // 8-193 and 8-194.
         let cy = match scale {
             VertMvScale::OneToOne => cy,
