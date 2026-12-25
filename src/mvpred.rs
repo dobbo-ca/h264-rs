@@ -8,7 +8,7 @@
 //! is not available, is intra, or does not use list X.
 
 use crate::error::{Error, Result};
-use crate::frame::{Frame, MbInfo, MbKind, blk_at};
+use crate::frame::{BLK_XY, Frame, MbInfo, MbKind, blk_at};
 use crate::mb::SliceCtx;
 use crate::weight::dist_scale_factor;
 
@@ -177,14 +177,26 @@ pub(crate) struct Direct {
     pub mv: [[[i16; 2]; 4]; 2],
 }
 
+/// vertMvScale of Table 8-8.
+#[derive(Clone, Copy)]
+enum VertMvScale {
+    /// colPic was coded like the current picture: both frames or both fields.
+    OneToOne,
+    /// A field whose colPic is a frame.
+    FrmToFld,
+    /// A frame whose colPic is a field of a field pair.
+    FldToFrm,
+}
+
 /// mvCol, refIdxCol and the `RefPic::id` of refPicCol (8.4.1.2.1, 10114) for 4x4 block `blk`
-/// of quadrant `q` of the co-located macroblock `col`: intra (or not decoded, or outside the
-/// picture) gives a zero vector and refIdxCol -1; otherwise list 0 when its refIdx is >= 0,
-/// else list 1.
-fn col_block(col: Option<&MbInfo>, q: usize, blk: usize) -> ([i16; 2], i8, u8) {
+/// of the co-located macroblock `col`: intra (or not decoded, or outside the picture) gives a
+/// zero vector and refIdxCol -1; otherwise list 0 when its refIdx is >= 0, else list 1.
+#[inline(always)]
+fn col_block((col, blk): (Option<&MbInfo>, usize)) -> ([i16; 2], i8, u8) {
     let Some(m) = col.filter(|m| m.kind == MbKind::Inter) else {
         return ([0, 0], -1, 0);
     };
+    let q = blk / 4;
     let list = usize::from(m.ref_idx.get(q).copied().unwrap_or(-1) < 0);
     let ref_idx = m.ref_idx_lx(list).get(q).copied().unwrap_or(-1);
     if ref_idx < 0 {
@@ -195,6 +207,25 @@ fn col_block(col: Option<&MbInfo>, q: usize, blk: usize) -> ([i16; 2], i8, u8) {
         ref_idx,
         m.ref_id_lx(list).get(q).copied().unwrap_or(0),
     )
+}
+
+/// colPic's macroblock and block for block `blk` of the macroblock at `(mb_x, mb_y)` when
+/// vertMvScale is not One_To_One: mbAddrCol and yM by Table 8-8. Out of line, so that the
+/// progressive path of [`direct`] stays small enough to be inlined.
+#[inline(never)]
+fn col_scaled(
+    pic: &Frame,
+    (mb_x, mb_y): (usize, usize),
+    half: usize,
+    scale: VertMvScale,
+    blk: usize,
+) -> (Option<&MbInfo>, usize) {
+    let (x, y) = BLK_XY.get(blk).copied().unwrap_or_default();
+    let (row, blk) = match scale {
+        VertMvScale::FrmToFld => (2 * mb_y + y / 8, blk_at(x, 2 * y % 16)),
+        _ => (mb_y / 2, blk_at(x, 8 * (mb_y % 2) + 4 * (y / 8))),
+    };
+    (pic.mb(mb_x, row + half), blk)
 }
 
 /// MinPositive (8-187).
@@ -213,14 +244,13 @@ fn sat(v: i32) -> i16 {
 /// 8.4.1.2: the direct motion of quadrant `q` (0..4) of the B macroblock at column `mb_x`, row
 /// `mb_y` of `f`, for B_Skip and B_Direct_16x16 (called for q = 0, 1, 2, 3) and each
 /// B_Direct_8x8 sub-macroblock of B_8x8. Spatial (`s.header.direct_spatial_mv_pred`, 8.4.1.2.2)
-/// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1 (frame from a frame or
-/// field from a field: colPic = `s.refs_l1[0]`, mbAddrCol = CurrMbAddr, yM = yCol;
-/// `s.direct_8x8_inference` picks the corner block 5 * q for all four blocks).
+/// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1
+/// (`s.direct_8x8_inference` picks the corner block 5 * q for all four blocks). colPic is
+/// `s.refs_l1[0]` (Table 8-6): for a frame whose RefPicList1[0] is a field pair, the field of
+/// the pair nearer in POC. mbAddrCol, yM and vertMvScale follow Table 8-8, without MBAFF.
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
-/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0. [`Error::Unsupported`]: a
-/// frame whose colPic is a field pair with inter macroblocks, or a field whose colPic is a frame
-/// (Tables 8-6 and 8-8, docs/interlace.md).
+/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0.
 pub(crate) fn direct(
     s: &SliceCtx<'_>,
     f: &Frame,
@@ -231,29 +261,37 @@ pub(crate) fn direct(
         return Err(Error::InvalidData("RefPicList1[0]"));
     };
     let field = s.header.field_pic;
-    let mixed = if field {
-        !pic1.frame.woven
-    } else {
-        pic1.frame.inter_pair
+    // A woven frame was decoded as fields, any other as a frame (Table 8-7).
+    let scale = match (field, pic1.frame.woven) {
+        (true, false) => VertMvScale::FrmToFld,
+        (false, true) => VertMvScale::FldToFrm,
+        _ => VertMvScale::OneToOne,
     };
-    if mixed {
-        return Err(Error::Unsupported("interlace"));
-    }
+    // Whether colPic is a bottom field (Table 8-6).
+    let bottom = match scale {
+        VertMvScale::OneToOne => field && pic1.id & 3 == 2,
+        VertMvScale::FrmToFld => false,
+        VertMvScale::FldToFrm => {
+            let [top, bottom] = pic1.field_poc;
+            top.abs_diff(s.poc) >= bottom.abs_diff(s.poc)
+        }
+    };
     // The records of a bottom field are in the second half of its woven frame.
-    let half = if field && pic1.id & 3 == 2 {
-        f.height_mbs
-    } else {
-        0
-    };
-    let col_mb = pic1.frame.mb(mb_x, mb_y + half);
-    // The co-located block of subMbPartIdx i (8.4.1.2.1).
+    let half = pic1.frame.height_mbs / 2 * usize::from(bottom);
+    // The co-located macroblock when vertMvScale is One_To_One: looked up once, this is the
+    // progressive path.
+    let same = pic1.frame.mb(mb_x, mb_y + half);
+    // Where the co-located block of subMbPartIdx i is (8.4.1.2.1), as [`col_block`] takes it.
     let col = |i: usize| {
         let blk = if s.direct_8x8_inference {
             5 * q
         } else {
             4 * q + i
         };
-        col_block(col_mb, q, blk)
+        match scale {
+            VertMvScale::OneToOne => (same, blk),
+            _ => col_scaled(pic1.frame, (mb_x, mb_y), half, scale, blk),
+        }
     };
     let mut out = Direct {
         ref_idx: [0, 0],
@@ -283,7 +321,7 @@ pub(crate) fn direct(
             }
             let mvp = predict(f, &cur, 0, pos, slice, (0, 0, 16, 16), (list, *r));
             for (i, mv) in mvs.iter_mut().enumerate() {
-                let (mv_col, ref_idx_col, _) = col(i);
+                let (mv_col, ref_idx_col, _) = col_block(col(i));
                 let col_zero = !pic1.long_term
                     && ref_idx_col == 0
                     && mv_col.iter().all(|c| c.unsigned_abs() <= 1);
@@ -293,13 +331,20 @@ pub(crate) fn direct(
         return Ok(out);
     }
     // 8.4.1.2.3: refIdxL0 is the same for the whole quadrant (it is the quadrant's refPicCol).
-    let (_, ref_idx_col, ref_id_col) = col(0);
+    let (_, ref_idx_col, ref_id_col) = col_block(col(0));
     let ref_idx_l0 = if ref_idx_col < 0 {
         0
     } else {
+        // MapColToList0: for a field, the field of the current parity of a frame refPicCol;
+        // for a frame, the frame that holds a field refPicCol.
+        let id = match scale {
+            VertMvScale::OneToOne => ref_id_col,
+            VertMvScale::FrmToFld => (ref_id_col & !3) | s.header.parity(),
+            VertMvScale::FldToFrm => ref_id_col & !3,
+        };
         s.refs
             .iter()
-            .position(|r| r.is_some_and(|r| r.id == ref_id_col))
+            .position(|r| r.is_some_and(|r| r.id == id))
             .ok_or(Error::InvalidData("co-located reference"))?
     };
     let Some(Some(pic0)) = s.refs.get(ref_idx_l0) else {
@@ -325,7 +370,13 @@ pub(crate) fn direct(
     };
     let [m0, m1] = &mut out.mv;
     for i in 0..4 {
-        let [cx, cy] = col(i).0;
+        let [cx, cy] = col_block(col(i)).0;
+        // 8-193 and 8-194.
+        let cy = match scale {
+            VertMvScale::OneToOne => cy,
+            VertMvScale::FrmToFld => cy / 2,
+            VertMvScale::FldToFrm => cy.saturating_mul(2),
+        };
         let ((x0, x1), (y0, y1)) = (split(cx), split(cy));
         if let (Some(a), Some(b)) = (m0.get_mut(i), m1.get_mut(i)) {
             *a = [x0, y0];
@@ -813,9 +864,90 @@ mod tests {
         let d = run(9 << 2 | 2, &c).unwrap();
         assert_eq!((d.ref_idx, d.mv[0]), ([0, 0], [[3, 1]; 4]));
         assert_eq!(d.mv[1], [[-13, -3]; 4]);
-        // A frame as colPic of a field (Table 8-8, FRM) is not done.
-        c.woven = false;
-        assert_eq!(run(9 << 2 | 1, &c), Err(Error::Unsupported("interlace")));
+    }
+
+    /// A RefPicList entry with both field POCs.
+    fn field_rp(id: u8, frame: &Frame, field_poc: [i32; 2]) -> Option<RefPic<'_>> {
+        Some(RefPic {
+            id,
+            frame,
+            field_poc,
+            long_term: false,
+        })
+    }
+
+    #[test]
+    fn temporal_direct_in_a_field_from_a_colocated_frame() {
+        // A field of 1 x 2 macroblocks; colPic is a frame of 1 x 4. Field row 1 takes frame
+        // rows 2 and 3 (mbAddrCol1), its quadrants 2 and 3 from row 3 at yM 8.
+        let f = frame(1, 2);
+        let mut c = frame(1, 4);
+        let mut mv = [[0, 0]; 16];
+        (mv[0], mv[8]) = ([8, -7], [16, 11]);
+        // The frame refers to frame id 4; field list 0 has its top and bottom field.
+        c.mbs[2] = colmb(mv, [0; 4], [4; 4]);
+        mv[8] = [24, 13];
+        c.mbs[3] = colmb(mv, [0; 4], [4; 4]);
+        let p = frame(1, 4);
+        let l0 = [field_rp(6, &p, [0, 0]), field_rp(5, &p, [0, 0])];
+        let l1 = [field_rp(9 << 2 | 1, &c, [4, 4])];
+        // A top field takes the top field (id 5, index 1); mvCol[1] is halved towards zero:
+        // -7 / 2 = -3. DistScaleFactor 128.
+        let run = |q| run_in((true, false, true), 2, &l0, &l1, &f, ((0, 1), q)).unwrap();
+        let d = run(0);
+        assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [[4, -1]; 4]));
+        assert_eq!(d.mv[1], [[-4, 2]; 4]);
+        // Quadrant 2: yCol 12, so the macroblock below and yM 8: its block 8.
+        let d = run(2);
+        assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [[12, 3]; 4]));
+    }
+
+    #[test]
+    fn temporal_direct_in_a_frame_from_a_colocated_field() {
+        // A frame of 1 x 4 macroblocks; colPic is a field of the woven pair. Frame rows 2 and 3
+        // take field row 1 (mbAddrCol4), at yM 0 and 4, or 8 and 12.
+        let f = frame(1, 4);
+        let mut c = frame(1, 4);
+        c.woven = true;
+        let mut mv = [[0, 0]; 16];
+        (mv[0], mv[2], mv[8], mv[10]) = ([8, 2], [8, 4], [8, 6], [8, 8]);
+        // Top field records (row 1) and bottom field records (row 3), which refer to the
+        // fields of the frame with ids 5 and 6.
+        c.mbs[1] = colmb(mv, [0; 4], [5; 4]);
+        c.mbs[3] = colmb([[16, -8]; 16], [0; 4], [6; 4]);
+        let p = frame(1, 4);
+        // The frame holding refPicCol (id 4) is index 1.
+        let l0 = [field_rp(8, &p, [0, 0]), field_rp(4, &p, [0, 0])];
+        let run = |field_poc, row, q| {
+            let l1 = [field_rp(36, &c, field_poc)];
+            run_in((false, false, true), 2, &l0, &l1, &f, ((0, row), q)).unwrap()
+        };
+        // The top field is nearer (POC 4 against 7): vertical 2 * mvCol. The pair has POC 4,
+        // so DistScaleFactor is 128.
+        for ((row, q), y) in [((2, 0), 2), ((2, 2), 4), ((3, 0), 6), ((3, 2), 8)] {
+            let d = run([4, 7], row, q);
+            assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [[4, y]; 4]), "{row} {q}");
+        }
+        // The bottom field is nearer, also when the distances are equal (then the pair has the
+        // POC of pic0: mvCol is taken as it is).
+        for (field_poc, mv) in [([7, 4], [8, -8]), ([0, 4], [16, -16])] {
+            let d = run(field_poc, 2, 0);
+            assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [mv; 4]), "{field_poc:?}");
+        }
+    }
+
+    #[test]
+    fn spatial_col_zero_flag_reads_the_unscaled_vector_of_the_other_structure() {
+        // A frame whose colPic field moves by (0, 1): 2 in frame units, still colZeroFlag.
+        let mut f = frame(2, 2);
+        f.mbs[2] = inter([8, 8], 0);
+        let mut c = frame(2, 2);
+        c.woven = true;
+        // The top field record of column 1.
+        c.mbs[1] = colmb([[0, 1]; 16], [0; 4], [5; 4]);
+        let l1 = [field_rp(8, &c, [4, 9])];
+        let d = run(true, true, 2, &[], &l1, &f, (1, 1), 0).unwrap();
+        assert_eq!((d.ref_idx, d.mv[0]), ([0, -1], [[0, 0]; 4]));
     }
 
     #[test]

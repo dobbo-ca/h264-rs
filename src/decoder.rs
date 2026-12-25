@@ -1813,8 +1813,9 @@ mod tests {
     }
 
     #[test]
-    fn direct_prediction_from_a_field_pair_in_a_frame_is_unsupported() {
+    fn direct_prediction_crosses_frame_and_field_coding() {
         for spatial in [false, true] {
+            // A frame whose colPic is a field of an inter pair.
             let mut dec = api();
             let mut nals = field_sets(1, false).to_vec();
             nals.extend([
@@ -1824,19 +1825,6 @@ mod tests {
                 b_skip_frame(2, 2, spatial),
             ]);
             let r = push_all(&mut dec, &nals);
-            assert_eq!(r[..5], [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
-            assert_eq!(r[5], Err(Error::Unsupported("interlace")), "{spatial}");
-
-            // Intra records give the same motion at any address: an I field pair decodes.
-            let mut dec = api();
-            let mut nals = field_sets(1, false).to_vec();
-            nals.extend([
-                idr_frame(),
-                field(false, false, 1, 8, 2, &[30]),
-                field(true, false, 1, 9, 2, &[40]),
-                b_skip_frame(2, 4, spatial),
-            ]);
-            let r = push_all(&mut dec, &nals);
             assert!(r.iter().all(Result::is_ok), "{spatial}: {r:?}");
 
             // The other way round: a field whose colPic is a frame.
@@ -1844,7 +1832,7 @@ mod tests {
             let mut nals = field_sets(1, false).to_vec();
             nals.extend([idr_frame(), b_skip_field(false, 1, 4, spatial)]);
             let r = push_all(&mut dec, &nals);
-            assert_eq!(r[3], Err(Error::Unsupported("interlace")), "{spatial}");
+            assert!(r.iter().all(Result::is_ok), "{spatial}: {r:?}");
         }
     }
 
