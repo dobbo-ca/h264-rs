@@ -295,4 +295,35 @@ mod tests {
         // Extreme POCs do not overflow.
         assert!(implicit_w(i32::MIN, i32::MAX, 0, (false, false)).is_some());
     }
+
+    #[test]
+    fn implicit_weights_in_fields_take_the_order_count_of_each_field() {
+        // The two fields of one frame, POCs 0 and 8 (parity 1 and 2), from a field of POC 2. As
+        // a frame both would have POC 0.
+        let pair = frame();
+        let field = |parity| {
+            Some(RefPic {
+                id: parity,
+                frame: &pair,
+                field_poc: [0, 8],
+                long_term: false,
+            })
+        };
+        let luma = |l0, l1| {
+            let none = ((0, false), (0, false));
+            run((SliceType::B, false, 2), None, 2, none, |s| {
+                let (refs, refs_l1) = ([field(l0)], [field(l1)]);
+                let s = SliceCtx {
+                    refs: &refs,
+                    refs_l1: &refs_l1,
+                    ..*s
+                };
+                weights(&s, [0, 0]).map(|w| w.w[0])
+            })
+        };
+        // tb 2, td 8: DistScaleFactor 64.
+        assert_eq!(luma(1, 2), Some([48, 16]));
+        // tb -6, td -8: DistScaleFactor 192.
+        assert_eq!(luma(2, 1), Some([16, 48]));
+    }
 }

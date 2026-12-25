@@ -65,11 +65,11 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures other than I
-/// and P slices with CAVLC and 4x4 transforms.
+/// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures with CABAC or
+/// 8x8 transforms.
 fn supported(h: &SliceHeader, sps: &Sps, pps: &Pps) -> Result<()> {
     let ok = if h.field_pic {
-        h.slice_type != SliceType::B && !pps.cabac && !pps.transform_8x8_mode
+        !pps.cabac && !pps.transform_8x8_mode
     } else {
         !sps.mb_adaptive_frame_field
     };
@@ -382,8 +382,6 @@ impl Decoder {
         }
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
-        // Every slice: a later one of a field picture may be a B slice.
-        supported(&h, sps, pps)?;
         // A frame that lost its second field is no reference frame, so frame lists would skip it,
         // and field lists would miss the lost field.
         if self.tag.is_some() && h.slice_type != SliceType::I && self.dpb.is_damaged() {
@@ -1715,6 +1713,7 @@ mod tests {
         let lost = Err(Error::InvalidData("reference field lost"));
         assert_eq!(push(p_frame(2, 8)), lost);
         assert_eq!(push(p_field(false, 2, 8)), lost);
+        assert_eq!(push(b_skip_field(false, 2, 8, true)), lost);
     }
 
     #[test]
@@ -1845,6 +1844,13 @@ mod tests {
             ]);
             let r = push_all(&mut dec, &nals);
             assert!(r.iter().all(Result::is_ok), "{spatial}: {r:?}");
+
+            // The other way round: a field whose colPic is a frame.
+            let mut dec = api();
+            let mut nals = field_sets(1, false).to_vec();
+            nals.extend([idr_frame(), b_skip_field(false, 1, 4, spatial)]);
+            let r = push_all(&mut dec, &nals);
+            assert_eq!(r[3], Err(Error::Unsupported("interlace")), "{spatial}");
         }
     }
 
@@ -1999,50 +2005,50 @@ mod tests {
         assert_eq!(pictures.map(|p| p.len()), Ok(2));
     }
 
-    /// The header of a B field slice, without slice_data().
-    fn b_field(bottom: bool, frame_num: u32, lsb: u32) -> Vec<u8> {
+    /// A non-reference B field of one B_Skip macroblock.
+    fn b_skip_field(bottom: bool, frame_num: u32, lsb: u32, spatial: bool) -> Vec<u8> {
         let mut w = field_header(6, bottom, false, frame_num, lsb);
-        w.flag(true); // direct_spatial_mv_pred_flag
+        w.flag(spatial); // direct_spatial_mv_pred_flag
         w.flag(false); // num_ref_idx_active_override_flag
         w.flag(false); // ref_pic_list_modification_flag_l0
         w.flag(false); // ref_pic_list_modification_flag_l1
-        w.flag(false); // adaptive_ref_pic_marking_mode_flag
         w.se(0);
         w.ue(1);
-        nal_unit(0x41, &w.finish())
+        w.ue(1); // mb_skip_run
+        nal_unit(0x01, &w.finish())
     }
 
     #[test]
-    fn b_fields_and_mbaff_frames_are_unsupported() {
-        let refused = Err(Error::Unsupported("interlace"));
-        // A frame of a stream that may hold fields decodes; a B field is refused, and as a
-        // second field it takes the frame with it.
-        let mut nals = field_sets(1, false).to_vec();
-        nals.extend([
-            idr_frame(),
-            b_field(false, 1, 2),
-            field(false, false, 1, 4, 2, &[10]),
-            b_field(true, 1, 5),
-        ]);
-        let mut dec = api();
-        let r = push_all(&mut dec, &nals);
-        let want = [
-            Ok(()),
-            Ok(()),
-            Ok(()),
-            refused.clone(),
-            Ok(()),
-            refused.clone(),
-        ];
-        assert_eq!(r, want);
-        dec.flush().unwrap();
-        assert_eq!(drain(&mut dec), [0]);
-        // An MBAFF frame.
+    fn b_fields_predict_from_the_fields_of_both_lists() {
+        for spatial in [false, true] {
+            let mut dec = mp4(4, &field_sets(1, false));
+            let cancel = AtomicBool::new(false);
+            let fields = [
+                field(false, true, 0, 0, 2, &[10]),
+                field(true, false, 0, 1, 2, &[20]),
+                field(false, false, 1, 8, 2, &[30]),
+                field(true, false, 1, 9, 2, &[40]),
+                // Both lists start with the field of the same parity: 10 and 30, 20 and 40.
+                b_skip_field(false, 2, 4, spatial),
+                b_skip_field(true, 2, 5, spatial),
+            ];
+            for (tag, f) in (0..).zip(&fields) {
+                let data = sample(4, std::slice::from_ref(f));
+                dec.push(&data, tag, &cancel).unwrap();
+            }
+            dec.flush().unwrap();
+            let want = [(0, 0, [10, 20]), (4, 4, [20, 30]), (2, 8, [30, 40])];
+            assert_eq!(pull_pairs(&mut dec), want, "{spatial}");
+        }
+    }
+
+    #[test]
+    fn mbaff_frames_are_unsupported() {
         let mut nals = field_sets(1, true).to_vec();
         nals.push(idr_frame());
         let mut dec = api();
         let r = push_all(&mut dec, &nals);
-        assert_eq!(r.last(), Some(&refused));
+        assert_eq!(r.last(), Some(&Err(Error::Unsupported("interlace"))));
         dec.flush().unwrap();
         assert!(drain(&mut dec).is_empty());
     }

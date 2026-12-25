@@ -213,13 +213,14 @@ fn sat(v: i32) -> i16 {
 /// 8.4.1.2: the direct motion of quadrant `q` (0..4) of the B macroblock at column `mb_x`, row
 /// `mb_y` of `f`, for B_Skip and B_Direct_16x16 (called for q = 0, 1, 2, 3) and each
 /// B_Direct_8x8 sub-macroblock of B_8x8. Spatial (`s.header.direct_spatial_mv_pred`, 8.4.1.2.2)
-/// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1 (frames: colPic =
-/// `s.refs_l1[0]`, mbAddrCol = CurrMbAddr, yM = yCol; `s.direct_8x8_inference` picks the
-/// corner block 5 * q for all four blocks).
+/// or temporal (8.4.1.2.3), both with the co-located blocks of 8.4.1.2.1 (frame from a frame or
+/// field from a field: colPic = `s.refs_l1[0]`, mbAddrCol = CurrMbAddr, yM = yCol;
+/// `s.direct_8x8_inference` picks the corner block 5 * q for all four blocks).
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
 /// picture; MapColToList0 finding refPicCol nowhere in RefPicList0. [`Error::Unsupported`]: a
-/// frame whose colPic is a field pair (Tables 8-6 and 8-8, docs/interlace.md).
+/// frame whose colPic is a field pair with inter macroblocks, or a field whose colPic is a frame
+/// (Tables 8-6 and 8-8, docs/interlace.md).
 pub(crate) fn direct(
     s: &SliceCtx<'_>,
     f: &Frame,
@@ -229,10 +230,22 @@ pub(crate) fn direct(
     let Some(Some(pic1)) = s.refs_l1.first() else {
         return Err(Error::InvalidData("RefPicList1[0]"));
     };
-    if !s.header.field_pic && pic1.frame.inter_pair {
+    let field = s.header.field_pic;
+    let mixed = if field {
+        !pic1.frame.woven
+    } else {
+        pic1.frame.inter_pair
+    };
+    if mixed {
         return Err(Error::Unsupported("interlace"));
     }
-    let col_mb = pic1.frame.mb(mb_x, mb_y);
+    // The records of a bottom field are in the second half of its woven frame.
+    let half = if field && pic1.id & 3 == 2 {
+        f.height_mbs
+    } else {
+        0
+    };
+    let col_mb = pic1.frame.mb(mb_x, mb_y + half);
     // The co-located block of subMbPartIdx i (8.4.1.2.1).
     let col = |i: usize| {
         let blk = if s.direct_8x8_inference {
@@ -506,7 +519,7 @@ mod tests {
         })
     }
 
-    /// `direct` for slice number 0 of a B picture with POC `poc`.
+    /// `direct` for slice number 0 of a B frame with POC `poc`.
     #[allow(clippy::too_many_arguments, reason = "test helper")]
     fn run(
         spatial: bool,
@@ -517,6 +530,18 @@ mod tests {
         f: &Frame,
         pos: (usize, usize),
         q: usize,
+    ) -> Result<Direct> {
+        run_in((false, spatial, d8), poc, refs, refs_l1, f, (pos, q))
+    }
+
+    /// [`run`], with `field_pic` a B field.
+    fn run_in(
+        (field_pic, spatial, d8): (bool, bool, bool),
+        poc: i32,
+        refs: &[Option<RefPic<'_>>],
+        refs_l1: &[Option<RefPic<'_>>],
+        f: &Frame,
+        (pos, q): ((usize, usize), usize),
     ) -> Result<Direct> {
         let rbsp = crate::ps::tests::pps_rbsp((0, 3), false, 0, false, |_| {});
         let pps = crate::ps::parse_pps(&rbsp).unwrap();
@@ -530,7 +555,7 @@ mod tests {
             pps_id: 0,
             idr: false,
             frame_num: 1,
-            field_pic: false,
+            field_pic,
             bottom_field: false,
             idr_pic_id: 0,
             pic_order_cnt_lsb: 0,
@@ -755,6 +780,42 @@ mod tests {
         // Without inference each 4x4 block 4..=7 has its own vector.
         let d = temporal(col, &[1], false, false, 1).unwrap();
         assert_eq!(d.mv[0], [[16, 0], [20, 0], [24, 0], [28, 0]]);
+    }
+
+    #[test]
+    fn temporal_direct_in_a_field_reads_the_half_of_the_colocated_field() {
+        let f = frame(1, 1);
+        // The woven frame of a field pair: the record of the top field, then of the bottom one.
+        // The vector of each refers to one field (id 5 top, 6 bottom) of the frame in slot 1.
+        let mut c = frame(1, 2);
+        c.woven = true;
+        c.mbs[0] = colmb([[8, -6]; 16], [0; 4], [5; 4]);
+        c.mbs[1] = colmb([[16, 4]; 16], [0; 4], [6; 4]);
+        let p = frame(1, 2);
+        fn pic(id: u8, frame: &Frame, field_poc: [i32; 2]) -> Option<RefPic<'_>> {
+            Some(RefPic {
+                id,
+                frame,
+                field_poc,
+                long_term: false,
+            })
+        }
+        let l0 = [pic(6, &p, [0, 1]), pic(5, &p, [0, 1])];
+        let run = |l1_id, c: &Frame| {
+            let l1 = [pic(l1_id, c, [4, 6])];
+            run_in((true, false, true), 2, &l0, &l1, &f, ((0, 0), 0))
+        };
+        // Top field of slot 9: tb 2, td 4, DistScaleFactor 128.
+        let d = run(9 << 2 | 1, &c).unwrap();
+        assert_eq!((d.ref_idx, d.mv[0]), ([1, 0], [[4, -3]; 4]));
+        assert_eq!(d.mv[1], [[-4, 3]; 4]);
+        // Bottom field: tb 1 (from POC 1), td 5, DistScaleFactor 51.
+        let d = run(9 << 2 | 2, &c).unwrap();
+        assert_eq!((d.ref_idx, d.mv[0]), ([0, 0], [[3, 1]; 4]));
+        assert_eq!(d.mv[1], [[-13, -3]; 4]);
+        // A frame as colPic of a field (Table 8-8, FRM) is not done.
+        c.woven = false;
+        assert_eq!(run(9 << 2 | 1, &c), Err(Error::Unsupported("interlace")));
     }
 
     #[test]
