@@ -11,12 +11,19 @@ same: its frame is not output, and the first field stays a reference.
 
 ## Why
 
-C.4 does not say what the missing rows of such a frame hold. ffmpeg fills them the same way
-("duplicating field"), so a stream with a lost field gives the same frames in both. Leaving them
-black or grey would halve the brightness of the picture or comb it.
+C.4 outputs a non-paired field like a frame, but does not say what the missing rows hold. Copying
+the decoded rows keeps the picture's brightness and height without combing; black or grey rows
+would not.
+
+## ffmpeg differs
+
+ffmpeg 6.1 outputs no frame at all for a lone field of a raw H.264 stream, with or without
+`-threads 1`, `-flags2 +showall` and `-flags +output_corrupt`. So the fill has no ffmpeg output to
+compare with; we keep the frame, because C.4 outputs it and dropping it loses a picture.
 
 ## Check
 
 No conformance stream has an unpaired field. `tests/parity/run.sh` makes two from `FI1_Sony_E`
-(the first field of one pair and the second field of another removed) and requires the frames to
-equal ffmpeg's, as Annex B and as MP4 samples.
+(the second field of the second pair and the first field of the fifth removed). We must give 17
+frames, as Annex B and as MP4 samples, and those without the second and fifth must equal ffmpeg's
+15. A unit test in `decoder.rs` checks the copied rows.

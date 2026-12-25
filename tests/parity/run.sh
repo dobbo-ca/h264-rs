@@ -98,12 +98,14 @@ while IFS=$tab read -r path gate bit yuv note; do
     ffmpeg -nostdin -v error -flags unaligned -i "$w/unpaired.264" -fps_mode passthrough -f framemd5 -pix_fmt yuv420p - 2> /dev/null |
       grep -v '^#' | cut -d, -f6 | tr -d ' ' > "$w/ff.md5s"
     ur=ok
+    # ffmpeg outputs no frame for a lone field: its frames are ours without the second and fifth.
     for flag in "" --avcc; do
       "$H264_ORACLE" $flag "$w/unpaired.264" > "$w/ours.framemd5" < /dev/null 2> /dev/null; rc=$?
       cut -d, -f6 "$w/ours.framemd5" | tr -d ' ' > "$w/ours.md5s"
-      if [ "$rc" != 0 ] || [ ! -s "$w/ff.md5s" ] || ! cmp -s "$w/ours.md5s" "$w/ff.md5s"; then
+      sed '2d;5d' "$w/ours.md5s" > "$w/paired.md5s"
+      if [ "$rc" != 0 ] || [ "$(wc -l < "$w/ours.md5s")" -ne 17 ] || ! cmp -s "$w/paired.md5s" "$w/ff.md5s"; then
         ur=FAIL fail=1
-        diff "$w/ours.md5s" "$w/ff.md5s" | head -n 40 > "$rep/diff/$name.unpaired$flag.txt"
+        diff "$w/paired.md5s" "$w/ff.md5s" | head -n 40 > "$rep/diff/$name.unpaired$flag.txt"
       fi
     done
     echo "| $name, two fields removed | $gate | $ur | | | | frames ours $(wc -l < "$w/ours.md5s") ffmpeg $(wc -l < "$w/ff.md5s") |" >> "$rep/summary.md"

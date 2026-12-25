@@ -51,8 +51,9 @@ reference yuv, cut into frames of ffmpeg's frame size, must give ffmpeg's md5 se
 report only and does not change the status. Where the two disagree, the JVT yuv wins.
 
 No conformance stream has an unpaired field, so `run.sh` makes two: from `FI1_Sony_E` it removes
-the first field of the fifth pair and the second field of the second, and compares our frames (as
-Annex B and as MP4 samples) with those of ffmpeg `-fps_mode passthrough` (`decisions/0004`).
+the second field of the second pair and the first field of the fifth. Our frames (as Annex B and
+as MP4 samples) without those two must equal the frames of ffmpeg `-fps_mode passthrough`, which
+outputs none for a lone field (`decisions/0004`).
 
 ## Gates
 
