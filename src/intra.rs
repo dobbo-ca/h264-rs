@@ -386,8 +386,11 @@ fn load(
         e.left[0] = v;
     }
     if have[0] {
-        for (i, s) in e.top.iter_mut().skip(1).take(nt).enumerate() {
-            *s = rd(plane, stride, x0 + i, ym);
+        // The row above as one slice; past the end of the buffer the samples stay 0.
+        let start = ym.wrapping_mul(stride).wrapping_add(x0);
+        let row = plane.get(start..).unwrap_or_default();
+        for (s, &v) in e.top.iter_mut().skip(1).take(nt).zip(row) {
+            *s = i32::from(v);
         }
     }
     if have[1] {
@@ -743,12 +746,21 @@ fn pred4(mode: u8, e: &Edge, x: i32, y: i32, dc: i32) -> i32 {
 /// The reference sample filter of Intra_8x8 along one edge of `n` samples (8-78..8-81 above,
 /// 8-85..8-88 left): [1 2 1], where a missing p[-1, -1] and the sample past the end repeat
 /// their neighbour. Index 0 of the result is left 0.
-fn smooth(p: &[i32; 17], n: i32, top_left: bool) -> [i32; 17] {
+fn smooth(p: &[i32; 17], n: usize, top_left: bool) -> [i32; 17] {
+    // p[-1, -1], the `n` samples and the one past the end, with the two repeats written in.
+    let mut q = [0; 18];
+    for (d, &s) in q.iter_mut().zip(p) {
+        *d = s;
+    }
+    if !top_left {
+        q[0] = q[1];
+    }
+    if let Some([last, past]) = q.get_mut(n..).and_then(<[i32]>::first_chunk_mut) {
+        *past = *last;
+    }
     let mut out = [0; 17];
-    for (i, s) in (0..n).zip(out.iter_mut().skip(1)) {
-        let prev = if i > 0 || top_left { i - 1 } else { i };
-        let next = if i + 1 < n { i + 1 } else { i };
-        *s = (at(p, prev) + 2 * at(p, i) + at(p, next) + 2) >> 2;
+    for (s, &[a, b, c]) in out.iter_mut().skip(1).zip(q.array_windows()).take(n) {
+        *s = (a + 2 * b + c + 2) >> 2;
     }
     out
 }
@@ -1233,6 +1245,44 @@ mod tests {
                             let b = directional_ref(&mut want, S, (x0, y0), 8, 34, &e, nb, kind);
                             assert_eq!(a.is_ok(), b.is_ok(), "chroma {case:?}");
                             assert_eq!(got, want, "chroma {case:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_load_and_smoothing_match_per_sample_references() {
+        for src in planes() {
+            for len in LENS {
+                let plane = &src[..len];
+                // The last rows end inside the row above; the last position is outside.
+                for (x0, y0) in [
+                    (0, 0),
+                    (0, 1),
+                    (8, 8),
+                    (24, 16),
+                    (16, 21),
+                    (28, 4),
+                    (80, 80),
+                ] {
+                    let e = load(plane, S, x0, y0, (16, 16), [true; 3]);
+                    for i in 0..16 {
+                        let above = rd(plane, S, x0 + i, y0.wrapping_sub(1));
+                        assert_eq!(e.top[i + 1], above, "{x0} {y0} {len} {i}");
+                    }
+                    for n in [8, 16] {
+                        for top_left in [false, true] {
+                            let mut want = [0; 17];
+                            for i in 0..n as i32 {
+                                let prev = if i > 0 || top_left { i - 1 } else { i };
+                                let next = if i + 1 < n as i32 { i + 1 } else { i };
+                                want[i as usize + 1] =
+                                    (at(&e.top, prev) + 2 * at(&e.top, i) + at(&e.top, next) + 2)
+                                        >> 2;
+                            }
+                            assert_eq!(smooth(&e.top, n, top_left), want, "{x0} {y0} {len} {n}");
                         }
                     }
                 }
