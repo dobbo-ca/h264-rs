@@ -4,6 +4,14 @@
 # single thread ffmpeg, report only) or exact (a 4K stream checked bit exact). Fails on a mismatch
 # or a decode error, never on speed. CI only; speed needs GNU time.
 set -u
+# No arguments: every part. /ci on a PR still calls it that way until corpus.yml on main changes.
+if [ $# -eq 0 ]; then
+  rc=0
+  for p in "1080p speed" "4k exact" "4k speed" "4k-max-dpb exact" "4k-max-dpb speed"; do
+    sh "$0" $p || rc=1
+  done
+  exit $rc
+fi
 [ $# -eq 2 ] || { echo "usage: speed.sh <1080p|4k|4k-max-dpb> <exact|speed>" >&2; exit 2; }
 input=$1 part=$2
 case $input/$part in
