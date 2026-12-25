@@ -391,7 +391,7 @@ pub(crate) fn direct<const MBAFF: bool>(
             VertMvScale::FrmToFld
                 if pic1.frame.mbaff && pic1.frame.mb(mb_x, row).is_some_and(|m| m.field) =>
             {
-                (VertMvScale::OneToOne, row + usize::from(s.header.bottom_field))
+                ( VertMvScale::OneToOne, row + usize::from(s.header.bottom_field), )
             }
             _ => (scale, row),
         }
