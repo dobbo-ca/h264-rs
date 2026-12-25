@@ -182,7 +182,7 @@ pub(crate) fn decode_slice_mbaff(
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
-                if addr % 2 == 0 {
+                if addr.is_multiple_of(2) {
                     // 7.4.4: a skipped top macroblock before a coded one takes the flag that
                     // comes before the latter; a skipped pair infers it from its neighbours.
                     field = if addr + 1 == end && r.pos() < stop {
@@ -203,11 +203,18 @@ pub(crate) fn decode_slice_mbaff(
                 field = r.flag()?;
             }
         }
-        if addr % 2 == 0 {
+        if addr.is_multiple_of(2) {
             field = r.flag()?;
         }
         let c = view(s, &fields, field, addr);
-        macroblock::<true>(&mut Ent::Vlc(&mut *r), c, f, raster(addr), &mut qp, &mut res)?;
+        macroblock::<true>(
+            &mut Ent::Vlc(&mut *r),
+            c,
+            f,
+            raster(addr),
+            &mut qp,
+            &mut res,
+        )?;
         addr += 1;
         if r.pos() >= stop {
             return Ok(());

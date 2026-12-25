@@ -12,14 +12,14 @@ use crate::slice::SliceHeader;
 /// at column `mb_x`, row `mb_y` of `f`, which is a field macroblock with `field`, in blocks of
 /// `max_w` x `max_h` samples. None when mbAddrN is not available in slice `slice`; the current
 /// macroblock itself, not decoded yet, is not.
-pub(crate) fn locate<'a>(
-    f: &'a Frame,
+pub(crate) fn locate(
+    f: &Frame,
     (mb_x, mb_y): (usize, usize),
     field: bool,
     slice: u32,
     (xn, yn): (isize, isize),
     (max_w, max_h): (isize, isize),
-) -> Option<(&'a MbInfo, usize, usize)> {
+) -> Option<(&MbInfo, usize, usize)> {
     let pair_y = mb_y - mb_y % 2;
     let offset = |p: Pair| match p {
         Pair::Cur => (0, 0),
