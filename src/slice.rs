@@ -1,8 +1,8 @@
-//! The slice header (7.3.3) of frame pictures, with ref_pic_list_modification (7.3.3.1),
+//! The slice header (7.3.3) of frames and fields, with ref_pic_list_modification (7.3.3.1),
 //! pred_weight_table (7.3.3.2) and dec_ref_pic_marking (7.3.3.3), and the range checks of 7.4.3.
 //!
-//! Field pictures cannot occur: the SPS parser requires frame_mbs_only_flag. SP and SI slices
-//! are `Error::Unsupported`. The lists in a header are bounded by the syntax (at most 32
+//! The decoder rejects field and MBAFF pictures after their first header is parsed. SP and SI
+//! slices are `Error::Unsupported`. The lists in a header are bounded by the syntax (at most 32
 //! entries each), so they are covered by `ledger::SMALL`.
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
@@ -89,6 +89,10 @@ pub(crate) struct SliceHeader {
     pub pps_id: u8,
     pub idr: bool,
     pub frame_num: u32,
+    /// field_pic_flag.
+    pub field_pic: bool,
+    /// bottom_field_flag, false in a frame.
+    pub bottom_field: bool,
     pub idr_pic_id: u32,
     pub pic_order_cnt_lsb: u32,
     pub delta_pic_order_cnt_bottom: i32,
@@ -141,13 +145,22 @@ pub(crate) fn parse(
     let sps = sets
         .sps(pps.sps_id)
         .ok_or(Error::InvalidData("PPS of a missing SPS"))?;
-    let pic_size_in_mbs = u64::from(sps.width_mbs) * u64::from(sps.height_mbs);
-    if u64::from(first_mb_in_slice) >= pic_size_in_mbs {
-        return Err(Error::InvalidData("first_mb_in_slice"));
-    }
     let is_b = slice_type == SliceType::B;
 
     let frame_num = r.u(sps.log2_max_frame_num)?;
+    let field_pic = !sps.frame_mbs_only && r.flag()?;
+    let bottom_field = field_pic && r.flag()?;
+    // PicSizeInMbs (7-31). A field has half the frame; in an MBAFF frame first_mb_in_slice
+    // counts macroblock pairs, half as many too.
+    let mut addrs = u64::from(sps.width_mbs) * u64::from(sps.height_mbs);
+    if field_pic || sps.mb_adaptive_frame_field {
+        addrs /= 2;
+    }
+    if u64::from(first_mb_in_slice) >= addrs {
+        return Err(Error::InvalidData("first_mb_in_slice"));
+    }
+    // A field doubles MaxPicNum, the LongTermPicNum range and the reference indices (7.4.3).
+    let fields = 1 + u32::from(field_pic);
     let idr_pic_id = if idr {
         r.ue_max(65535, "idr_pic_id")?
     } else {
@@ -159,7 +172,7 @@ pub(crate) fn parse(
     match sps.poc {
         PocType::Lsb { log2_max_lsb } => {
             pic_order_cnt_lsb = r.u(log2_max_lsb)?;
-            if pps.bottom_field_pic_order_in_frame_present {
+            if pps.bottom_field_pic_order_in_frame_present && !field_pic {
                 delta_pic_order_cnt_bottom = r.se()?;
             }
         }
@@ -168,7 +181,7 @@ pub(crate) fn parse(
             ..
         } => {
             delta_pic_order_cnt0 = r.se()?;
-            if pps.bottom_field_pic_order_in_frame_present {
+            if pps.bottom_field_pic_order_in_frame_present && !field_pic {
                 delta_pic_order_cnt1 = r.se()?;
             }
         }
@@ -185,23 +198,24 @@ pub(crate) fn parse(
     if slice_type != SliceType::I {
         let [default0, default1] = pps.num_ref_idx_default;
         (n0, n1) = (default0, if is_b { default1 } else { 0 });
+        let max_refs = 16 * fields;
         if r.flag()? {
-            n0 = r.ue_max(15, "num_ref_idx_l0_active_minus1")? + 1;
+            n0 = r.ue_max(max_refs - 1, "num_ref_idx_l0_active_minus1")? + 1;
             if is_b {
-                n1 = r.ue_max(15, "num_ref_idx_l1_active_minus1")? + 1;
+                n1 = r.ue_max(max_refs - 1, "num_ref_idx_l1_active_minus1")? + 1;
             }
         }
-        if n0 > 16 || n1 > 16 {
+        if n0 > max_refs || n1 > max_refs {
             return Err(Error::InvalidData("num_ref_idx_active"));
         }
     }
     let mods0 = if slice_type != SliceType::I {
-        ref_mods(&mut r, n0, sps)?
+        ref_mods(&mut r, n0, sps, fields)?
     } else {
         Vec::new()
     };
     let mods1 = if is_b {
-        ref_mods(&mut r, n1, sps)?
+        ref_mods(&mut r, n1, sps, fields)?
     } else {
         Vec::new()
     };
@@ -213,7 +227,7 @@ pub(crate) fn parse(
         None
     };
     let marking = if nal_ref_idc != 0 {
-        Some(dec_ref_pic_marking(&mut r, idr, sps)?)
+        Some(dec_ref_pic_marking(&mut r, idr, sps, fields)?)
     } else {
         None
     };
@@ -242,6 +256,8 @@ pub(crate) fn parse(
         pps_id,
         idr,
         frame_num,
+        field_pic,
+        bottom_field,
         idr_pic_id,
         pic_order_cnt_lsb,
         delta_pic_order_cnt_bottom,
@@ -262,14 +278,14 @@ pub(crate) fn parse(
 }
 
 /// ref_pic_list_modification() for one list (7.3.3.1). At most `max_ops` operations
-/// (num_ref_idx_active).
-fn ref_mods(r: &mut BitReader, max_ops: u32, sps: &Sps) -> Result<Vec<RefMod>> {
+/// (num_ref_idx_active). `fields` is 2 in a field, else 1.
+fn ref_mods(r: &mut BitReader, max_ops: u32, sps: &Sps, fields: u32) -> Result<Vec<RefMod>> {
     let mut ops = Vec::new();
     if !r.flag()? {
         return Ok(ops);
     }
-    let max_pic_num = 1u32 << sps.log2_max_frame_num;
-    let max_long = sps.max_num_ref_frames.saturating_sub(1);
+    let max_pic_num = fields << sps.log2_max_frame_num;
+    let max_long = (fields * sps.max_num_ref_frames).saturating_sub(1);
     loop {
         let idc = r.ue_max(3, "modification_of_pic_nums_idc")?;
         let op = match idc {
@@ -322,8 +338,8 @@ fn weight_entry(r: &mut BitReader, luma_denom: u32, chroma_denom: u32) -> Result
     Ok(e)
 }
 
-/// dec_ref_pic_marking() (7.3.3.3).
-fn dec_ref_pic_marking(r: &mut BitReader, idr: bool, sps: &Sps) -> Result<RefMarking> {
+/// dec_ref_pic_marking() (7.3.3.3). `fields` is 2 in a field, else 1.
+fn dec_ref_pic_marking(r: &mut BitReader, idr: bool, sps: &Sps, fields: u32) -> Result<RefMarking> {
     if idr {
         return Ok(RefMarking::Idr {
             no_output_of_prior_pics: r.flag()?,
@@ -333,8 +349,10 @@ fn dec_ref_pic_marking(r: &mut BitReader, idr: bool, sps: &Sps) -> Result<RefMar
     if !r.flag()? {
         return Ok(RefMarking::SlidingWindow);
     }
-    let max_pic_num = 1u32 << sps.log2_max_frame_num;
+    let max_pic_num = fields << sps.log2_max_frame_num;
+    // LongTermFrameIdx does not double in a field, LongTermPicNum does.
     let max_long = sps.max_num_ref_frames.saturating_sub(1);
+    let max_long_num = (fields * sps.max_num_ref_frames).saturating_sub(1);
     let mut ops = Vec::new();
     loop {
         let op = match r.ue_max(6, "memory_management_control_operation")? {
@@ -343,7 +361,7 @@ fn dec_ref_pic_marking(r: &mut BitReader, idr: bool, sps: &Sps) -> Result<RefMar
                 diff_minus1: r.ue_max(max_pic_num - 1, "difference_of_pic_nums_minus1")?,
             },
             2 => Mmco::LongUnused {
-                long_term_pic_num: r.ue_max(max_long, "long_term_pic_num")?,
+                long_term_pic_num: r.ue_max(max_long_num, "long_term_pic_num")?,
             },
             3 => Mmco::ShortToLong {
                 diff_minus1: r.ue_max(max_pic_num - 1, "difference_of_pic_nums_minus1")?,
@@ -369,7 +387,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::bits::BitWriter;
     use crate::ledger::{Ledger, SMALL};
-    use crate::ps::tests::{pps_rbsp, sps_rbsp};
+    use crate::ps::tests::{pps_rbsp, sps_coding_bits, sps_rbsp};
     use crate::ps::{parse_pps, parse_sps};
 
     /// SPS id 3 (11 x 9 macroblocks, 4-bit frame_num, 6-bit POC lsb, 2 reference frames) and
@@ -538,12 +556,246 @@ pub(crate) mod tests {
         w.ue(99);
         w.ue(7);
         w.ue(0);
+        w.u(4, 0); // frame_num
         let err = parse(&w.finish(), 1, 1, &sets).unwrap_err();
         assert_eq!(err, Error::InvalidData("first_mb_in_slice"));
         // Every cut-off of the header fails.
         for n in 0..idr.len() {
             assert!(parse(idr.get(..n).unwrap(), 1, 5, &sets).is_err());
         }
+    }
+
+    /// Like `test_sets(77, false, false)` with frame_mbs_only_flag 0 (a frame of 11 x 18
+    /// macroblocks) and bottom_field_pic_order_in_frame_present_flag set.
+    fn field_sets(poc_type: u32, mbaff: bool) -> ParamSets {
+        let ledger = Ledger::default();
+        ledger.reset(SMALL + (1 << 20)).unwrap();
+        let mut sps = sps_coding_bits(77, poc_type, (11, 9), Some(mbaff), true, None, |_| {});
+        sps.flag(false); // vui_parameters_present_flag
+        let mut pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        pps.bottom_field_pic_order_in_frame_present = true;
+        let mut sets = ParamSets::default();
+        let limits = crate::Limits::default();
+        sets.set_sps(parse_sps(&sps.finish(), &limits).unwrap(), &ledger)
+            .unwrap();
+        sets.set_pps(pps, &ledger).unwrap();
+        sets
+    }
+
+    /// A non-reference I slice header for `field_sets`. `bottom` None is a frame; `deltas`
+    /// are the se(v) values of the picture order count after its lsb, if any.
+    fn i_rbsp(first_mb: u32, bottom: Option<bool>, lsb: Option<u32>, deltas: &[i32]) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(first_mb);
+        w.ue(7);
+        w.ue(0);
+        w.u(4, 0);
+        w.flag(bottom.is_some()); // field_pic_flag
+        if let Some(bottom) = bottom {
+            w.flag(bottom);
+        }
+        if let Some(lsb) = lsb {
+            w.u(6, lsb);
+        }
+        for &d in deltas {
+            w.se(d);
+        }
+        w.se(0); // slice_qp_delta
+        w.ue(1); // disable_deblocking_filter_idc
+        w.finish()
+    }
+
+    /// A reference P slice header for `field_sets(0, _)`, of a bottom field or a frame, with
+    /// one short-term and one long-term operation in the list modification and in the marking.
+    fn p_ref_rbsp(field: bool, refs_minus1: u32, diff_minus1: u32, long_num: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(5);
+        w.ue(0);
+        w.u(4, 5);
+        w.flag(field); // field_pic_flag
+        if field {
+            w.flag(true); // bottom_field_flag
+        }
+        w.u(6, 10);
+        if !field {
+            w.se(0); // delta_pic_order_cnt_bottom
+        }
+        w.flag(true); // num_ref_idx_active_override_flag
+        w.ue(refs_minus1);
+        w.flag(true); // ref_pic_list_modification_flag_l0
+        for v in [0, diff_minus1, 2, long_num, 3] {
+            w.ue(v);
+        }
+        w.flag(true); // adaptive_ref_pic_marking_mode_flag
+        for v in [1, diff_minus1, 2, long_num, 3, 0, 1, 0] {
+            w.ue(v);
+        }
+        w.se(0);
+        w.ue(1);
+        w.finish()
+    }
+
+    #[test]
+    fn field_slices_double_the_index_and_picture_number_ranges() {
+        let sets = field_sets(0, false);
+        // 2 reference frames and a 4-bit frame_num: the largest values of a frame, then of a
+        // field.
+        for (field, refs, diff, long) in [(false, 15, 15, 1), (true, 31, 31, 3)] {
+            let h = parse(&p_ref_rbsp(field, refs, diff, long), 2, 1, &sets).unwrap();
+            assert_eq!((h.field_pic, h.bottom_field), (field, field));
+            assert_eq!(h.frame_num, 5);
+            assert_eq!((h.pic_order_cnt_lsb, h.delta_pic_order_cnt_bottom), (10, 0));
+            assert_eq!(h.num_ref_idx_active, [refs + 1, 0]);
+            let mods = [RefMod::Sub(diff), RefMod::Long(long)];
+            assert_eq!(h.ref_pic_list_modification[0], mods);
+            let ops = vec![
+                Mmco::ShortUnused { diff_minus1: diff },
+                Mmco::LongUnused {
+                    long_term_pic_num: long,
+                },
+                Mmco::ShortToLong {
+                    diff_minus1: 0,
+                    long_term_frame_idx: 1,
+                },
+            ];
+            assert_eq!(h.marking, Some(RefMarking::Adaptive(ops)));
+        }
+        for (field, refs, diff, long, what) in [
+            (false, 16, 0, 0, "num_ref_idx_l0_active_minus1"),
+            (false, 15, 16, 0, "abs_diff_pic_num_minus1"),
+            (false, 15, 0, 2, "long_term_pic_num"),
+            (true, 32, 0, 0, "num_ref_idx_l0_active_minus1"),
+            (true, 31, 32, 0, "abs_diff_pic_num_minus1"),
+            (true, 31, 0, 4, "long_term_pic_num"),
+        ] {
+            let err = parse(&p_ref_rbsp(field, refs, diff, long), 2, 1, &sets).unwrap_err();
+            assert_eq!(err, Error::InvalidData(what));
+        }
+    }
+
+    /// The start of a P or B slice header for `field_sets(0, _)`, up to the picture order
+    /// count, of a top field or a frame.
+    fn inter_start(slice_type: u32, field: bool) -> BitWriter {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(slice_type);
+        w.ue(0);
+        w.u(4, 5);
+        w.flag(field); // field_pic_flag
+        if field {
+            w.flag(false); // bottom_field_flag
+        }
+        w.u(6, 10);
+        if !field {
+            w.se(0); // delta_pic_order_cnt_bottom
+        }
+        w
+    }
+
+    #[test]
+    fn field_b_slices_double_the_list_1_ranges() {
+        let sets = field_sets(0, false);
+        // A non-reference B slice with one short-term operation in the list 1 modification.
+        let b = |field, l0_minus1, l1_minus1, diff_minus1| {
+            let mut w = inter_start(6, field);
+            w.flag(true); // direct_spatial_mv_pred_flag
+            w.flag(true); // num_ref_idx_active_override_flag
+            w.ue(l0_minus1);
+            w.ue(l1_minus1);
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.flag(true); // ref_pic_list_modification_flag_l1
+            for v in [0, diff_minus1, 3] {
+                w.ue(v);
+            }
+            w.se(0);
+            w.ue(1);
+            parse(&w.finish(), 0, 1, &sets)
+        };
+        let h = b(true, 31, 31, 31).unwrap();
+        assert_eq!(h.num_ref_idx_active, [32, 32]);
+        assert_eq!(h.ref_pic_list_modification[1], [RefMod::Sub(31)]);
+        let err = Error::InvalidData("num_ref_idx_l1_active_minus1");
+        assert_eq!(b(true, 31, 32, 0).unwrap_err(), err);
+        assert_eq!(b(false, 15, 16, 0).unwrap_err(), err);
+    }
+
+    #[test]
+    fn long_term_frame_idx_does_not_double_in_a_field() {
+        let sets = field_sets(0, false);
+        // 2 reference frames: index 2 is out of range in mmco 3 and mmco 6.
+        for op in [&[3, 0, 2][..], &[6, 2]] {
+            let mut w = inter_start(5, true);
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.flag(true); // adaptive_ref_pic_marking_mode_flag
+            for &v in op {
+                w.ue(v);
+            }
+            w.ue(0);
+            w.se(0);
+            w.ue(1);
+            let err = parse(&w.finish(), 1, 1, &sets).unwrap_err();
+            assert_eq!(err, Error::InvalidData("long_term_frame_idx"));
+        }
+    }
+
+    #[test]
+    fn pps_default_above_16_references_needs_a_field() {
+        let mut sets = field_sets(0, false);
+        let mut pps = parse_pps(&pps_rbsp((0, 3), false, 0, false, |_| {})).unwrap();
+        pps.bottom_field_pic_order_in_frame_present = true;
+        pps.num_ref_idx_default = [17, 1];
+        // A replacement is not charged to the ledger.
+        sets.set_pps(pps, &Ledger::default()).unwrap();
+        let p = |field| {
+            let mut w = inter_start(5, field);
+            w.flag(false); // num_ref_idx_active_override_flag
+            w.flag(false); // ref_pic_list_modification_flag_l0
+            w.se(0);
+            w.ue(1);
+            parse(&w.finish(), 0, 1, &sets)
+        };
+        assert_eq!(p(true).unwrap().num_ref_idx_active, [17, 0]);
+        let err = Error::InvalidData("num_ref_idx_active");
+        assert_eq!(p(false).unwrap_err(), err);
+    }
+
+    #[test]
+    fn field_slices_have_no_bottom_field_order_count() {
+        let sets = field_sets(0, false);
+        for bottom in [false, true] {
+            let h = parse(&i_rbsp(0, Some(bottom), Some(4), &[]), 0, 1, &sets).unwrap();
+            assert_eq!((h.field_pic, h.bottom_field), (true, bottom));
+            assert_eq!((h.pic_order_cnt_lsb, h.delta_pic_order_cnt_bottom), (4, 0));
+            assert_eq!(h.slice_qp, 23);
+        }
+        let h = parse(&i_rbsp(0, None, Some(4), &[-2]), 0, 1, &sets).unwrap();
+        assert!(!h.field_pic);
+        assert_eq!(h.delta_pic_order_cnt_bottom, -2);
+        // POC type 1: delta_pic_order_cnt[1] is only in a frame.
+        let sets = field_sets(1, false);
+        let h = parse(&i_rbsp(0, Some(true), None, &[3]), 0, 1, &sets).unwrap();
+        assert_eq!(h.delta_pic_order_cnt, [3, 0]);
+        let h = parse(&i_rbsp(0, None, None, &[3, -4]), 0, 1, &sets).unwrap();
+        assert_eq!(h.delta_pic_order_cnt, [3, -4]);
+    }
+
+    #[test]
+    fn first_mb_in_slice_counts_field_macroblocks_or_pairs() {
+        let parses = |mbaff, first_mb, bottom: Option<bool>| {
+            let deltas: &[i32] = if bottom.is_some() { &[] } else { &[0] };
+            let rbsp = i_rbsp(first_mb, bottom, Some(0), deltas);
+            parse(&rbsp, 0, 1, &field_sets(0, mbaff)).map(|h| h.first_mb_in_slice)
+        };
+        let err = Err(Error::InvalidData("first_mb_in_slice"));
+        // A field has 99 macroblocks, the frame 198, an MBAFF frame 99 pairs.
+        for (mbaff, bottom) in [(false, Some(false)), (true, Some(false)), (true, None)] {
+            assert_eq!(parses(mbaff, 98, bottom), Ok(98));
+            assert_eq!(parses(mbaff, 99, bottom), err);
+        }
+        assert_eq!(parses(false, 197, None), Ok(197));
+        assert_eq!(parses(false, 198, None), err);
     }
 
     #[test]

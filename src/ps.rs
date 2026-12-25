@@ -1,10 +1,11 @@
 //! Parameter sets: the sequence parameter set (7.3.2.1.1) with its scaling lists (7.3.2.1.1.1)
 //! and the picture parameter set (7.3.2.2).
 //!
-//! Only what milestone 1 decodes is accepted: profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits,
-//! frame pictures, one slice group. Everything else is `Error::Unsupported`. The VUI (E.1.1) is
-//! parsed and range checked; its colour values, pic_struct_present_flag, the delay lengths of its
-//! HRD parameters and its bitstream_restriction are kept.
+//! Only profile_idc 66, 77, 88 or 100, 4:2:0, 8 bits and one slice group are accepted.
+//! Everything else is `Error::Unsupported`. The parameter sets of field and MBAFF coding parse;
+//! the decoder rejects those pictures. The VUI (E.1.1) is parsed and range checked; its colour
+//! values, pic_struct_present_flag, the delay lengths of its HRD parameters and its
+//! bitstream_restriction are kept.
 
 #![allow(dead_code, reason = "read by the decoding stages of later milestones")]
 
@@ -152,7 +153,7 @@ pub(crate) enum PocType {
     Frame,
 }
 
-/// A sequence parameter set, for the supported subset (frame pictures, 4:2:0, 8 bits).
+/// A sequence parameter set, for the supported subset (4:2:0, 8 bits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sps {
     pub id: u8,
@@ -168,7 +169,12 @@ pub(crate) struct Sps {
     pub max_num_ref_frames: u32,
     pub gaps_in_frame_num_allowed: bool,
     pub width_mbs: u32,
+    /// FrameHeightInMbs (7-18): the height of the frame, also with field coding.
     pub height_mbs: u32,
+    /// frame_mbs_only_flag: false allows field pictures.
+    pub frame_mbs_only: bool,
+    /// mb_adaptive_frame_field_flag: the frames are MBAFF. False with `frame_mbs_only`.
+    pub mb_adaptive_frame_field: bool,
     pub direct_8x8_inference: bool,
     /// Frame cropping in luma samples: left, right, top, bottom.
     pub crop: [u32; 4],
@@ -348,9 +354,9 @@ fn vui_parameters(r: &mut BitReader) -> Result<VuiKept> {
     Ok(kept)
 }
 
-/// A crop offset in chroma units (2 luma samples each, for 4:2:0) as luma samples.
-fn crop_samples(units: u64) -> Result<u32> {
-    u32::try_from(units * 2).map_err(|_| Error::InvalidData("frame cropping"))
+/// A crop offset in crop units of `unit` luma samples as luma samples.
+fn crop_samples(units: u64, unit: u64) -> Result<u32> {
+    u32::try_from(units * unit).map_err(|_| Error::InvalidData("frame cropping"))
 }
 
 /// Parses seq_parameter_set_data() (7.3.2.1.1) from the RBSP of an SPS NAL unit and checks the
@@ -416,11 +422,16 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
     let max_num_ref_frames = r.ue_max(16, "max_num_ref_frames")?;
     let gaps_in_frame_num_allowed = r.flag()?;
     let width_mbs = u64::from(r.ue()?) + 1;
-    let height_mbs = u64::from(r.ue()?) + 1;
-    if !r.flag()? {
-        return Err(Error::Unsupported("interlace"));
-    }
+    let map_units = u64::from(r.ue()?) + 1; // pic_height_in_map_units_minus1
+    let frame_mbs_only = r.flag()?;
+    let mb_adaptive_frame_field = !frame_mbs_only && r.flag()?;
+    // 7-18.
+    let height_mbs = map_units * if frame_mbs_only { 1 } else { 2 };
     let direct_8x8_inference = r.flag()?;
+    // 7.4.2.1.1.
+    if !frame_mbs_only && !direct_8x8_inference {
+        return Err(Error::InvalidData("direct_8x8_inference_flag"));
+    }
 
     let (width, height) = (width_mbs * 16, height_mbs * 16);
     if width > u64::from(limits.max_width) {
@@ -436,20 +447,21 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
 
     let mut crop = [0u32; 4];
     if r.flag()? {
-        // 7.4.2.1.1: CropUnitX and CropUnitY are 2 for 4:2:0 frames, and at least one sample
-        // must be left.
+        // 7.4.2.1.1: for 4:2:0, CropUnitX is 2 and CropUnitY 2, or 4 with field coding
+        // (7-22). At least one sample must be left.
+        let unit_y = if frame_mbs_only { 2 } else { 4 };
         let left = u64::from(r.ue()?);
         let right = u64::from(r.ue()?);
         let top = u64::from(r.ue()?);
         let bottom = u64::from(r.ue()?);
-        if left + right + 1 > width / 2 || top + bottom + 1 > height / 2 {
+        if left + right + 1 > width / 2 || top + bottom + 1 > height / unit_y {
             return Err(Error::InvalidData("frame cropping"));
         }
         crop = [
-            crop_samples(left)?,
-            crop_samples(right)?,
-            crop_samples(top)?,
-            crop_samples(bottom)?,
+            crop_samples(left, 2)?,
+            crop_samples(right, 2)?,
+            crop_samples(top, unit_y)?,
+            crop_samples(bottom, unit_y)?,
         ];
     }
     let kept = if r.flag()? {
@@ -470,6 +482,8 @@ pub(crate) fn parse_sps(rbsp: &[u8], limits: &Limits) -> Result<Sps> {
         gaps_in_frame_num_allowed,
         width_mbs: u32::try_from(width_mbs).map_err(|_| Error::WidthLimit)?,
         height_mbs: u32::try_from(height_mbs).map_err(|_| Error::HeightLimit)?,
+        frame_mbs_only,
+        mb_adaptive_frame_field,
         direct_8x8_inference,
         crop,
         constraint_flags,
@@ -663,6 +677,21 @@ pub(crate) mod tests {
         crop: Option<[u32; 4]>,
         scaling: impl FnOnce(&mut BitWriter),
     ) -> BitWriter {
+        let mbaff = (!frame_mbs_only).then_some(false);
+        sps_coding_bits(profile, poc_type, size_mbs, mbaff, true, crop, scaling)
+    }
+
+    /// [`sps_bits`] with every coding flag: `mbaff` None is frame_mbs_only_flag 1, else it is
+    /// mb_adaptive_frame_field_flag and the height of `size_mbs` is that of a field.
+    pub(crate) fn sps_coding_bits(
+        profile: u32,
+        poc_type: u32,
+        size_mbs: (u32, u32),
+        mbaff: Option<bool>,
+        direct_8x8: bool,
+        crop: Option<[u32; 4]>,
+        scaling: impl FnOnce(&mut BitWriter),
+    ) -> BitWriter {
         let mut w = BitWriter::default();
         w.u(8, profile);
         w.u(8, 0);
@@ -694,11 +723,11 @@ pub(crate) mod tests {
         w.flag(false);
         w.ue(size_mbs.0 - 1);
         w.ue(size_mbs.1 - 1);
-        w.flag(frame_mbs_only);
-        if !frame_mbs_only {
-            w.flag(false);
+        w.flag(mbaff.is_none()); // frame_mbs_only_flag
+        if let Some(mbaff) = mbaff {
+            w.flag(mbaff);
         }
-        w.flag(true); // direct_8x8_inference_flag
+        w.flag(direct_8x8); // direct_8x8_inference_flag
         match crop {
             Some(c) => {
                 w.flag(true);
@@ -846,6 +875,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn field_coding_sps() {
+        // A Main profile SPS with frame_mbs_only_flag 0 and fields of 11 x 9 macroblocks.
+        let field_coding = |mbaff, direct_8x8, crop| {
+            let mut w = sps_coding_bits(77, 0, (11, 9), Some(mbaff), direct_8x8, crop, no_matrix);
+            w.flag(false); // vui_parameters_present_flag
+            w.finish()
+        };
+        for mbaff in [false, true] {
+            let sps = parse(&field_coding(mbaff, true, None)).unwrap();
+            assert!(!sps.frame_mbs_only);
+            assert_eq!(sps.mb_adaptive_frame_field, mbaff);
+            assert_eq!((sps.width_mbs, sps.height_mbs), (11, 18));
+            assert_eq!(sps.info().coded_height, 288);
+        }
+        // CropUnitY is 4, CropUnitX stays 2.
+        let sps = parse(&field_coding(false, true, Some([1, 2, 3, 4]))).unwrap();
+        assert_eq!(sps.crop, [2, 4, 12, 16]);
+        // 72 crop units high: 71 may go, not 72.
+        assert!(parse(&field_coding(false, true, Some([0, 0, 35, 36]))).is_ok());
+        let err = parse(&field_coding(false, true, Some([0, 0, 36, 36]))).unwrap_err();
+        assert_eq!(err, Error::InvalidData("frame cropping"));
+        let err = parse(&field_coding(false, false, None)).unwrap_err();
+        assert_eq!(err, Error::InvalidData("direct_8x8_inference_flag"));
+        // The limits are on the frame, not on the field.
+        let short = Limits {
+            max_height: 287,
+            ..Limits::default()
+        };
+        let err = parse_sps(&field_coding(false, true, None), &short).unwrap_err();
+        assert_eq!(err, Error::HeightLimit);
+    }
+
+    #[test]
     fn scaling_lists_with_fall_back_rule_a() {
         let sps = parse(&sps_rbsp(100, 0, (11, 9), true, None, seq_matrix)).unwrap();
         assert!(sps.scaling_present);
@@ -878,9 +940,6 @@ pub(crate) mod tests {
         let high = sps_rbsp(110, 0, (11, 9), true, None, no_matrix);
         let err = parse(&high).unwrap_err();
         assert_eq!(err, Error::Unsupported("profile_idc"));
-        let interlace = sps_rbsp(77, 0, (11, 9), false, None, no_matrix);
-        let err = parse(&interlace).unwrap_err();
-        assert_eq!(err, Error::Unsupported("interlace"));
         let good = baseline((11, 9), None);
         assert!(parse(good.get(..4).unwrap()).is_err());
     }

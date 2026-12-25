@@ -1741,6 +1741,8 @@ mod tests {
             pps_id: 0,
             idr: false,
             frame_num: 1,
+            field_pic: false,
+            bottom_field: false,
             idr_pic_id: 0,
             pic_order_cnt_lsb: 0,
             delta_pic_order_cnt_bottom: 0,
