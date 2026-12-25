@@ -18,8 +18,14 @@ In a push, a lost field is not hidden as an unpaired one:
 - P and B pictures are refused while the first field of a frame that lost its second is still a
   reference: a frame reference list would skip that frame, a field list would miss the lost field.
 - Such a frame that is sent again from its first field, before another reference picture,
-  replaces the old one, so the P fields of the pair decode. Should that field fail then, the
-  next reference picture is a frame_num gap.
+  replaces the old one (but see below), so the P fields of the pair decode. Should that field
+  fail then, the next reference picture is a frame_num gap.
+- It does not replace the old one if storing that first field changed the marking of another
+  reference (the sliding window or a memory_management_control_operation), which cannot be
+  undone: a P field sent again would be predicted from a shorter list. P and B pictures stay
+  refused while the old frame is a reference. Once the sliding window is full, storing any
+  reference first field does this, so the replacement works only while the window has room
+  (with max_num_ref_frames 1, never after an IDR picture).
 
 ## Why
 

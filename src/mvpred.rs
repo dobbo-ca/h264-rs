@@ -218,7 +218,8 @@ fn sat(v: i32) -> i16 {
 /// corner block 5 * q for all four blocks).
 ///
 /// Errors ([`Error::InvalidData`]): RefPicList1[0] or a derived reference index naming no
-/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0.
+/// picture; MapColToList0 finding refPicCol nowhere in RefPicList0. [`Error::Unsupported`]: a
+/// frame whose colPic is a field pair (Tables 8-6 and 8-8, docs/interlace.md).
 pub(crate) fn direct(
     s: &SliceCtx<'_>,
     f: &Frame,
@@ -228,6 +229,9 @@ pub(crate) fn direct(
     let Some(Some(pic1)) = s.refs_l1.first() else {
         return Err(Error::InvalidData("RefPicList1[0]"));
     };
+    if !s.header.field_pic && pic1.frame.field_pair {
+        return Err(Error::Unsupported("interlace"));
+    }
     let col_mb = pic1.frame.mb(mb_x, mb_y);
     // The co-located block of subMbPartIdx i (8.4.1.2.1).
     let col = |i: usize| {

@@ -1418,6 +1418,11 @@ mod tests {
     /// The IDR picture under an SPS with frame_mbs_only_flag 0 and a height of one field
     /// macroblock: the frame of two I_16x16 macroblocks.
     fn idr_frame() -> Vec<u8> {
+        idr_frame_marked(false)
+    }
+
+    /// [`idr_frame`] with long_term_reference_flag.
+    fn idr_frame_marked(long_term: bool) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.ue(0);
         w.ue(7); // slice_type: I
@@ -1426,8 +1431,8 @@ mod tests {
         w.flag(false); // field_pic_flag
         w.ue(1); // idr_pic_id
         w.u(6, 0);
-        w.flag(false);
-        w.flag(false);
+        w.flag(false); // no_output_of_prior_pics_flag
+        w.flag(long_term);
         w.se(0);
         w.ue(1);
         i16_mb(&mut w);
@@ -1748,6 +1753,89 @@ mod tests {
         assert_eq!(push(p_frame(2, 8)), gap);
     }
 
+    /// The SPS of [`field_sets`]`(1, false)` with max_num_ref_frames 1.
+    fn one_ref_field_sps() -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.u(8, 77); // profile_idc
+        w.u(8, 0);
+        w.u(8, 40); // level_idc
+        w.ue(3); // seq_parameter_set_id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // pic_order_cnt_type
+        w.ue(2); // log2_max_pic_order_cnt_lsb_minus4
+        w.ue(1); // max_num_ref_frames
+        w.flag(false); // gaps_in_frame_num_value_allowed_flag
+        w.ue(0); // pic_width_in_mbs_minus1
+        w.ue(0); // pic_height_in_map_units_minus1
+        w.flag(false); // frame_mbs_only_flag
+        w.flag(false); // mb_adaptive_frame_field_flag
+        w.flag(true); // direct_8x8_inference_flag
+        w.flag(false); // frame_cropping_flag
+        w.flag(false); // vui_parameters_present_flag
+        nal_unit(0x67, &w.finish())
+    }
+
+    #[test]
+    fn a_p_field_sent_again_needs_the_references_its_first_attempt_took() {
+        let cancel = AtomicBool::new(false);
+        let lost = Err(Error::InvalidData("reference field lost"));
+        // max_num_ref_frames 1: storing the P field slid the IDR frame out.
+        let [_, pps] = param_sets(false);
+        let mut dec = mp4(4, &[one_ref_field_sps(), pps]);
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame()).unwrap();
+        push(p_field(false, 1, 4)).unwrap();
+        assert!(push(vec![0x41]).is_err());
+        assert_eq!(push(p_field(false, 1, 4)), lost);
+        assert_eq!(push(p_frame(2, 8)), lost);
+        // A long-term IDR frame and a short-term pair: the P field slid the pair out, and sent
+        // again it would be predicted from the long-term frame alone.
+        let mut dec = mp4(4, &field_sets(1, false));
+        let mut push = |nal: Vec<u8>| dec.push(&sample(4, &[nal]), 0, &cancel);
+        push(idr_frame_marked(true)).unwrap();
+        push(field(false, false, 1, 4, 2, &[30])).unwrap();
+        push(field(true, false, 1, 5, 2, &[40])).unwrap();
+        push(p_field(false, 2, 8)).unwrap();
+        assert!(push(vec![0x41]).is_err());
+        assert_eq!(push(p_field(false, 2, 8)), lost);
+    }
+
+    /// A non-reference B frame of two B_Skip macroblocks in a field coded stream.
+    fn b_skip_frame(frame_num: u32, lsb: u32, spatial: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0);
+        w.ue(6); // slice_type: B
+        w.ue(0);
+        w.u(4, frame_num);
+        w.flag(false); // field_pic_flag
+        w.u(6, lsb);
+        w.flag(spatial); // direct_spatial_mv_pred_flag
+        w.flag(false); // num_ref_idx_active_override_flag
+        w.flag(false); // ref_pic_list_modification_flag_l0
+        w.flag(false); // ref_pic_list_modification_flag_l1
+        w.se(0);
+        w.ue(1);
+        w.ue(2); // mb_skip_run
+        nal_unit(0x01, &w.finish())
+    }
+
+    #[test]
+    fn direct_prediction_from_a_field_pair_in_a_frame_is_unsupported() {
+        for spatial in [false, true] {
+            let mut dec = api();
+            let mut nals = field_sets(1, false).to_vec();
+            nals.extend([
+                idr_frame(),
+                p_field(false, 1, 4),
+                p_field(true, 1, 5),
+                b_skip_frame(2, 2, spatial),
+            ]);
+            let r = push_all(&mut dec, &nals);
+            assert_eq!(r[..5], [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]);
+            assert_eq!(r[5], Err(Error::Unsupported("interlace")), "{spatial}");
+        }
+    }
+
     #[test]
     fn a_p_field_predicts_from_the_fields_of_its_list() {
         let mut dec = mp4(4, &field_sets(1, false));
@@ -1887,6 +1975,16 @@ mod tests {
         dec.flush().unwrap();
         let want = [(0, vec![(5, vec![1]), (5, vec![2])])];
         assert_eq!(pull_sei(&mut dec), want);
+    }
+
+    #[test]
+    fn the_p_field_fuzz_seed_decodes() {
+        // Two field pairs: an I field and three P fields with fractional vectors, references of
+        // both parities. The tiers target has the same file.
+        let seed = include_bytes!("../tests/fuzz/corpus/annexb/p-fields.264");
+        let cancel = AtomicBool::new(false);
+        let pictures = crate::decode(seed, &Options::default(), &Limits::default(), &cancel);
+        assert_eq!(pictures.map(|p| p.len()), Ok(2));
     }
 
     /// The header of a B field slice, without slice_data().
