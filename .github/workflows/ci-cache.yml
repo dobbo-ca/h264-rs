@@ -4,7 +4,7 @@ name: ci-cache
 on:
   push:
     branches: [main]
-    paths: [Cargo.lock, Cargo.toml, rust-toolchain.toml, tests/parity/corpus.toml, tests/parity/gates, .github/workflows/ci-cache.yml]
+    paths: [Cargo.lock, Cargo.toml, rust-toolchain.toml, tests/parity/corpus.toml, tests/phone/corpus.toml, tests/phone/lib.sh, .github/workflows/ci-cache.yml]
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -28,19 +28,61 @@ jobs:
           rustup toolchain install
           cargo clippy --locked --all-targets
           cargo test --locked --no-run
+  gates:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.o.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      # Every gate of corpus.toml, not only tests/parity/gates: a PR that adds a gate finds its data.
+      - id: o
+        run: |
+          list=$(sed -n 's/^gate = "\(.*\)"$/\1/p' tests/parity/corpus.toml | jq -Rsc 'split("\n") | map(select(. != "")) | unique')
+          echo "list=$list" >> "$GITHUB_OUTPUT"
   parity-data:
+    needs: gates
+    name: parity-data (${{ matrix.gate }})
+    strategy:
+      fail-fast: false
+      max-parallel: 4 # 4 downloads each (fetch.sh): go easy on the ITU server.
+      matrix:
+        gate: ${{ fromJSON(needs.gates.outputs.list) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, persist-credentials: false }
-      - id: o
-        run: echo "gates=$(cat tests/parity/gates)" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: parity-data
-          key: parity-data-${{ hashFiles('tests/parity/corpus.toml') }}-${{ steps.o.outputs.gates }}
+          key: parity-${{ matrix.gate }}-${{ hashFiles('tests/parity/corpus.toml') }}
+          restore-keys: parity-${{ matrix.gate }}-
+      # Only the zips are kept: parity.yml extracts them again.
       - if: steps.cache.outputs.cache-hit != 'true'
-        env: { GATES: "${{ steps.o.outputs.gates }}" }
-        run: sh tests/parity/fetch.sh parity-data "$GATES"
+        env: { GATE: "${{ matrix.gate }}" }
+        run: |
+          sh tests/parity/fetch.sh parity-data "$GATE"
+          rm -rf parity-data/x
+  phone-streams:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: phone-streams
+          key: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-${{ hashFiles('tests/phone/corpus.toml') }}
+          restore-keys: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          CLIPS: ${{ github.workspace }}/phone-streams
+        run: sh tests/phone/warm.sh

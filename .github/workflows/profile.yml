@@ -5,14 +5,10 @@ on:
       base:
         description: 'Commit to compare with (default: origin/main)'
         default: ''
-  workflow_call:
-    inputs:
-      ref: { description: 'PR head to check out (set by pr.yml)', type: string, required: true }
-      base: { description: 'commit to compare with (set by pr.yml)', type: string, required: true }
 permissions:
   contents: read
 concurrency:
-  group: profile-${{ inputs.ref || github.ref }}
+  group: profile-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   # Not a check: where the oracle spends its time (tests/profile/profile.sh), in the job summary.
@@ -25,7 +21,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false, fetch-depth: 0 }
+        with: { lfs: false, persist-credentials: false, fetch-depth: 0 }
       - name: Install ffmpeg, GNU time and perf
         run: |
           sudo apt-get update

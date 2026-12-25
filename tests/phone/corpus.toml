@@ -1,6 +1,6 @@
 # Openly licensed H.264 camera clips (docs/parity.md). fetch.sh downloads them in CI only and checks
-# size and sha256; they are never committed, cached or uploaded. author is given for CC-BY clips
-# (see NOTICE).
+# size and sha256. They are never committed or uploaded, and only the extracted video stream is
+# cached (lib.sh). author is given for CC-BY clips (see NOTICE).
 
 [[clip]]
 id = "hnc-trung-than-lang"

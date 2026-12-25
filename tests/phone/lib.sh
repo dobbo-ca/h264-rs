@@ -1,11 +1,13 @@
-# Sourced by run.sh and speed.sh. CI only. Most clips carry a location payload: nothing here may
-# print a url, a file or any metadata, and no media outlives the script (docs/parity.md).
+# Sourced by run.sh, speed.sh and warm.sh. CI only. Most clips carry a location payload: nothing
+# here may print a url, a file or any metadata, and no media outlives the script (docs/parity.md),
+# but for the extracted video stream, without the container's metadata, that $CLIPS keeps.
 phone=$(dirname "$0")
 : "${H264_ORACLE:?H264_ORACLE not set}"
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 w=$(mktemp -d) || exit 1
 trap 'rm -rf "$w"' EXIT
 trap 'exit 1' HUP INT TERM
+[ -z "${CLIPS:-}" ] || mkdir -p "$CLIPS"
 
 clips() { sed -n 's/^id = "\(.*\)"$/\1/p' "$phone/corpus.toml"; }
 
@@ -17,29 +19,36 @@ field() {
 }
 
 # fetch <id> <out>: downloads the clip, checks size and sha256, extracts the Annex B stream to
-# <out> and deletes the original.
+# <out> and deletes the original. With $CLIPS set, the stream is kept there under the sha256 of the
+# original (ci-cache.yml saves it from main) and a kept one is used without a download.
 fetch() {
   url=$(field "$1" url) size=$(field "$1" size) sum=$(field "$1" sha256)
+  kept=${CLIPS:+$CLIPS/$sum.h264}
+  if [ -f "$kept" ]; then
+    cp "$kept" "$2"
+    return
+  fi
   try=0
   while :; do
-    rm -f "$w/original"
-    curl -fsL --retry 3 -o "$w/original" "$url" 2> /dev/null
-    got=$(stat -c %s "$w/original" 2> /dev/null || echo 0)
+    rm -f "$2.original"
+    curl -fsL --retry 3 -o "$2.original" "$url" 2> /dev/null
+    got=$(stat -c %s "$2.original" 2> /dev/null || echo 0)
     [ "$got" = "$size" ] && break
     try=$((try + 1))
-    [ $try -lt 5 ] || { echo "$1: size $got, want $size"; rm -f "$w/original"; return 1; }
+    [ $try -lt 5 ] || { echo "$1: size $got, want $size"; rm -f "$2.original"; return 1; }
     sleep $((try * 20))
   done
   rc=0
-  if ! echo "$sum  $w/original" | sha256sum -c --status; then
+  if ! echo "$sum  $2.original" | sha256sum -c --status; then
     echo "$1: sha256 mismatch"
     rc=1
-  elif ! ffmpeg -nostdin -v error -i "$w/original" -map 0:v:0 -c:v copy \
+  elif ! ffmpeg -nostdin -v error -i "$2.original" -map 0:v:0 -c:v copy \
     -bsf:v h264_mp4toannexb -f h264 "$2" 2> /dev/null; then
     echo "$1: extract failed"
     rc=1
   fi
-  rm -f "$w/original"
+  rm -f "$2.original"
+  [ $rc != 0 ] || [ -z "$kept" ] || cp "$2" "$kept"
   return $rc
 }
 

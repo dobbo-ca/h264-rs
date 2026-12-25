@@ -9,8 +9,58 @@ permissions:
 concurrency:
   group: corpus-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
+env:
+  # The extracted video streams, saved from main by ci-cache.yml (tests/phone/lib.sh).
+  CLIPS: ${{ github.workspace }}/phone-streams
 jobs:
-  corpus:
+  # run.sh takes the clips from the job index and the job count, so every clip is in one shard.
+  clips:
+    name: clips (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.ref }}", lfs: false, persist-credentials: false }
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "ffmpeg: $(ffmpeg -version | head -n 1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build the oracle
+        run: cargo build --locked --release --example oracle
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: phone-streams
+          key: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-${{ hashFiles('tests/phone/corpus.toml') }}
+          restore-keys: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-
+      - name: Compare the phone clips with ffmpeg
+        env:
+          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
+          SHARD: ${{ strategy.job-index }}
+          SHARDS: ${{ strategy.job-total }}
+        run: sh tests/phone/run.sh
+
+  # One input per runner, so a timing has the machine to itself. "exact" is a check (the 4K
+  # streams against ffmpeg), "speed" is a report.
+  speed:
+    name: speed (${{ matrix.input }}, ${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { input: 1080p, part: speed }
+          - { input: 4k, part: exact }
+          - { input: 4k, part: speed }
+          - { input: 4k-max-dpb, part: exact }
+          - { input: 4k-max-dpb, part: speed }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -27,13 +77,14 @@ jobs:
           rustup toolchain install "$channel" --profile minimal
       - name: Build the oracle
         run: cargo build --locked --release --example oracle
-      # The clips are never cached or uploaded (docs/parity.md).
-      - name: Compare the phone clips with ffmpeg
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: phone-streams
+          key: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-${{ hashFiles('tests/phone/corpus.toml') }}
+          restore-keys: phone-streams-${{ hashFiles('tests/phone/lib.sh') }}-
+      - name: ${{ matrix.part == 'exact' && 'Compare with ffmpeg' || 'Report speed and memory' }}
         env:
           H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
-        run: sh tests/phone/run.sh
-      - name: Report speed and memory
-        if: success() || failure()
-        env:
-          H264_ORACLE: ${{ github.workspace }}/target/release/examples/oracle
-        run: sh tests/phone/speed.sh
+          INPUT: ${{ matrix.input }}
+          PART: ${{ matrix.part }}
+        run: sh tests/phone/speed.sh "$INPUT" "$PART"
