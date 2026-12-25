@@ -561,7 +561,7 @@ mod tests {
     fn only_the_partition_is_written_and_no_reference_writes_nothing() {
         let a = flat(40);
         let mut dst = flat(9);
-        predict_bi(&mut dst, (8, 8), (8, 8), [Some((&a, [0, 0])), None], None, FRAMES);
+        predict_bi( &mut dst, (8, 8), (8, 8), [Some((&a, [0, 0])), None], None, FRAMES, );
         assert_eq!([px(&dst, 0, 8, 8), px(&dst, 0, 15, 15)], [40, 40]);
         assert_eq!(
             [px(&dst, 0, 7, 8), px(&dst, 0, 8, 16), px(&dst, 1, 4, 3)],
