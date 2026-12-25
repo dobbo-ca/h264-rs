@@ -649,8 +649,10 @@ const LAST8: [u8; 63] = [
 /// unavailable neighbour counts 1 for an intra and 0 for an inter macroblock);
 /// significant_coeff_flag, last_significant_coeff_flag and coeff_abs_level_minus1 by 9.3.3.1.3,
 /// coeff_sign_flag bypass. `Luma8x8` has no coded_block_flag and takes the ctxIdxInc of the
-/// first two from Table 9-43. `coeff` shorter than maxNumCoeff, or a level magnitude above 2^16
-/// (bounded Exp-Golomb suffix), is InvalidData.
+/// first two from Table 9-43. With `c.field` the two flags of the other blocks have the contexts
+/// of field coded blocks (Table 9-34); `Luma8x8` is for frame coded blocks only. `coeff` shorter
+/// than maxNumCoeff, or a level magnitude above 2^16 (bounded Exp-Golomb suffix), is
+/// InvalidData.
 pub(crate) fn residual_block(
     c: &mut Cabac<'_>,
     nb: Nb<'_>,
@@ -685,7 +687,8 @@ pub(crate) fn residual_block(
     let (sig_base, last_base, abs_base) = if cat5 {
         (402, 417, 426)
     } else {
-        (105 + sig_off, 166 + sig_off, 227 + abs_off)
+        let (sig, last) = if c.field { (277, 338) } else { (105, 166) };
+        (sig + sig_off, last + sig_off, 227 + abs_off)
     };
     let chroma_dc = matches!(blk, Block::ChromaDc(_));
     let mut sig = [false; 64];
@@ -1236,7 +1239,7 @@ mod tests {
 
     /// 7.3.5.3.3 with the context indices of Tables 9-34, 9-40 and 9-43, for a block without
     /// neighbours in an inter macroblock (coded_block_flag ctxIdxInc 0).
-    fn put_residual(e: &mut Encoder, blk: Block, lv: &[i32]) {
+    fn put_residual(e: &mut Encoder, blk: Block, field: bool, lv: &[i32]) {
         let (cbf_off, sig_off, abs_off) = offs(blk);
         let cdc = matches!(blk, Block::ChromaDc(_));
         let cat5 = matches!(blk, Block::Luma8x8(_));
@@ -1251,7 +1254,8 @@ mod tests {
             let (sig_ctx, last_ctx) = if cat5 {
                 (402 + usize::from(SIG8[i]), 417 + usize::from(LAST8[i]))
             } else {
-                (105 + sig_off + inc, 166 + sig_off + inc)
+                let (sig, last) = if field { (277, 338) } else { (105, 166) };
+                (sig + sig_off + inc, last + sig_off + inc)
             };
             e.decision(sig_ctx, l != 0);
             if l != 0 {
@@ -1359,7 +1363,11 @@ mod tests {
             Block::Luma8x8(2),
         ];
         let cur = mb(MbKind::Inter);
-        for blk in blocks {
+        for (blk, field) in blocks.iter().flat_map(|&b| [(b, false), (b, true)]) {
+            // No field coded 8x8 block yet.
+            if field && matches!(blk, Block::Luma8x8(_)) {
+                continue;
+            }
             let n = blk.max_num_coeff();
             let mut cases: Vec<Vec<i32>> = vec![vec![0; n]];
             // Without a coded_block_flag an 8x8 block cannot be all zero.
@@ -1385,11 +1393,14 @@ mod tests {
                 let got = run(
                     Some(1),
                     true,
-                    |e| put_residual(e, blk, &lv),
-                    |c| residual_block(c, Nb::default(), &cur, blk, &mut out),
+                    |e| put_residual(e, blk, field, &lv),
+                    |c| {
+                        c.field = field;
+                        residual_block(c, Nb::default(), &cur, blk, &mut out)
+                    },
                 );
-                assert_eq!(usize::from(got.unwrap()), want, "{blk:?} {lv:?}");
-                assert_eq!(out.get(..n).unwrap(), &lv[..], "{blk:?}");
+                assert_eq!(usize::from(got.unwrap()), want, "{blk:?} {field} {lv:?}");
+                assert_eq!(out.get(..n).unwrap(), &lv[..], "{blk:?} {field}");
             }
         }
     }

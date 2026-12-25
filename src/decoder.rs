@@ -65,11 +65,11 @@ fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
 }
 
-/// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures with CABAC or
-/// 8x8 transforms.
+/// What is not decoded yet (docs/interlace.md): MBAFF frames, and field pictures with 8x8
+/// transforms.
 fn supported(h: &SliceHeader, sps: &Sps, pps: &Pps) -> Result<()> {
     let ok = if h.field_pic {
-        !pps.cabac && !pps.transform_8x8_mode
+        !pps.transform_8x8_mode
     } else {
         !sps.mb_adaptive_frame_field
     };
