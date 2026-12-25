@@ -32,10 +32,10 @@ pub(crate) type ListScale8 = [[i32; 64]; 6];
 pub(crate) type LevelScale8 = [ListScale8; 2];
 
 /// Table 8-13, zig-zag row: raster position `4 * i + j` of c_ij for scan index idx.
-pub(crate) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// Table 8-13, field scan row: as [`ZIGZAG`], for the coefficient levels of a field macroblock.
-pub(crate) const FIELD: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+const FIELD: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
 
 /// Table 8-14, 8x8 zig-zag row: raster position `8 * i + j` of c_ij for scan index idx.
 const ZIGZAG8: [usize; 64] = [
@@ -131,7 +131,8 @@ fn hadamard4(v: [i32; 4]) -> [i32; 4] {
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
-pub(crate) fn luma_dc(c: &[i32; 16], qp: u8, ls: &ListScale, scan: &[usize; 16]) -> [i32; 16] {
+pub(crate) fn luma_dc(c: &[i32; 16], qp: u8, ls: &ListScale, field: bool) -> [i32; 16] {
+    let scan = if field { &FIELD } else { &ZIGZAG };
     let mut m = [0i32; 16];
     for (&v, &pos) in c.iter().zip(scan.iter()) {
         m[pos] = v;
@@ -185,12 +186,29 @@ pub(crate) fn chroma_dc(c: &[i32; 4], qp: u8, ls: &ListScale) -> [i32; 4] {
 /// `c[0]` is ignored and `c[1..]` are scan positions 1..=15, so the caller puts the 15
 /// Intra16x16ACLevel or ChromaACLevel values at `c[1..]`). `dc`: for Intra_16x16 luma and for
 /// chroma, the already scaled DC from [`luma_dc`] or [`chroma_dc`], stored as d_00 unchanged;
-/// None for Intra_4x4 luma, where c_00 is scaled like the others. Returns d in raster order.
+/// None for Intra_4x4 luma, where c_00 is scaled like the others. `field`: the levels are in
+/// field scan order, not zig-zag. Returns d in raster order.
+pub(crate) fn dequant_4x4(
+    c: &[i32; 16],
+    dc: Option<i32>,
+    qp: u8,
+    ls: &ListScale,
+    field: bool,
+) -> [i32; 16] {
+    // A copy of the loop per scan: with the table known, its positions need no bounds checks.
+    if field {
+        dequant_scan(c, dc, qp, ls, &FIELD)
+    } else {
+        dequant_scan(c, dc, qp, ls, &ZIGZAG)
+    }
+}
+
+#[inline(always)]
 #[allow(
     clippy::indexing_slicing,
     reason = "fixed-size arrays, every index below 16 or 6"
 )]
-pub(crate) fn dequant_4x4(
+fn dequant_scan(
     c: &[i32; 16],
     dc: Option<i32>,
     qp: u8,
@@ -524,7 +542,7 @@ mod tests {
         let mut c = [0i32; 16];
         c[0] = 1;
         // qp 24: d00 = 160, every residual sample (160 + 32) >> 6 = 3.
-        let d = dequant_4x4(&c, None, 24, &ls[0], &ZIGZAG);
+        let d = dequant_4x4(&c, None, 24, &ls[0], false);
         assert_eq!(d[0], 160);
         let mut plane = [100u8; 16];
         idct_add(&mut plane, 4, 0, 0, &d);
@@ -538,10 +556,10 @@ mod tests {
         c[1] = 1;
         c[2] = 1;
         c[15] = 1;
-        let d = dequant_4x4(&c, None, 24, &ls[0], &ZIGZAG);
+        let d = dequant_4x4(&c, None, 24, &ls[0], false);
         assert_eq!((d[1], d[4], d[15]), (208, 208, 16 * 16));
         // qp 0: (c * LS + 8) >> 4.
-        let d = dequant_4x4(&c, None, 0, &ls[0], &ZIGZAG);
+        let d = dequant_4x4(&c, None, 0, &ls[0], false);
         assert_eq!((d[1], d[4], d[15]), (13, 13, 16));
     }
 
@@ -550,7 +568,7 @@ mod tests {
         let ls = level_scale(&flat());
         let mut c = [0i32; 16];
         c[0] = 99;
-        assert_eq!(dequant_4x4(&c, Some(-7), 30, &ls[0], &ZIGZAG)[0], -7);
+        assert_eq!(dequant_4x4(&c, Some(-7), 30, &ls[0], false)[0], -7);
     }
 
     #[test]
@@ -559,12 +577,12 @@ mod tests {
         let mut c = [0i32; 16];
         c[0] = 1;
         // qp 36: f = 1 everywhere, dcY = 1 * 160 << 0.
-        assert_eq!(luma_dc(&c, 36, &ls[0], &ZIGZAG), [160; 16]);
+        assert_eq!(luma_dc(&c, 36, &ls[0], false), [160; 16]);
         // Scan index 1 is c01: f_ij = (+1, +1, -1, -1) along j; block (row 0, col 2) is
         // luma4x4BlkIdx 4.
         let mut c = [0i32; 16];
         c[1] = 1;
-        let dc = luma_dc(&c, 36, &ls[0], &ZIGZAG);
+        let dc = luma_dc(&c, 36, &ls[0], false);
         assert_eq!(dc[0], 160);
         assert_eq!(dc[1], 160);
         assert_eq!(dc[4], -160);
@@ -573,7 +591,7 @@ mod tests {
         // Low qp rounds: qp 0: (1 * 160 + 32) >> 6 = 3.
         c = [0; 16];
         c[0] = 1;
-        assert_eq!(luma_dc(&c, 0, &ls[0], &ZIGZAG), [3; 16]);
+        assert_eq!(luma_dc(&c, 0, &ls[0], false), [3; 16]);
     }
 
     #[test]
@@ -584,14 +602,14 @@ mod tests {
         for (idx, v) in c_ij.into_iter().enumerate() {
             let mut c = [0i32; 16];
             c[idx] = 1;
-            let d = dequant_4x4(&c, None, 24, &ls[0], &FIELD);
+            let d = dequant_4x4(&c, None, 24, &ls[0], true);
             let want = Some(4 * (v / 10) + v % 10);
             assert_eq!(d.iter().position(|&v| v != 0), want, "{idx}");
         }
         // The luma DC levels too: scan index 1 is c10, rows of dcY (+1, +1, -1, -1).
         let mut c = [0i32; 16];
         c[1] = 1;
-        let dc = luma_dc(&c, 36, &ls[0], &FIELD);
+        let dc = luma_dc(&c, 36, &ls[0], true);
         assert_eq!((dc[1], dc[2], dc[8]), (160, 160, -160));
     }
 
@@ -635,10 +653,10 @@ mod tests {
         let ls = level_scale(&flat());
         for qp in [0u8, 23, 24, 35, 36, 51, 255] {
             let c16 = [i32::MAX; 16];
-            let d = dequant_4x4(&c16, None, qp, &ls[0], &FIELD);
+            let d = dequant_4x4(&c16, None, qp, &ls[0], true);
             let mut plane = [128u8; 16];
             idct_add(&mut plane, 4, 0, 0, &d);
-            let _ = luma_dc(&[i32::MIN; 16], qp, &ls[0], &FIELD);
+            let _ = luma_dc(&[i32::MIN; 16], qp, &ls[0], true);
             let _ = chroma_dc(&[i32::MAX, i32::MIN, i32::MAX, i32::MIN], qp, &ls[1]);
         }
         let mut plane = [0u8; 16];
