@@ -1843,7 +1843,8 @@ mod tests {
                 field(true, false, 1, 9, 2, &[40]),
                 b_skip_frame(2, 4, spatial),
             ]);
-            let r = push_all(&mut dec, &nals); assert!(r.iter().all(Result::is_ok), "{spatial}: {r:?}");
+            let r = push_all(&mut dec, &nals);
+            assert!(r.iter().all(Result::is_ok), "{spatial}: {r:?}");
         }
     }
 
