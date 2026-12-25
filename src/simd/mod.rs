@@ -7,6 +7,7 @@
 
 pub(crate) mod deblock;
 pub(crate) mod mc;
+pub(crate) mod transform;
 
 use std::sync::OnceLock;
 #[cfg(fuzzing)]

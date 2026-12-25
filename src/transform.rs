@@ -16,6 +16,7 @@
 
 use crate::frame::blk_at;
 use crate::ps::ScalingMatrix;
+use crate::simd;
 
 /// LevelScale4x4(m, i, j) of one scaling list (8-313): `[qP % 6][4 * i + j]`.
 pub(crate) type ListScale = [[i32; 16]; 6];
@@ -297,6 +298,10 @@ fn add_rows<const N: usize>(
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
 pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+    #[cfg(target_arch = "aarch64")]
+    if simd::transform::add4(plane, stride, x, y, d) {
+        return;
+    }
     // With only d_00 non-zero both passes copy it to every h_ij, whatever its value.
     let mut h = [[d[0]; 4]; 4];
     if d.iter().skip(1).any(|&v| v != 0) {
@@ -321,7 +326,7 @@ pub(crate) fn idct_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 16 or 4"
 )]
-fn idct_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
+pub(crate) fn idct_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 16]) {
     let mut f = [0i32; 16];
     for i in 0..4 {
         let r = idct4([d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3]]);
@@ -457,6 +462,9 @@ fn idct8(d: [i32; 8]) -> [i32; 8] {
     reason = "fixed-size arrays, every index below 64 or 8"
 )]
 pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+    if simd::transform::add8(plane, stride, x, y, d) {
+        return;
+    }
     // With only d_00 non-zero both passes copy it to every m_ij, whatever its value.
     let mut m = [[d[0]; 8]; 8];
     if d.iter().skip(1).any(|&v| v != 0) {
@@ -481,7 +489,7 @@ pub(crate) fn idct8_add(plane: &mut [u8], stride: usize, x: usize, y: usize, d: 
     clippy::needless_range_loop,
     reason = "fixed-size arrays, every index below 64 or 8"
 )]
-fn idct8_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
+pub(crate) fn idct8_add_ref(plane: &mut [u8], stride: usize, x: usize, y: usize, d: &[i32; 64]) {
     let mut g = [0i32; 64];
     for i in 0..8 {
         let r = idct8(std::array::from_fn(|j| d[8 * i + j]));

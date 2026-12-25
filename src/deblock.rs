@@ -137,7 +137,9 @@ fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2], min_y: i32) -> bool {
 fn uniform_motion(m: &MbInfo) -> bool {
     (0..2).all(|list| {
         let (idx, id, mv) = (m.ref_idx_lx(list), m.ref_id_lx(list), m.mv_lx(list));
-        *idx == [idx[0]; 4] && *id == [id[0]; 4] && *mv == [mv[0]; 16]
+        // A fold for `mv`: `==` on its 64 bytes is a call to memcmp.
+        let one_mv = mv.iter().fold(true, |same, &v| same & (v == mv[0]));
+        *idx == [idx[0]; 4] && *id == [id[0]; 4] && one_mv
     })
 }
 
@@ -1459,6 +1461,26 @@ mod tests {
             }
         }
         m
+    }
+
+    #[test]
+    fn uniform_motion_sees_every_block() {
+        let same = bi((1, [8, -8]), (2, [4, 4]));
+        assert!(uniform_motion(&same));
+        for blk in 0..16 {
+            for c in 0..2 {
+                let (mut l0, mut l1) = (same, same);
+                l0.mv[blk][c] += 1;
+                l1.mv_l1[blk][c] += 1;
+                assert!(!uniform_motion(&l0) && !uniform_motion(&l1), "{blk} {c}");
+            }
+        }
+        for q in 0..4 {
+            let mut m = [same; 4];
+            (m[0].ref_idx[q], m[1].ref_idx_l1[q]) = (1, 1);
+            (m[2].ref_id[q], m[3].ref_id_l1[q]) = (3, 3);
+            assert!(m.iter().all(|m| !uniform_motion(m)), "{q}");
+        }
     }
 
     #[test]
