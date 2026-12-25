@@ -103,8 +103,8 @@ fn motion(m: &MbInfo, blk: usize) -> [Option<Mv>; 2] {
 
 /// The bS 1 motion rules of 8.7.2.1 (mixedModeEdgeFlag 0): the pictures are compared as a
 /// multiset, without regard to the list or the index (NOTE 1). Vertical components differ from
-/// `min_y` quarter samples on: 4, and 2 in a field picture, whose units are field samples
-/// (NOTE 3).
+/// `min_y` quarter samples on: 4, and 2 in a field picture or for a field macroblock of
+/// an MBAFF frame, whose units are field samples (NOTE 3).
 fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2], min_y: i32) -> bool {
     let far = |a: [i16; 2], b: [i16; 2]| {
         (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
@@ -134,7 +134,8 @@ fn motion_differs(p: [Option<Mv>; 2], q: [Option<Mv>; 2], min_y: i32) -> bool {
 
 /// The bS (8.7.2.1) of each 4-sample segment of luma edge `n` (0..4), vertical or horizontal, of
 /// `q`; `p` is the left or upper macroblock for `n` 0 and `q` itself otherwise, `coded_p` and
-/// `coded_q` their [`coded_mask`], `field` set in a field picture. Intra: 4 on a macroblock
+/// `coded_q` their [`coded_mask`], `field` set in a field picture or for a field
+/// macroblock of an MBAFF frame. Intra: 4 on a macroblock
 /// edge (3 on a horizontal one in a field), else 3; 2 when either block is coded; 1 when the
 /// number of motion vectors or the set of reference pictures differs, or the vectors differ as
 /// the four bS 1 rules of 8.7.2.1 say ([`motion_differs`]).

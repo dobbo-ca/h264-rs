@@ -15,6 +15,7 @@ src/poc.rs        POC 0/1/2                  src/dpb.rs     marking, MMCO, gaps,
 src/reflist.rs    P/B list init + modification
 src/cavlc.rs      9.2 residual tables        src/cabac.rs   engine + H.264 context tables
 src/mb.rs         macroblock_layer, mb_pred, sub_mb_pred, residual (both entropy modes)
+src/mbaff.rs      MBAFF neighbouring locations (interlace.md)     src/sei.rs  SEI messages
 src/intra.rs      4x4, 8x8 (reference filter), 16x16, chroma, constrained intra
 src/mvpred.rs     MV prediction, P_Skip, direct spatial/temporal   src/mc.rs  6-tap luma, chroma bilinear
 src/weight.rs     explicit + implicit weighted prediction          src/transform.rs  4x4/8x8 IDCT, DC transforms, dequant
@@ -24,13 +25,13 @@ tests/  unit tests and synthetic streams;  tests/parity/ (CI only);  tests/fuzz/
 docs/   design.md, limits.md, parity.md, decisions/
 ```
 
-Only the files up to `src/slice.rs`, plus `lib.rs`, exist after M1a's first pull request. The rest are added by the sub-milestones in section 2.
+Only the files up to `src/slice.rs`, plus `lib.rs`, exist after M1a's first pull request. The rest are added by the sub-milestones in section 2. `mbaff.rs` and `sei.rs` came after milestone 1.
 
 API (the same shape as the HEVC crate in this family, plus one streaming type so that callers can decode long videos one frame at a time):
 - `decode(stream, &Options, &Limits, &AtomicBool) -> Result<Vec<Picture>>`, `decode_into`, `probe -> Info`.
-- `Decoder::new(&Limits)`, `push_nal(&[u8], &cancel)`, `next_picture() -> Option<Picture>`, `flush()`. `decode` wraps it.
+- `Decoder::new(Options, Limits)`, `push_nal(&[u8], &cancel)`, `next_picture() -> Option<Picture>`, `flush()`. `decode` wraps it.
 - `Picture` holds `info`, three 8-bit planes (Y, Cb, Cr, cropped) and the POC.
-- Unsupported features (interlace, FMO/ASO, 4:2:2, more than 8 bits, SP/SI, data partitioning) give `Error::Unsupported`, never a panic.
+- Unsupported features (FMO, 4:2:2, more than 8 bits, SP/SI, data partitioning) give `Error::Unsupported`, never a panic. Interlace was outside milestone 1 and was added later (`interlace.md`).
 
 Rules for all code: no panics on any input, checked arithmetic on every value derived from the bitstream, and every allocation that scales with the input is charged to the ledger against `Limits::max_alloc`. Allocations bounded by the syntax (for example the 255-entry POC offset list) are covered by the fixed `ledger::SMALL` reserve.
 

@@ -1,6 +1,6 @@
 # Interlaced decoding: PAFF, then MBAFF
 
-Design for issue #34. Status: proposed, no code yet.
+Design for issue #34. Status: implemented; gates i1 to i9 are in `tests/parity/gates`.
 
 **Bar:** bit exact on the 73 interlaced 8-bit 4:2:0 conformance streams below, against both oracles
 of `parity.md` (the JVT yuv and ffmpeg), with no measurable loss on the progressive clips.
@@ -257,7 +257,8 @@ non-reference field of the same `frame_num` cannot occur in a conforming stream 
   so (`lib.rs:325-360`).
 - A picture that does not complete the pair, an IDR picture or `flush` closes the frame unpaired.
 - If the second field fails to decode, the frame is not output. Its first field stays available as a
-  reference, and the push returns the error.
+  reference, and the push returns the error; but in a push, P and B pictures are refused while it is
+  one (`decisions/0004`).
 
 The oracle's `--avcc` mode starts a sample at each slice with `first_mb_in_slice` 0, so it tests one
 sample per field. A unit test in `decoder.rs` covers both fields in one sample.
@@ -357,7 +358,7 @@ The initial values of all 1024 contexts are already in `cabac_tables.rs`.
 - The vertical chroma vector shifts when the parities differ (Table 8-10): reference bottom and
   current top, -2; reference top and current bottom, +2, in units of 1/8 chroma sample.
 - In an MBAFF field macroblock, refIdx >> 1 selects the frame, and refIdx & 1 the opposite parity:
-  `ref_pic` (`mb.rs:604`). No second list is built.
+  each slice builds the field lists of both parities once (`mbaff::FieldSlice`).
 - `predict_bi` (`mc.rs:301`) writes through the row offset and step of the macroblock.
 
 ### Weighted prediction (8.4.2.3)
@@ -407,7 +408,7 @@ the check that is new in each. A pull request that passes a gate appends it to `
 | 13 | MBAFF with CABAC | **gate i7** |
 | 14 | MBAFF with the 8x8 transform | **gate i8** |
 | 15 | Field pairs and MBAFF frames together: the remaining rows of Tables 8-6 and 8-8 | **gate i9** |
-| 16 | `limits.md`, README, API docs, report | none new |
+| 16 | `limits.md`, README, API docs | none new |
 
 PAFF is complete after 9 and can be released then. 11 is the largest: no stream of i6 tests I and P
 alone without deblocking, so splitting it would leave its first half without a stream.
