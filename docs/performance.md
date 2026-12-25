@@ -172,7 +172,7 @@ gave x86_64 33.6 -> 40.1 and arm64 35.4 -> 39.3.
 **Tiers:** scalar, AVX2 and NEON, detected once at run time. No SSE4.1: older x86_64 CPUs get the new
 scalar code. No AVX-512: the profiled host does not report it, and the HEVC crate in this family
 dropped its AVX-512 intra and deblocking kernels for lack of gain. No `std::simd`: it is nightly only
-and the crate pins stable 1.99.1.
+and the crate pins stable 1.101.0.
 
 | kernel | unit of work | lanes |
 |---|---|---|

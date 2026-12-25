@@ -184,9 +184,10 @@ for name in 1080p 4k 720p; do
       split("cavlc cabac cabac_mb cabac_tables bits", names, " ")
       for (i in names) stage["src/" names[i] ".rs"] = "entropy (CAVLC/CABAC)"
       stage["src/mc.rs"] = stage["src/weight.rs"] = "motion compensation"
+      stage["src/simd/mc.rs"] = "motion compensation"
       stage["src/intra.rs"] = "intra prediction"
       stage["src/transform.rs"] = "inverse transform/dequant"
-      stage["src/deblock.rs"] = "deblocking"
+      stage["src/deblock.rs"] = stage["src/simd/deblock.rs"] = "deblocking"
       stage["src/mvpred.rs"] = "MV prediction"
       stage["src/dpb.rs"] = stage["src/frame.rs"] = copies = "DPB/frame copies and allocation"
       stage["src/mb.rs"] = "macroblock layer (mb.rs: syntax order and glue)"
