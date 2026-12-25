@@ -10,7 +10,7 @@
 //! every cbf bit set; P_Skip and B_Skip: skip, cbp 0, cbf 0, mvd 0; direct quadrants: mvd 0) are
 //! relied on.
 
-use crate::cabac::Cabac;
+use crate::cabac::{Cabac, Engine};
 use crate::error::{Error, Result};
 use crate::frame::{BLK_XY, MbInfo, MbKind, blk_at};
 
@@ -600,8 +600,9 @@ fn cbf_inc(nb: Nb<'_>, cur: &MbInfo, blk: Block) -> usize {
 }
 
 /// coeff_abs_level_minus1 (UEG0, uCoff 14; ctxIdxOffset `base` = 227 + ctxIdxBlockCatOffset).
+#[inline(always)]
 fn abs_level_minus1(
-    c: &mut Cabac<'_>,
+    c: &mut Engine<'_, '_>,
     base: usize,
     eq1: usize,
     gt1: usize,
@@ -707,6 +708,8 @@ pub(crate) fn residual_block(
     let mut sig = [false; 64];
     let mut end = n - 1;
     let sig8 = if c.field { &SIG8_FIELD } else { &SIG8 };
+    // The engine registers stay in locals for the loops over the coefficients.
+    let mut c = c.engine();
     for (i, s) in sig.iter_mut().enumerate().take(n - 1) {
         let table = |t: &[u8; 63]| usize::from(t.get(i).copied().unwrap_or(0));
         let (inc, last_inc) = match blk {
@@ -730,7 +733,7 @@ pub(crate) fn residual_block(
         if !s {
             continue;
         }
-        let m1 = abs_level_minus1(c, abs_base, eq1, gt1, chroma_dc)?;
+        let m1 = abs_level_minus1(&mut c, abs_base, eq1, gt1, chroma_dc)?;
         if m1 == 0 {
             eq1 += 1;
         } else {
