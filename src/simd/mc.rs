@@ -171,8 +171,8 @@ macro_rules! luma_kernel {
         #[target_feature(enable = $feature)]
         fn across<const N: usize>(win: Win<'_>, x: usize, y: usize) -> V {
             let mut v = [splat(0); 6];
-            for (k, v) in v.iter_mut().enumerate() {
-                *v = load(&win.row::<N>(x + k, y));
+            for (v, row) in v.iter_mut().zip(&win.six::<N>(x, y)) {
+                *v = load(row);
             }
             tap(v)
         }
