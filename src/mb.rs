@@ -637,7 +637,7 @@ fn macroblock<const MBAFF: bool>(
         cbp_c,
         field: s.header.field_pic,
     };
-    reconstruct(f, s.scale, s.scale8, &m, res)?;
+    reconstruct::<MBAFF>(f, s.scale, s.scale8, &m, res)?;
     let info = MbInfo {
         transform_8x8: t8,
         intra4x4_modes: modes,
@@ -1234,7 +1234,7 @@ fn inter_mb<const MBAFF: bool>(
             cbp_c: cbp >> 4,
             field: s.header.field_pic,
         };
-        reconstruct(f, s.scale, s.scale8, &mb, res)?;
+        reconstruct::<MBAFF>(f, s.scale, s.scale8, &mb, res)?;
         (res.tc, res.cbf)
     };
     let info = MbInfo {
@@ -1541,7 +1541,7 @@ fn add_block8(
 }
 
 /// Predicts and reconstructs the macroblock into the frame (8.3, 8.5).
-fn reconstruct(
+fn reconstruct<const MBAFF: bool>(
     f: &mut Frame,
     scale: &LevelScale,
     scale8: &LevelScale8,
@@ -1554,7 +1554,7 @@ fn reconstruct(
     // The row of the macroblock in the planes it is decoded into. A field macroblock of an MBAFF
     // frame sees the planes of its field: every other row, from that of its parity.
     let mut my = m.y;
-    if f.mbaff && m.field {
+    if MBAFF && m.field {
         let odd = m.y % 2;
         py = py.get_mut(odd * sy..).unwrap_or_default();
         pcb = pcb.get_mut(odd * sc..).unwrap_or_default();
@@ -1562,9 +1562,9 @@ fn reconstruct(
         (sy, sc, my) = (2 * sy, 2 * sc, m.y / 2);
     }
     // Whether only one half of the left column may be used.
-    let halves = m.nb.a != m.left_lower;
+    let halves = MBAFF && m.nb.a != m.left_lower;
     let both = Neighbours {
-        a: m.nb.a && m.left_lower,
+        a: m.nb.a && (!MBAFF || m.left_lower),
         ..m.nb
     };
     let tc = |i: usize| res.tc.get(i).copied().unwrap_or(0);
