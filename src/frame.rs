@@ -295,9 +295,11 @@ pub(crate) struct Frame {
     pub stride: [usize; 3],
     /// One record per macroblock, by CurrMbAddr.
     pub mbs: Vec<MbInfo>,
-    /// [`Frame::weave`] made this frame from a field with an inter macroblock. `mbs` holds the
-    /// records of each field in one half, not by CurrMbAddr of a frame: intra records give direct
-    /// prediction the same motion at any address, inter records do not.
+    /// [`Frame::weave`] made this frame from fields: `mbs` holds the records of each field in one
+    /// half, not by CurrMbAddr of a frame.
+    pub woven: bool,
+    /// Woven, and a field has an inter macroblock: intra records give direct prediction in a
+    /// frame the same motion at any address, inter records do not.
     pub inter_pair: bool,
     /// The caller's tag of the access unit that decoded the picture ([`crate::Decoder::push`]),
     /// 0 for NAL units pushed one by one.
@@ -332,6 +334,7 @@ impl Frame {
             planes: [filled(luma, 0)?, filled(chroma, 0)?, filled(chroma, 0)?],
             stride: [16 * w, 8 * w, 8 * w],
             mbs: filled(n, MbInfo::default())?,
+            woven: false,
             inter_pair: false,
             tag: 0,
             sei: None,
@@ -353,7 +356,7 @@ impl Frame {
                 for m in &mut f.mbs {
                     m.kind = MbKind::NotDecoded;
                 }
-                f.inter_pair = false;
+                (f.woven, f.inter_pair) = (false, false);
                 Ok(f)
             }
             other => {
@@ -387,6 +390,7 @@ impl Frame {
                 }
             }
         }
+        self.woven = true;
         self.inter_pair |= field.mbs.iter().any(|m| m.kind == MbKind::Inter);
         let n = field.mbs.len();
         let at = if bottom { n } else { 0 };
