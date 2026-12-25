@@ -114,11 +114,52 @@ const RUN_BEFORE: [Vlc; 7] = [
             (5, 1, 8), (6, 1, 9), (7, 1, 10), (8, 1, 11), (9, 1, 12), (10, 1, 13), (11, 1, 14),],
 ];
 
-/// Decodes one codeword of `table` and returns its value.
-fn read_vlc(r: &mut BitReader<'_>, table: &[(u8, u16, u8)]) -> Result<u8> {
+/// A table with its lookup by the next 8 bits: `(code length, decoded value)` of the codeword of
+/// at most 8 bits that starts them, length 0 when there is none (a longer code, or no code).
+type Lut = ([(u8, u8); 256], Vlc);
+
+const fn luts<const N: usize>(tables: [Vlc; N]) -> [Lut; N] {
+    let empty: Vlc = &[];
+    let mut out: [Lut; N] = [([(0, 0); 256], empty); N];
+    let mut todo: &[Vlc] = &tables;
+    let mut rest: &mut [Lut] = &mut out;
+    // Slice patterns, because a const fn has no iterators and indexing is denied.
+    while let ([table, more @ ..], [(short, codes), tail @ ..]) = (todo, rest) {
+        *codes = *table;
+        let mut entries: Vlc = table;
+        while let [(len, code, val), others @ ..] = entries {
+            if *len <= 8 {
+                let free = 8 - *len;
+                let (_, from) = short.split_at_mut((*code as usize) << free);
+                let (mut fill, _) = from.split_at_mut(1 << free);
+                while let [slot, next @ ..] = fill {
+                    *slot = (*len, *val);
+                    fill = next;
+                }
+            }
+            entries = others;
+        }
+        todo = more;
+        rest = tail;
+    }
+    out
+}
+
+static COEFF_TOKEN_LUT: [Lut; 5] = luts(COEFF_TOKEN);
+static TZ_LUT: [Lut; 15] = luts(TZ);
+static TZ_DC_LUT: [Lut; 3] = luts(TZ_DC);
+static RUN_BEFORE_LUT: [Lut; 7] = luts(RUN_BEFORE);
+
+/// Decodes one codeword of the table and returns its value.
+fn read_vlc(r: &mut BitReader<'_>, (short, codes): &Lut) -> Result<u8> {
     let bits = r.peek(16);
-    // Linear scan: at most 62 entries per table; a lookup table if this ever shows in a profile.
-    for &(len, code, val) in table {
+    let (len, val) = short.get((bits >> 8) as usize).copied().unwrap_or_default();
+    if len != 0 {
+        r.skip(usize::from(len))?;
+        return Ok(val);
+    }
+    // The codes above 8 bits are rare: scan for them.
+    for &(len, code, val) in *codes {
         if bits >> (16 - u32::from(len)) == u32::from(code) {
             r.skip(usize::from(len))?;
             return Ok(val);
@@ -151,7 +192,7 @@ pub(crate) fn residual_block(r: &mut BitReader<'_>, nc: i32, coeff: &mut [i32]) 
         -1 => 4,
         _ => return Err(BAD),
     };
-    let token = read_vlc(r, COEFF_TOKEN.get(col).ok_or(BAD)?)?;
+    let token = read_vlc(r, COEFF_TOKEN_LUT.get(col).ok_or(BAD)?)?;
     let total = usize::from(token & 31);
     let ones = usize::from(token >> 5);
     if total > coeff.len() {
@@ -206,7 +247,7 @@ pub(crate) fn residual_block(r: &mut BitReader<'_>, nc: i32, coeff: &mut [i32]) 
     let max = coeff.len();
     let mut zeros_left = 0;
     if total < max {
-        let tables: &[Vlc] = if max == 4 { &TZ_DC } else { &TZ };
+        let tables: &[Lut] = if max == 4 { &TZ_DC_LUT } else { &TZ_LUT };
         let table = tables.get(total - 1).ok_or(BAD)?;
         zeros_left = usize::from(read_vlc(r, table)?);
         if zeros_left > max - total {
@@ -218,7 +259,7 @@ pub(crate) fn residual_block(r: &mut BitReader<'_>, nc: i32, coeff: &mut [i32]) 
         *coeff.get_mut(pos).ok_or(BAD)? = level;
         if i + 1 < total {
             let run = if zeros_left > 0 {
-                let table = RUN_BEFORE.get(zeros_left.min(7) - 1).ok_or(BAD)?;
+                let table = RUN_BEFORE_LUT.get(zeros_left.min(7) - 1).ok_or(BAD)?;
                 usize::from(read_vlc(r, table)?)
             } else {
                 0
@@ -303,6 +344,36 @@ mod tests {
         let mut c = vec![0; len];
         let mut r = BitReader::new(&bytes);
         assert!(residual_block(&mut r, nc, &mut c).is_err());
+    }
+
+    /// The lookup must give what a scan of the whole table gives, for every 16 bit prefix, also
+    /// when the data ends inside the code.
+    #[test]
+    fn lookup_matches_scan() {
+        let all = [&COEFF_TOKEN_LUT[..], &TZ_LUT, &TZ_DC_LUT, &RUN_BEFORE_LUT];
+        for table in all.into_iter().flatten() {
+            for bits in 0..=u16::MAX {
+                let bytes = bits.to_be_bytes();
+                for n in 0..=2 {
+                    // The bits past the end read as 0.
+                    let seen = u32::from(bits) & (0xFFFF_0000 >> (8 * n));
+                    let hit = table
+                        .1
+                        .iter()
+                        .find(|&&(len, code, _)| seen >> (16 - len) == u32::from(code));
+                    let (want, pos) = match hit {
+                        Some(&(len, _, val)) if usize::from(len) <= 8 * n => {
+                            (Ok(val), usize::from(len))
+                        }
+                        Some(_) => (Err(Error::InvalidData("truncated")), 0),
+                        None => (Err(Error::InvalidData("no matching CAVLC code")), 0),
+                    };
+                    let mut r = BitReader::new(&bytes[..n]);
+                    assert_eq!(read_vlc(&mut r, table), want, "{bits:#06x}, {n} bytes");
+                    assert_eq!(r.pos(), pos);
+                }
+            }
+        }
     }
 
     #[test]

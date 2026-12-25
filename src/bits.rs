@@ -29,11 +29,9 @@ impl<'a> BitReader<'a> {
         if n > 32 || (n as usize) > self.bits_left() {
             return Err(TRUNCATED);
         }
-        let mut v: u64 = 0;
-        for _ in 0..n {
-            v = (v << 1) | u64::from(self.bit()?);
-        }
-        Ok(v as u32)
+        let v = self.peek(n);
+        self.pos += n as usize;
+        Ok(v)
     }
 
     /// u(8) as a byte.
@@ -47,13 +45,17 @@ impl<'a> BitReader<'a> {
 
     /// ue(v), 9.1: more than 31 leading zero bits is an error.
     pub fn ue(&mut self) -> Result<u32> {
-        let mut zeros = 0u32;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return Err(Error::InvalidData("ue(v) too long"));
-            }
+        let zeros = self.peek(32).leading_zeros();
+        if zeros > 31 {
+            // Bits past the end peek as 0: too long only when all 32 zeros are in the data.
+            return Err(if self.bits_left() < 32 {
+                TRUNCATED
+            } else {
+                Error::InvalidData("ue(v) too long")
+            });
         }
+        // A 1 bit was peeked, so it and the zeros before it are in the data.
+        self.pos += zeros as usize + 1;
         let rest = self.u(zeros)?;
         // zeros <= 31, so the sum is at most u32::MAX - 1.
         Ok(((1u32 << zeros) - 1) + rest)
@@ -95,16 +97,23 @@ impl<'a> BitReader<'a> {
     /// its longest code length near the end of a slice and then [`BitReader::skip`] only the
     /// matched length (which fails when that length is past the end).
     pub fn peek(&self, n: u32) -> u32 {
-        let mut v = 0u64;
-        for i in 0..n.min(32) as usize {
-            let p = self.pos.saturating_add(i);
-            let b = self
-                .data
-                .get(p >> 3)
-                .map_or(0, |b| (b >> (7 - (p & 7))) & 1);
-            v = (v << 1) | u64::from(b);
+        let n = n.min(32);
+        let word = match self.data.get(self.pos >> 3..).and_then(<[u8]>::first_chunk) {
+            Some(b) => u64::from_be_bytes(*b),
+            None => self.last_word(),
+        };
+        // At most 7 + 32 bits of the word are used. Two shifts, because `n` may be 0.
+        ((word << (self.pos & 7)) >> 32 >> (32 - n)) as u32
+    }
+
+    /// The word at `pos` when fewer than 8 bytes are left: filled up with zeros.
+    #[cold]
+    fn last_word(&self) -> u64 {
+        let mut word = [0u8; 8];
+        for (d, &s) in word.iter_mut().zip(self.data.iter().skip(self.pos >> 3)) {
+            *d = s;
         }
-        v as u32
+        u64::from_be_bytes(word)
     }
 
     /// Consumes `n` bits.
@@ -317,6 +326,63 @@ mod tests {
         // No 1 bit at all.
         assert!(!BitReader::new(&[0, 0]).more_rbsp_data());
         assert!(!BitReader::new(&[]).more_rbsp_data());
+    }
+
+    /// The word-wise reads must give what reading one bit at a time gives, also near and at the
+    /// end of the data.
+    #[test]
+    fn matches_bit_by_bit_reads() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut too_long = 0;
+        for len in (0..14).flat_map(|len| [len; 50]) {
+            // Half of the bytes are 0, for long ue(v) prefixes.
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    let x = random();
+                    if x & 1 == 0 { 0 } else { (x >> 8) as u8 }
+                })
+                .collect();
+            let bit = |i: usize| {
+                data.get(i / 8)
+                    .is_some_and(|b| b & (0x80u8 >> (i % 8)) != 0)
+            };
+            for pos in 0..=len * 8 {
+                let mut r = BitReader::new(&data);
+                r.skip(pos).unwrap();
+                let left = len * 8 - pos;
+                let want =
+                    |n: usize| (pos..pos + n).fold(0u64, |v, i| (v << 1) | u64::from(bit(i)));
+                for n in 0..=33 {
+                    assert_eq!(r.peek(n), want(n.min(32) as usize) as u32);
+                    let mut c = r.clone();
+                    if n <= 32 && n as usize <= left {
+                        assert_eq!(c.u(n), Ok(want(n as usize) as u32));
+                        assert_eq!(c.pos(), pos + n as usize);
+                    } else {
+                        assert_eq!(c.u(n), Err(TRUNCATED));
+                        assert_eq!(c.pos(), pos);
+                    }
+                }
+                let zeros = (pos..len * 8).take_while(|&i| !bit(i)).count();
+                let mut c = r.clone();
+                if zeros > 31 {
+                    too_long += 1;
+                    assert_eq!(c.ue(), Err(Error::InvalidData("ue(v) too long")));
+                } else if 2 * zeros + 1 > left {
+                    assert_eq!(c.ue(), Err(TRUNCATED));
+                } else {
+                    assert_eq!(c.ue(), Ok((want(2 * zeros + 1) - 1) as u32));
+                    assert_eq!(c.pos(), pos + 2 * zeros + 1);
+                }
+            }
+        }
+        assert!(too_long > 0);
     }
 
     #[test]
