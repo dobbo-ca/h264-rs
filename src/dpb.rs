@@ -57,6 +57,8 @@ pub(crate) struct Entry {
     pub output: bool,
     /// The second field failed, so the frame is half what the stream meant it to be.
     pub damaged: bool,
+    /// Storing its first field changed the marking of another picture (sliding window, mmco).
+    pub marked_others: bool,
     /// The output facts of the SPS the frame was decoded with, for cropping at output.
     pub info: Info,
     pub crop: [u32; 4],
@@ -326,6 +328,7 @@ impl Dpb {
                 poc: [0; 2],
                 output: false,
                 damaged: false,
+                marked_others: false,
                 info: info.clone(),
                 crop: [0; 4],
             });
@@ -369,6 +372,27 @@ impl Dpb {
             e.damaged = true;
         }
         self.entries.retain(|e| e.output || e.is_reference());
+    }
+
+    /// The damaged frame of `frame_num`, the last reference frame, is sent again, as a frame
+    /// (`parity` 0) or from its first field: what is left of it goes and PrevRefFrameNum steps
+    /// back, as if it had never come. Should it fail again, the next frame_num is a gap. The
+    /// other field alone does not replace it. A frame whose first field changed the marking of
+    /// another picture stays: that cannot be undone, so lists would be short.
+    pub(crate) fn forget_damaged(&mut self, frame_num: u32, parity: u8, log2_max_frame_num: u32) {
+        if frame_num != self.prev_ref_frame_num {
+            return;
+        }
+        let len = self.entries.len();
+        self.entries.retain(|e| {
+            let first = parity == 0 || e.marking(parity) != Marking::Unused;
+            !(e.damaged && !e.marked_others && e.frame_num == frame_num && first)
+        });
+        if self.entries.len() < len {
+            let max = max_frame_num(log2_max_frame_num);
+            let prev = (i64::from(frame_num) + max - 1) % max;
+            self.prev_ref_frame_num = u32::try_from(prev).unwrap_or(0);
+        }
     }
 
     /// Whether a damaged frame is still used for reference.
@@ -420,6 +444,13 @@ impl Dpb {
             Marking::Unused
         };
         let mut mmco5 = false;
+        // The markings before this picture: marking that fails is undone, and a change sets
+        // `Entry::marked_others`.
+        let max_long_term_frame_idx = self.max_long_term_frame_idx;
+        let mut before = [[Marking::Unused; 2]; 16];
+        for (b, e) in before.iter_mut().zip(&self.entries) {
+            *b = e.marking;
+        }
         if idr {
             let (no_output, long_term) = match marking {
                 Some(RefMarking::Idr {
@@ -474,6 +505,11 @@ impl Dpb {
                     }
                 }
                 Err(e) => {
+                    // An operation list that fails partway leaves no trace.
+                    for (entry, b) in self.entries.iter_mut().zip(before) {
+                        entry.marking = b;
+                    }
+                    self.max_long_term_frame_idx = max_long_term_frame_idx;
                     // The frame stays that of the first field, which is not output.
                     if first.is_some() {
                         self.put_frame(slot, frame);
@@ -483,6 +519,8 @@ impl Dpb {
                 }
             }
         }
+        // An IDR picture has emptied the DPB: nothing to compare.
+        let marked_others = self.entries.iter().zip(before).any(|(e, b)| e.marking != b);
         if mmco5 {
             // 8.2.1: the picture is inferred to have had frame_num 0, and its order counts
             // become relative to its own PicOrderCnt.
@@ -531,6 +569,7 @@ impl Dpb {
             poc,
             output: true,
             damaged: false,
+            marked_others,
             info,
             crop,
         };
@@ -836,6 +875,7 @@ pub(crate) mod tests {
             poc: [0; 2],
             output: false,
             damaged: false,
+            marked_others: false,
             info: info(),
             crop: [0; 4],
         }
@@ -952,6 +992,11 @@ pub(crate) mod tests {
             err.unwrap_err(),
             Error::InvalidData("memory_management_control_operation")
         );
+        // An operation that fails undoes the ones before it.
+        let op = Mmco::ShortUnused { diff_minus1: 1 };
+        let before = state(&d);
+        assert!(adaptive(&mut d, 5, vec![op, op]).is_err());
+        assert_eq!(state(&d), before);
     }
 
     #[test]

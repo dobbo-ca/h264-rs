@@ -632,7 +632,8 @@ fn p_skip_mb(s: &SliceCtx<'_>, f: &mut Frame, addr: usize, qp: u8) -> Result<()>
     let at = (16 * mb_x, 16 * mb_y);
     let src = [Some((rp.frame, mv)), None];
     let wt = weight::weights(s, [0, -1]);
-    mc::predict_bi(f, at, (16, 16), src, wt.as_ref());
+    let parity = (s.header.parity(), [rp.id & 3, 0]);
+    mc::predict_bi(f, at, (16, 16), src, wt.as_ref(), parity);
     let info = MbInfo {
         mv: [mv; 16],
         ref_id: [rp.id; 4],
@@ -831,18 +832,22 @@ fn mc_block(
     let blk = blk_at(x, y);
     let mut src = [None, None];
     let mut idx = [-1i8; 2];
-    for (list, (slot, i)) in src.iter_mut().zip(&mut idx).enumerate() {
+    let mut fields = [0; 2];
+    for (list, ((slot, i), field)) in src.iter_mut().zip(&mut idx).zip(&mut fields).enumerate() {
         let r = cur.ref_idx_lx(list).get(blk / 4).copied().unwrap_or(-1);
         if r < 0 {
             continue;
         }
         let mv = cur.mv_lx(list).get(blk).copied().unwrap_or_default();
-        *slot = Some((ref_pic(s, list, r)?.frame, mv));
+        let rp = ref_pic(s, list, r)?;
+        *slot = Some((rp.frame, mv));
         *i = r;
+        *field = rp.id & 3;
     }
     let wt = weight::weights(s, idx);
     let at = (16 * pos.0 + x, 16 * pos.1 + y);
-    mc::predict_bi(f, at, (w, h), src, wt.as_ref());
+    let parity = (s.header.parity(), fields);
+    mc::predict_bi(f, at, (w, h), src, wt.as_ref(), parity);
     Ok(())
 }
 
