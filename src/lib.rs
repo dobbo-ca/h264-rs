@@ -9,7 +9,7 @@
 //! output in C.4 bumping order through the decoded picture buffer. Milestone 1 covers
 //! progressive frames, 8-bit 4:2:0 and profile_idc 66, 77, 88 and 100. Of interlace
 //! (`docs/interlace.md`), field pictures decode, the two fields of a pair as one [`Picture`],
-//! and MBAFF frames without the 8x8 transform.
+//! and MBAFF frames.
 //! The rest of interlace, FMO/ASO, other chroma formats, other bit depths, SP/SI slices and
 //! data partitioning are rejected with [`Error::Unsupported`].
 //!

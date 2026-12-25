@@ -135,13 +135,28 @@ pub(crate) fn pred_8x8(
     mode: u8,
     nb: Neighbours,
 ) -> Result<()> {
-    let (e, dc, x0, y0) = edge_8x8(plane, stride, mb_x, mb_y, blk, mode, nb)?;
+    pred_8x8_corner(plane, stride, mb_x, mb_y, blk, mode, (nb, nb.a))
+}
+
+/// [`pred_8x8`] where the availability of p[-1, 7], above left of block 2, is `corner` and not
+/// `nb.a`: beside a pair of the other kind, a macroblock of an MBAFF frame may have one without
+/// the other. The other blocks do not read `corner`.
+pub(crate) fn pred_8x8_corner(
+    plane: &mut [u8],
+    stride: usize,
+    mb_x: usize,
+    mb_y: usize,
+    blk: usize,
+    mode: u8,
+    (nb, corner): (Neighbours, bool),
+) -> Result<()> {
+    let (e, dc, x0, y0) = edge_8x8(plane, stride, mb_x, mb_y, blk, mode, (nb, corner))?;
     put(plane, stride, x0, y0, &angular::<8>(mode, &e, dc));
     Ok(())
 }
 
 /// The filtered or substituted neighbours, the DC value and the position of the block of
-/// [`pred_8x8`], and its errors.
+/// [`pred_8x8_corner`], and its errors.
 fn edge_8x8(
     plane: &[u8],
     stride: usize,
@@ -149,7 +164,7 @@ fn edge_8x8(
     mb_y: usize,
     blk: usize,
     mode: u8,
-    nb: Neighbours,
+    (nb, corner): (Neighbours, bool),
 ) -> Result<(Edge, i32, usize, usize)> {
     if blk > 3 {
         return Err(Error::InvalidData("intra8x8 block index"));
@@ -160,7 +175,7 @@ fn edge_8x8(
     let top_left = match (bx > 0, by > 0) {
         (true, true) => true,
         (true, false) => nb.b,
-        (false, true) => nb.a,
+        (false, true) => corner,
         (false, false) => nb.d,
     };
     let top_right = match blk {
@@ -1179,7 +1194,7 @@ mod tests {
                                 let mut got = src[..len].to_vec();
                                 let mut want = got.clone();
                                 let ok = pred_8x8(&mut got, S, mb_x, mb_y, blk, mode, nb).is_ok();
-                                let edge = edge_8x8(&want, S, mb_x, mb_y, blk, mode, nb);
+                                let edge = edge_8x8(&want, S, mb_x, mb_y, blk, mode, (nb, nb.a));
                                 assert_eq!(ok, edge.is_ok(), "8x8 {blk} {case:?}");
                                 if let Ok((e, dc, x0, y0)) = edge {
                                     fill(&mut want, S, x0, y0, 8, |x, y| pred8(mode, &e, x, y, dc));

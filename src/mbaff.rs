@@ -157,6 +157,9 @@ pub(crate) struct Intra<'a> {
     pub nb: Neighbours,
     /// Availability of the lower half of the left column.
     pub left_lower: bool,
+    /// Availability of p[-1, 7], above left of Intra_8x8 block 2 (8.3.2.2). It is not that of the
+    /// left column below it, nor always that of the column above it.
+    pub corner: bool,
     /// mbAddrB.
     pub above: Option<&'a MbInfo>,
     /// For each row of 4x4 blocks, the macroblock to the left and the row (yW) in it.
@@ -186,6 +189,7 @@ pub(crate) fn intra(
             d: at(-1, -1).is_some(),
         },
         left_lower: half(8),
+        corner: at(-1, 7).is_some(),
         above: at(0, -1).map(|(m, ..)| m),
         left: [0, 4, 8, 12].map(|y| at(-1, y).map(|(m, _, yw)| (m, yw))),
     }
@@ -395,7 +399,11 @@ mod tests {
         let f = decoded(&[(0, 0, i, false), (0, 1, p, false)]);
         for bottom in [0, 1] {
             let n = intra(&f, (1, bottom), true, 0, true);
-            assert_eq!((n.nb.a, n.left_lower), (true, false), "{bottom}");
+            assert_eq!(
+                (n.nb.a, n.left_lower, n.corner),
+                (true, false, true),
+                "{bottom}"
+            );
             let n = intra(&f, (1, bottom), true, 0, false);
             assert_eq!((n.nb.a, n.left_lower), (true, true), "{bottom}");
         }
@@ -406,6 +414,13 @@ mod tests {
             assert_eq!((n.nb.a, n.left_lower), (false, false), "{bottom}");
             // Intra4x4PredMode reads one macroblock per block: the top one for even rows.
             assert!(n.left.iter().all(Option::is_some), "{bottom}");
+            // p[-1, 7] is in an odd row, so of the bottom field.
+            assert!(!n.corner, "{bottom}");
+        }
+        let f = decoded(&[(0, 0, p, true), (0, 1, i, true)]);
+        for bottom in [0, 1] {
+            let n = intra(&f, (1, bottom), false, 0, true);
+            assert_eq!((n.nb.a, n.corner), (false, true), "{bottom}");
         }
     }
 

@@ -21,7 +21,7 @@ use crate::frame::{Frame, MbKind};
 use crate::ledger::{Held, Ledger};
 use crate::nal::{self, Nal};
 use crate::poc::PocState;
-use crate::ps::{self, ParamSets, Pps, Sps};
+use crate::ps::{self, ParamSets, Sps};
 use crate::sei::{self, Sei};
 use crate::slice::{self, Mmco, RefMarking, SliceHeader, SliceType};
 use crate::transform::{self, LevelScale, LevelScale8};
@@ -65,15 +65,6 @@ impl PicId {
 /// Whether dec_ref_pic_marking() has memory_management_control_operation 5.
 fn mmco5(marking: &Option<RefMarking>) -> bool {
     matches!(marking, Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::ClearAll))
-}
-
-/// What is not decoded yet (docs/interlace.md): the 8x8 transform in an MBAFF frame (`mbaff`).
-fn supported(mbaff: bool, pps: &Pps) -> Result<()> {
-    if mbaff && pps.transform_8x8_mode {
-        Err(Error::Unsupported("interlace"))
-    } else {
-        Ok(())
-    }
 }
 
 /// The frame_num of the second field after a first field with these: 0 after an mmco5 (7.4.3).
@@ -386,7 +377,6 @@ impl Decoder {
         // PicOrderCnt of the current picture (8-1).
         let poc = self.cur.as_ref().map_or(0, |c| c.poc[0].min(c.poc[1]));
         let mbaff = self.cur.as_ref().is_some_and(|c| c.frame.mbaff);
-        supported(mbaff, pps)?;
         let (refs, refs_l1) = match h.slice_type {
             SliceType::P => (reflist::p_list(&self.dpb, &h, sps)?, Vec::new()),
             SliceType::B => {
@@ -441,9 +431,7 @@ impl Decoder {
     ) -> Result<()> {
         let pps = self.sets.pps(h.pps_id).ok_or(MISSING_PPS)?;
         let sps = self.sets.sps(pps.sps_id).ok_or(MISSING_SPS)?;
-        // Before the count: every slice of a refused picture comes here.
         let mbaff = sps.mb_adaptive_frame_field && !h.field_pic;
-        supported(mbaff, pps)?;
         // A field pair counts once.
         if !second {
             self.count = self.count.saturating_add(1);
@@ -2164,17 +2152,6 @@ mod tests {
             assert_eq!(r, [Ok(()), Ok(()), Ok(()), odd]);
             dec.flush().unwrap();
             assert_eq!(drain(&mut dec).len(), 1);
-        }
-    }
-
-    #[test]
-    fn mbaff_with_the_8x8_transform_is_unsupported() {
-        for cabac in [false, true] {
-            let mut pps = ps::parse_pps(&pps_rbsp((0, 3), cabac, 0, false, |_| {})).unwrap();
-            assert_eq!(supported(true, &pps), Ok(()));
-            pps.transform_8x8_mode = true;
-            assert_eq!(supported(true, &pps), Err(Error::Unsupported("interlace")));
-            assert_eq!(supported(false, &pps), Ok(()));
         }
     }
 }
