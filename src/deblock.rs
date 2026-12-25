@@ -756,10 +756,11 @@ mod tests {
     #[test]
     fn a_field_picture_has_bs_3_on_horizontal_macroblock_edges() {
         let l = Arc::new(Ledger::default());
-        // Rows 13..19 across the edge between two intra macroblocks, one above the other.
+        // Rows 13..19 across the edge between two intra macroblocks, one above the other. In
+        // the field, row 18 is changed by the internal edge below, not by the edge between them.
         for (field, want) in [
             (false, [101, 103, 104, 106, 108, 109]),
-            (true, [100, 102, 104, 106, 107, 110]),
+            (true, [100, 102, 104, 106, 107, 108]),
         ] {
             l.reset(1 << 20).unwrap();
             let mut f = Frame::new(1, 2, &l).unwrap();
