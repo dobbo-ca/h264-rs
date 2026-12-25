@@ -31,8 +31,8 @@ Annex B streams (`decode`, `decode_into`), single NAL units (`Decoder::push_nal`
 `pull()` returns each picture in output order with the tag of its sample (a field pair: that of its
 first field). `probe_avcc` reads the record alone. `push` refuses a picture that its slices do not
 cover, SVC and MVC NAL units, a picture before the first IDR picture, a frame_num gap that the SPS
-does not allow (a lost picture), and after a field that failed to decode, the pictures that would need it
-(`docs/limits.md`).
+does not allow (a lost picture), and after a field that failed to
+decode, the pictures that would need it (`docs/limits.md`).
 
 `Options::metadata` (off by default) adds the VUI sample aspect ratio and colour values
 (`Info::vui`) and the raw SEI

@@ -33,7 +33,8 @@ A field that is simply missing is not an error: the one that is there is output 
 
 None of the 73 interlaced streams of the gates has weighted prediction, an unpaired field, mmco 2,
 5 or 6 in a field or an MBAFF frame, `pic_order_cnt_type` 2, `disable_deblocking_filter_idc` 2,
-non-zero deblocking offsets or cropping (`interlace.md` section 1; section 5 says how each is covered instead).
+non-zero deblocking offsets or cropping
+(`interlace.md` section 1; section 5 says how each is covered instead).
 
 ## What is charged against `max_alloc`
 

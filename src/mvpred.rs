@@ -1,7 +1,7 @@
 //! Luma motion vector prediction (8.4.1): the neighbouring partitions A, B, C and D (6.4.11.7
 //! with 6.4.12, in MBAFF frames 6.4.12.2), median and directional prediction of list 0 or 1
-//! (8.4.1.3, 8.4.1.3.1, 8.4.1.3.2), P_Skip (8.4.1.1) and the direct modes of B slices (8.4.1.2). Pure
-//! functions of the frame's [`MbInfo`] records (and, for direct, the co-located picture's).
+//! (8.4.1.3, 8.4.1.3.1, 8.4.1.3.2), P_Skip (8.4.1.1) and the direct modes of B slices (8.4.1.2).
+//! Pure functions of the frame's [`MbInfo`] records (and, for direct, the co-located picture's).
 //!
 //! Units: motion vectors are `[horizontal, vertical]` in quarter luma samples, as stored in
 //! [`MbInfo::mv`] / [`MbInfo::mv_l1`]; reference indices are refIdxLX, -1 when the neighbour
