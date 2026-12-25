@@ -16,6 +16,36 @@ struct Params {
     tc0: [i16; 16],
 }
 
+impl Params {
+    /// The samples of p3..q3 that the filters can change: p0 and q0 of chroma, p1..q1 of luma
+    /// bS < 4 (8.7.2.3, 8.7.2.4). The others need no store.
+    fn changed(&self) -> std::ops::Range<usize> {
+        if self.chroma {
+            3..5
+        } else if self.strong {
+            0..8
+        } else {
+            2..6
+        }
+    }
+}
+
+/// Writes the samples of [`Params::changed`] from `line`, p3..q3 across a vertical edge, to
+/// `dst`. Their sizes are fixed, so each case is one store.
+#[inline]
+fn put(dst: &mut [u8; 8], line: [u8; 8], params: &Params) {
+    let [_, _, p1, p0, q0, q1, _, _] = line;
+    if params.chroma {
+        let [_, _, _, o0, n0, _, _, _] = dst;
+        (*o0, *n0) = (p0, q0);
+    } else if !params.strong {
+        let [_, _, o1, o0, n0, n1, _, _] = dst;
+        (*o1, *o0, *n0, *n1) = (p1, p0, q0, q1);
+    } else {
+        *dst = line;
+    }
+}
+
 /// Filters the edge whose first q0 sample is `(x, y)` with the kernel of this CPU. False when
 /// there is none, when a chroma edge mixes bS 4 with lower ones, or when the samples of the edge
 /// do not all lie in `plane`: the plane is then untouched.
@@ -30,7 +60,7 @@ pub(crate) fn filter_edge(
     if edge.chroma && !strong && edge.bs.contains(&4) {
         return false;
     }
-    let (lines, run) = if edge.chroma { (8, 2) } else { (16, 4) };
+    let lines = if edge.chroma { 8 } else { 16 };
     // p3 of the first line, the rows from it to the last one and the bytes used of each.
     let (first, rows, width) = if edge.vertical {
         let first = x.checked_sub(4).map(|left| y * stride + left);
@@ -46,18 +76,20 @@ pub(crate) fn filter_edge(
     if stride < width {
         return false;
     }
-    let mut params = Params {
+    // One value per segment: 4 lines of luma, 2 of chroma, which has no lines 8..16.
+    let [a, b, c, d] = edge.tc0.map(|t| t.map_or(-1, |t| t as i16));
+    let tc0 = if edge.chroma {
+        [a, a, b, b, c, c, d, d, -1, -1, -1, -1, -1, -1, -1, -1]
+    } else {
+        [a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d]
+    };
+    let params = Params {
         chroma: edge.chroma,
         strong,
         alpha: edge.alpha as i16,
         beta: edge.beta as i16,
-        tc0: [-1; 16],
+        tc0,
     };
-    for (i, t) in params.tc0.iter_mut().take(lines).enumerate() {
-        if let Some(&Some(tc0)) = edge.tc0.get(i / run) {
-            *t = tc0 as i16;
-        }
-    }
     match tier() {
         #[cfg(target_arch = "x86_64")]
         Tier::Avx2 => {
@@ -168,7 +200,7 @@ macro_rules! filters {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::Params;
+    use super::{Params, put};
     use std::arch::x86_64::*;
 
     type V = __m256i;
@@ -332,20 +364,21 @@ mod avx2 {
         // p3..q3 of 16 lines; a chroma edge uses the lower 8 lanes and leaves the rest 0.
         let cols = if vertical {
             let mut lines = [_mm_setzero_si128(); 16];
-            for (line, src) in lines.iter_mut().zip(window.chunks(stride)) {
-                if let Some(src) = src.first_chunk() {
+            for (i, line) in lines.iter_mut().enumerate() {
+                if let Some(src) = window.get(i * stride..).and_then(<[u8]>::first_chunk) {
                     *line = load8(src);
                 }
             }
             columns(lines)
         } else {
             let mut rows = [_mm_setzero_si128(); 8];
-            for (row, src) in rows.iter_mut().zip(window.chunks(stride)) {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let src = window.get(i * stride..);
                 if params.chroma {
-                    if let Some(src) = src.first_chunk() {
+                    if let Some(src) = src.and_then(<[u8]>::first_chunk) {
                         *row = load8(src);
                     }
-                } else if let Some(src) = src.first_chunk() {
+                } else if let Some(src) = src.and_then(<[u8]>::first_chunk) {
                     *row = load16(src);
                 }
             }
@@ -363,19 +396,25 @@ mod avx2 {
         }
         if vertical {
             let pairs = line_pairs(cols);
-            for (i, dst) in window.chunks_mut(stride).enumerate() {
-                if let (Some(dst), Some(&two)) = (dst.first_chunk_mut(), pairs.get(i / 2)) {
+            for i in 0..16 {
+                let tail = window.get_mut(i * stride..);
+                let dst = tail.and_then(<[u8]>::first_chunk_mut);
+                if let (Some(dst), Some(&two)) = (dst, pairs.get(i / 2)) {
                     let high = _mm_unpackhi_epi64(two, two);
-                    store8(dst, if i % 2 == 0 { two } else { high });
+                    let mut line = [0; 8];
+                    store8(&mut line, if i % 2 == 0 { two } else { high });
+                    put(dst, line, params);
                 }
             }
         } else {
-            for (row, dst) in cols.into_iter().zip(window.chunks_mut(stride)) {
+            for i in params.changed() {
+                let Some(&row) = cols.get(i) else { continue };
+                let tail = window.get_mut(i * stride..);
                 if params.chroma {
-                    if let Some(dst) = dst.first_chunk_mut() {
+                    if let Some(dst) = tail.and_then(<[u8]>::first_chunk_mut) {
                         store8(dst, row);
                     }
-                } else if let Some(dst) = dst.first_chunk_mut() {
+                } else if let Some(dst) = tail.and_then(<[u8]>::first_chunk_mut) {
                     store16(dst, row);
                 }
             }
@@ -385,7 +424,7 @@ mod avx2 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::Params;
+    use super::{Params, put};
     use std::arch::aarch64::*;
 
     type V = int16x8_t;
@@ -514,8 +553,8 @@ mod neon {
             };
             // The lines of a vertical edge, else the rows p3..q3.
             let mut rows = [vdup_n_u8(0); 8];
-            for (row, src) in rows.iter_mut().zip(part.chunks(stride)) {
-                if let Some(src) = src.first_chunk() {
+            for (i, row) in rows.iter_mut().enumerate() {
+                if let Some(src) = part.get(i * stride..).and_then(<[u8]>::first_chunk) {
                     *row = load8(src);
                 }
             }
@@ -531,11 +570,21 @@ mod neon {
                 *row = vqmovun_s16(v);
             }
             if vertical {
-                rows = transpose(rows);
-            }
-            for (row, dst) in rows.into_iter().zip(part.chunks_mut(stride)) {
-                if let Some(dst) = dst.first_chunk_mut() {
-                    store8(dst, row);
+                for (i, row) in transpose(rows).into_iter().enumerate() {
+                    let tail = part.get_mut(i * stride..);
+                    if let Some(dst) = tail.and_then(<[u8]>::first_chunk_mut) {
+                        let mut line = [0; 8];
+                        store8(&mut line, row);
+                        put(dst, line, params);
+                    }
+                }
+            } else {
+                for i in params.changed() {
+                    let tail = part.get_mut(i * stride..);
+                    let dst = tail.and_then(<[u8]>::first_chunk_mut);
+                    if let (Some(dst), Some(&row)) = (dst, rows.get(i)) {
+                        store8(dst, row);
+                    }
                 }
             }
         }

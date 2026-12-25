@@ -38,7 +38,7 @@ impl<'a> Ref<'a> {
         &self,
         (x0, y0): (i32, i32),
         (ww, wh): (usize, usize),
-        buf: &'a mut [u8; WINDOW],
+        buf: &'a mut Option<[u8; WINDOW]>,
     ) -> Win<'a> {
         if x0 >= 0 && y0 >= 0 && x0 + ww as i32 <= self.w && y0 + wh as i32 <= self.h {
             let at = y0 as usize * self.stride + x0 as usize;
@@ -47,6 +47,8 @@ impl<'a> Ref<'a> {
                 return Win { s, stride };
             }
         }
+        // Only here: most windows are inside the plane and need no buffer.
+        let buf = buf.insert([0; WINDOW]);
         for (row, y) in buf.chunks_exact_mut(ww).take(wh).zip(y0..) {
             let at = y.clamp(0, self.h - 1) as usize * self.stride;
             for (o, x) in row.iter_mut().zip(x0..) {
@@ -71,6 +73,18 @@ impl Win<'_> {
         let tail = self.s.get(y * self.stride + x..);
         let row = tail.and_then(<[u8]>::first_chunk);
         row.copied().unwrap_or([0; N])
+    }
+
+    /// `row` from each of the columns `x..x + 6`, with one bounds check when the data holds
+    /// all `N + 5` samples.
+    #[inline]
+    pub(crate) fn six<const N: usize>(self, x: usize, y: usize) -> [[u8; N]; 6] {
+        let at = y * self.stride + x;
+        if let Some(s) = self.s.get(at..at + N + 5) {
+            let row = |k: usize| s.get(k..).and_then(<[u8]>::first_chunk).copied();
+            return from_fn(|k| row(k).unwrap_or([0; N]));
+        }
+        from_fn(|k| self.row(x + k, y))
     }
 }
 
@@ -259,7 +273,7 @@ fn interpolate(
         px as i32 + (mvx >> shift) - lead,
         py as i32 + (mvy >> shift) - lead,
     );
-    let mut window = [0; WINDOW];
+    let mut window = None;
     let win = r.window(origin, (bw + extra, bh + extra), &mut window);
     let done = match c {
         0 => simd::mc::luma(buf, win, (bw, bh), frac),
@@ -333,6 +347,9 @@ pub(crate) fn predict_bi(
     let dst_width_mbs = dst.width_mbs;
     // A field macroblock of an MBAFF frame writes every other row, from that of its parity.
     let field_mb = dst.mbaff && current != 0;
+    // Not cleared between components: an interpolation fills its whole block, and the buffer
+    // of an unused list has no part in the result.
+    let mut bufs = [[0u8; 256]; 2];
     for (c, (out, mut out_stride)) in dst.planes.iter_mut().zip(dst.stride).enumerate() {
         let mut out = out.as_mut_slice();
         if field_mb {
@@ -343,7 +360,6 @@ pub(crate) fn predict_bi(
         let sub = if c == 0 { 1 } else { 2 };
         let (bw, bh) = (w / sub, h / sub);
         let (px, py) = (x / sub, y / sub);
-        let mut bufs = [[0u8; 256]; 2];
         let mut have = [false; 2];
         for (((buf, have), r), field) in bufs.iter_mut().zip(&mut have).zip(refs).zip(fields) {
             if let Some((src, mv)) = r {
@@ -356,7 +372,7 @@ pub(crate) fn predict_bi(
             let w = t.w.get(c).copied().unwrap_or([0; 2]);
             (lw, w, t.o.get(c).copied().unwrap_or([0; 2]))
         });
-        let [b0, b1] = bufs;
+        let [b0, b1] = &bufs;
         let [h0, h1] = have;
         // Weights 32/32 with logWD 5 and offsets 0 (8-276) are the plain average (8-273).
         let plain = wp.is_none_or(|t| t == (5, [32, 32], [0, 0]));
@@ -365,7 +381,7 @@ pub(crate) fn predict_bi(
         // The whole block in one kernel when all of its columns are inside `dst`.
         if n == bw
             && let Some(out) = out.get_mut(py * out_stride + px..)
-            && simd::mc::combine((out, out_stride), [&b0, &b1], (bw, bh), have, wp)
+            && simd::mc::combine((out, out_stride), [b0, b1], (bw, bh), have, wp)
         {
             continue;
         }
@@ -862,6 +878,23 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `Win::six` against `row` at every position of a window whose data ends inside a row,
+    /// up to and past that end.
+    #[test]
+    fn six_rows_equal_row_at_and_past_the_end_of_the_data() {
+        let data: [u8; 40] = from_fn(|i| i as u8 + 1);
+        let win = Win {
+            s: &data,
+            stride: 9,
+        };
+        for y in 0..6 {
+            for x in 0..12 {
+                let rows: [[u8; 4]; 6] = from_fn(|k| win.row(x + k, y));
+                assert_eq!(win.six::<4>(x, y), rows, "{x} {y}");
+            }
+        }
     }
 
     type Kernel = fn(&mut [u8; 256], Win<'_>, usize, (i32, i32));
