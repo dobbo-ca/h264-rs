@@ -50,6 +50,17 @@
 //! assert!(d.pull().is_none());
 //! ```
 //!
+//! # Metadata
+//!
+//! With [`Options::metadata`] (default false) each picture carries the VUI colour values of its
+//! SPS ([`Info::vui`]) and the SEI messages that came before it ([`Picture::sei`]), raw, charged
+//! to `max_alloc`. H.264 puts the SEI NAL units of an access unit before its picture
+//! (7.4.1.2.3), so an SEI NAL unit after the last slice of a sample waits for the next picture,
+//! of this push or a later one; after the last picture of the stream it is dropped. Then a
+//! malformed SEI NAL unit is [`Error::MalformedSei`], and a picture timing message with a clock
+//! timestamp (a time code, which the raw bytes alone cannot carry over to another format) is
+//! [`Error::Unsupported`].
+//!
 //! ```
 //! use h264::{Error, Limits, Options};
 //! use std::sync::atomic::AtomicBool;
@@ -118,6 +129,7 @@ mod nal;
 mod poc;
 mod ps;
 mod reflist;
+mod sei;
 #[allow(unsafe_code)]
 mod simd;
 mod slice;
@@ -140,18 +152,53 @@ pub fn fuzz_force_scalar(on: bool) {
 use error::Result;
 use ledger::Ledger;
 
-/// Decode switches. Default: the deblocking filter on (conforming output).
+/// Decode switches. Default: the deblocking filter on (conforming output), no metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Run the deblocking filter (default true). false is for diagnosis only: the output then
     /// does not conform.
     pub deblocking: bool,
+    /// Keep the metadata (default false): the SEI messages of each picture ([`Picture::sei`])
+    /// and the VUI ([`Info::vui`]). false: `Picture::sei` is empty, `Info::vui` is `None` in the
+    /// pictures (`probe` takes no options and always returns the VUI) and SEI NAL units are not
+    /// read. true: a malformed one is [`Error::MalformedSei`] and a clock timestamp in a picture
+    /// timing message is [`Error::Unsupported`].
+    pub metadata: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { deblocking: true }
+        Self {
+            deblocking: true,
+            metadata: false,
+        }
     }
+}
+
+/// The VUI (E.1.1) fields about colour and chroma siting. An absent field has the value E.2.1
+/// infers for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vui {
+    /// `video_full_range_flag` (false when absent).
+    pub video_full_range: bool,
+    /// `colour_primaries` (2, unspecified, when absent).
+    pub colour_primaries: u8,
+    /// `transfer_characteristics` (2 when absent).
+    pub transfer_characteristics: u8,
+    /// `matrix_coefficients` (2 when absent).
+    pub matrix_coeffs: u8,
+    /// `chroma_sample_loc_type_top_field`, 0 to 5 (0 when absent).
+    pub chroma_sample_loc_type_top: u8,
+}
+
+/// One SEI message, raw. H.264 has no suffix SEI: every one precedes its picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeiMessage {
+    /// `payloadType` (for example 1 picture timing, 5 user data unregistered, 137 mastering
+    /// display colour volume, 144 content light level).
+    pub payload_type: u32,
+    /// The `sei_payload` bytes, emulation prevention bytes removed.
+    pub payload: Vec<u8>,
 }
 
 /// Stream facts from the first SPS.
@@ -173,6 +220,9 @@ pub struct Info {
     pub chroma_format_idc: u8,
     /// Bit depth of luma and chroma: always 8 in milestone 1.
     pub bit_depth: u8,
+    /// The VUI of the SPS; None when `vui_parameters_present_flag` is 0, or when the picture was
+    /// decoded with [`Options::metadata`] false.
+    pub vui: Option<Vui>,
 }
 
 /// One plane of a picture, 8-bit samples in tightly packed rows (stride = `width`).
@@ -195,6 +245,9 @@ pub struct Picture {
     pub planes: Vec<Plane>,
     /// `PicOrderCnt` of the frame.
     pub poc: i32,
+    /// The SEI messages since the picture before it in decoding order, in bitstream order.
+    /// Empty when [`Options::metadata`] is false.
+    pub sei: Vec<SeiMessage>,
 }
 
 /// Reads the first sequence parameter set of an Annex B byte stream.

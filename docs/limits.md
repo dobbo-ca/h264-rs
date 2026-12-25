@@ -22,6 +22,7 @@ macroblock (`Cancelled`).
 | Same frame, per macroblock: `MbInfo` (modes, coefficient counts, the motion store) | `size_of::<MbInfo>()` | with the frame |
 | Output picture | cropped width x height x 3/2, plus the picture, plane and queue records | when `next_picture` hands it out; `decode_into` keeps it until it returns |
 | Unescaped NAL payload (RBSP) | payload length | after the NAL unit |
+| SEI message (`Options::metadata`) | payload length plus two `SeiMessage` records | with the output picture that carries it, else when its picture is dropped or its frame reused; a waiting one at `flush` |
 | Parameter sets (32 SPS, 256 PPS at most) | one record per stored id | with the decoder |
 
 The pool holds at most 17 frames (a DPB of 16 and the picture being decoded).

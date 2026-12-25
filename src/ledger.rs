@@ -83,6 +83,11 @@ impl Held {
     pub(crate) fn keep(mut self) {
         self.n = 0;
     }
+
+    /// Takes over the bytes of `other`, a guard of the same ledger.
+    pub(crate) fn absorb(&mut self, mut other: Held) {
+        self.n += std::mem::take(&mut other.n);
+    }
 }
 
 impl Drop for Held {
