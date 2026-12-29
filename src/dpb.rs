@@ -327,9 +327,14 @@ impl Dpb {
         while unused != cur {
             let n = u32::try_from(unused).map_err(|_| Error::InvalidData("frame_num"))?;
             let nums = PicNums::new(n, 0, log2_max_frame_num);
+            let (entries, queued) = (self.entries.clone(), out.len());
             self.sliding_window(nums, max_num_ref_frames)?;
             self.entries.retain(|e| e.output || e.is_reference());
-            self.make_room(out)?;
+            if let Err(e) = self.make_room(out) {
+                // Else a retry slides the window again.
+                self.rewind(entries, out, queued);
+                return Err(e);
+            }
             self.entries.push(Entry {
                 slot: None,
                 frame_num: n,
@@ -596,21 +601,27 @@ impl Dpb {
     /// The picture in `slot` is not stored after all: its marking is taken back, so that no
     /// later picture misses a reference. What was output meanwhile stays output.
     fn undo(&mut self, before: Before, out: &OutQueue, slot: u8, frame: Frame) {
-        self.entries = before.entries;
         self.max_long_term_frame_idx = before.max_long_term_frame_idx;
         self.prev_ref_frame_num = before.prev_ref_frame_num;
-        // Bumping takes the same pictures in the same order again.
-        for _ in before.queued..out.len() {
-            if let Some(e) = self.next_output().and_then(|i| self.entries.get_mut(i)) {
-                e.output = false;
-            }
-        }
-        self.entries.retain(|e| e.output || e.is_reference());
+        self.rewind(before.entries, out, before.queued);
         // The frame stays that of the first field, which is not output.
         if self.entries.iter().any(|e| e.slot == Some(slot)) {
             self.put_frame(slot, frame);
             self.cancel_output(slot);
         }
+    }
+
+    /// Puts `entries` back, except that the pictures queued since `out` held `queued` stay
+    /// output.
+    fn rewind(&mut self, entries: Vec<Entry>, out: &OutQueue, queued: usize) {
+        self.entries = entries;
+        // Bumping takes the same pictures in the same order again.
+        for _ in queued..out.len() {
+            if let Some(e) = self.next_output().and_then(|i| self.entries.get_mut(i)) {
+                e.output = false;
+            }
+        }
+        self.entries.retain(|e| e.output || e.is_reference());
     }
 
     /// End of stream (C.4.5.3 repeated): outputs every frame "needed for output" in POC order
@@ -1154,6 +1165,39 @@ pub(crate) mod tests {
                 put(&mut d, &mut out, 8, 2, Some(marking.clone()), cfg).unwrap();
                 d.flush(&mut out).unwrap();
                 (state(&d), pocs(&out))
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    /// The same in a frame_num gap, with more references than max_num_ref_frames: the window
+    /// must not slide again when the gap is retried.
+    #[test]
+    fn a_failed_output_copy_in_a_gap_undoes_the_window() {
+        let cfg = (2, 1);
+        for spare in [0, 1] {
+            let run = |fail: bool| {
+                let mut d = new_dpb();
+                let mut out = OutQueue::new();
+                put(&mut d, &mut out, 4, 0, idr(false), cfg).unwrap();
+                // Adaptive marking slides no window: two references where one is allowed.
+                let ops = vec![Mmco::MaxLongIdx { plus1: 0 }];
+                put(&mut d, &mut out, 0, 1, Some(RefMarking::Adaptive(ops)), cfg).unwrap();
+                if fail {
+                    let copy =
+                        384 + size_of::<(Picture, Held, u64)>() + 3 * size_of::<crate::Plane>();
+                    let free = SMALL + (1 << 20) - d.ledger.used() as usize - spare * copy;
+                    d.ledger.reserve(free).unwrap();
+                    let before = (state(&d), d.prev_ref_frame_num);
+                    let r = d.frame_num_gap(3, 4, 1, &mut out);
+                    assert_eq!(r, Err(Error::AllocLimit), "{spare}");
+                    assert_eq!(out.len(), spare, "{spare}");
+                    assert_eq!((state(&d), d.prev_ref_frame_num), before, "{spare}");
+                    d.ledger.release(free);
+                }
+                d.frame_num_gap(3, 4, 1, &mut out).unwrap();
+                d.flush(&mut out).unwrap();
+                (state(&d), d.prev_ref_frame_num, pocs(&out))
             };
             assert_eq!(run(true), run(false));
         }
