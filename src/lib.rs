@@ -423,6 +423,8 @@ impl Decoder {
     /// A failing push drops the picture it fails on and reads no further NAL unit of `data`.
     /// The pictures finished before it and the parameter sets stay, and the next push goes on;
     /// later pictures that referred to the dropped one may be wrong until the next IDR picture.
+    /// A picture that [`Decoder::push_nal`] left open is finished first: when that fails, no NAL
+    /// unit of `data` is read, and the same `data` can be sent again.
     ///
     /// # Errors
     ///

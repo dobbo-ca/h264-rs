@@ -195,8 +195,9 @@ impl Decoder {
         tag: u64,
         cancel: &AtomicBool,
     ) -> Result<()> {
-        // A picture push_nal left open is finished under its own rules: no tag.
-        let before = self.finish_picture();
+        // A picture push_nal left open is finished under its own rules: no tag. When that
+        // fails, nothing of `nals` is read, so the caller can send it again.
+        self.finish_picture()?;
         self.tag = Some(tag);
         let mut sliced = false;
         let r = nals
@@ -222,7 +223,7 @@ impl Decoder {
             }
         }
         self.tag = None;
-        before.and(r)
+        r
     }
 
     /// Decodes one NAL unit. After an error in this NAL's own work the picture under
@@ -1100,6 +1101,22 @@ mod tests {
         dec.push(&unit, 7, &AtomicBool::new(false)).unwrap();
         dec.flush().unwrap();
         assert_eq!(pull_all(&mut dec), [(0, 0), (7, 0)]);
+    }
+
+    #[test]
+    fn a_push_that_fails_on_the_picture_push_nal_left_open_reads_nothing() {
+        let [sps, pps] = param_sets_for(66, (3, 1), false);
+        let mut dec = api();
+        let nals = [sps, pps, idr_mbs(1, 1)];
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        let unit = [&[0, 0, 1][..], &idr_mbs(2, 3)].concat();
+        let cancel = AtomicBool::new(false);
+        let uncovered = Err(Error::InvalidData("picture not covered by its slices"));
+        assert_eq!(dec.push(&unit, 7, &cancel), uncovered);
+        // Sent again, the access unit is decoded once.
+        dec.push(&unit, 7, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(7, 0)]);
     }
 
     #[test]
