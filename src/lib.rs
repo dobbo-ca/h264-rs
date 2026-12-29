@@ -10,10 +10,10 @@
 //! profile_idc 66, 77, 88 and 100, progressive and interlaced (`docs/interlace.md`): field
 //! pictures, the two fields of a pair as one [`Picture`], and MBAFF frames, also both in one
 //! stream. FMO, other chroma formats, other bit depths, SP/SI slices and data partitioning are
-//! rejected with [`Error::Unsupported`]; ASO (slices out of order) is not supported:
-//! [`decode`] and [`Decoder::push_nal`] do not detect it and can give wrong pictures;
-//! [`Decoder::push`] gives [`Error::InvalidData`] when the first slice of a picture is not sent
-//! first. What an interlaced stream can still be refused for is in `docs/limits.md`.
+//! rejected with [`Error::Unsupported`]; ASO (slices out of order) is not supported. A picture
+//! that its slices do not cover (a lost slice, or a first slice that is not sent first) is
+//! [`Error::InvalidData`]. What an interlaced stream can still be refused for is in
+//! `docs/limits.md`.
 //!
 //! # Resource limits
 //!
@@ -371,6 +371,10 @@ impl Decoder {
     /// Those of [`decode_into`]. After an error the picture being decoded is dropped, the
     /// pictures finished before it stay available, and the decoder can take more NAL units
     /// (decoding is clean again from the next IDR picture).
+    ///
+    /// A picture that its slices do not cover is [`Error::InvalidData`] from the call that ends
+    /// it: [`Decoder::flush`], a non-slice NAL unit after it, or the first slice of the next
+    /// picture, which is decoded all the same.
     pub fn push_nal(&mut self, nal: &[u8], cancel: &AtomicBool) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
@@ -407,11 +411,12 @@ impl Decoder {
     /// field of a failed one (and a failed second field sent again) is [`Error::InvalidData`]
     /// until another picture starts; a field whose slice header was never read is not known.
     ///
-    /// Stricter than [`Decoder::push_nal`], which fills what no slice covered with zeros: here
-    /// such a picture (a field on its own, of a pair) is [`Error::InvalidData`] (so is a picture
-    /// or field split over two calls, and a CAVLC slice read past its rbsp_stop_one_bit), and a
-    /// NAL unit of SVC, MVC, 3D-AVC or an auxiliary picture is [`Error::Unsupported`]. So is a
-    /// picture before the first IDR picture.
+    /// A picture (a field on its own, of a pair) that its slices do not cover is
+    /// [`Error::InvalidData`], as for [`Decoder::push_nal`]; here that includes a picture or
+    /// field split over two calls. Stricter than [`Decoder::push_nal`], a CAVLC slice read past
+    /// its rbsp_stop_one_bit is [`Error::InvalidData`] too, and a NAL unit of SVC, MVC, 3D-AVC
+    /// or an auxiliary picture is [`Error::Unsupported`]. So is a picture before the first IDR
+    /// picture.
     /// A frame_num gap when the SPS does not set `gaps_in_frame_num_value_allowed_flag` (a lost
     /// picture, 8.2.5.2) is [`Error::InvalidData`].
     ///

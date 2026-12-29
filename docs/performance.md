@@ -152,8 +152,8 @@ NEON, 8x8 for AVX2 and NEON. An AVX2 4x4 kernel gave no gain. Dequantisation sta
   their motion can differ between blocks.
 - **4.** Drop the `.copied()` neighbour records. Keep one `Residual` per slice, clear only what was
   coded, and skip it for inter macroblocks with cbp 0. In `take_frame`, reset only `MbInfo::kind`
-  (every reader outside the tests checks it first), and zero only the samples of macroblocks still
-  `NotDecoded` when the picture ends. Build output rows without zeroing first.
+  (every reader outside the tests checks it first), and refuse a picture with a macroblock still
+  `NotDecoded` when it ends. Build output rows without zeroing first.
 - **5.** Transpose, then add whole rows; add a DC-only path. Intra: match the mode once per block.
 - **10.** Most of the work of the threads is here, in safe Rust with no thread yet:
   - `chunks_mut` splits the planes and `mbs` into macroblock rows. A finished row is downgraded from
