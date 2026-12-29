@@ -2046,7 +2046,7 @@ mod tests {
     }
 
     /// The third picture reuses the first one's frame and decodes only its first macroblock:
-    /// the second comes out as 0, not as the old samples.
+    /// it is refused, so the old samples of the second never come out.
     #[test]
     fn undecoded_macroblocks_do_not_show_an_earlier_picture() {
         let mut s = sets(2, 1);
@@ -2057,15 +2057,8 @@ mod tests {
             }));
         }
         s.extend(idr_slice(0, 1, |w, bits| pcm_mb(w, bits, |_, _, _| 5)));
-        let pics = run(&s).unwrap();
-        assert_eq!(pics.len(), 3);
-        for plane in &pics[2].planes {
-            let w = plane.width as usize;
-            for row in plane.data.chunks(w) {
-                assert!(row[..w / 2].iter().all(|&v| v == 5));
-                assert!(row[w / 2..].iter().all(|&v| v == 0));
-            }
-        }
+        let uncovered = Error::InvalidData("picture not covered by its slices");
+        assert_eq!(run(&s).unwrap_err(), uncovered);
     }
 
     #[test]

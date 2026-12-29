@@ -186,17 +186,18 @@ impl Decoder {
     }
 
     /// Decodes the NAL units of whole access units ([`crate::Decoder::push`]) and finishes the
-    /// last picture. Unlike [`Decoder::push_nal`] it refuses a picture that its slices do not
-    /// cover and the NAL units of pictures this decoder would ignore, and it stops at the first
-    /// error, which drops the picture under construction.
+    /// last picture. Unlike [`Decoder::push_nal`] it refuses the NAL units of pictures this
+    /// decoder would ignore, and it stops at the first error, which drops the picture under
+    /// construction.
     pub(crate) fn push_data<'a>(
         &mut self,
         mut nals: impl Iterator<Item = Result<Nal<'a>>>,
         tag: u64,
         cancel: &AtomicBool,
     ) -> Result<()> {
-        // A picture push_nal left open is finished under its own rules: no tag, zero fill.
-        let before = self.finish_picture();
+        // A picture push_nal left open is finished under its own rules: no tag. When that
+        // fails, nothing of `nals` is read, so the caller can send it again.
+        self.finish_picture()?;
         self.tag = Some(tag);
         let mut sliced = false;
         let r = nals
@@ -222,7 +223,7 @@ impl Decoder {
             }
         }
         self.tag = None;
-        before.and(r)
+        r
     }
 
     /// Decodes one NAL unit. After an error in this NAL's own work the picture under
@@ -521,11 +522,12 @@ impl Decoder {
         let Some(mut cur) = self.cur.take() else {
             return Ok(());
         };
-        if self.tag.is_some() && cur.frame.mbs.iter().any(|m| m.kind == MbKind::NotDecoded) {
+        // A lost slice, or slices out of order (ASO): a first slice sent late starts "another"
+        // picture, so neither part is covered.
+        if cur.frame.mbs.iter().any(|m| m.kind == MbKind::NotDecoded) {
             self.abandon(&cur);
             return Err(Error::InvalidData("picture not covered by its slices"));
         }
-        cur.frame.zero_undecoded();
         if self.options.deblocking {
             if cur.frame.mbaff {
                 deblock::deblock_mbaff(&mut cur.frame);
@@ -1030,13 +1032,13 @@ mod tests {
         dec.flush().unwrap();
         assert_eq!(pull_all(&mut dec), [(0, 0), (2, 4)]);
 
-        // push_nal keeps filling a missing macroblock.
+        // push_nal refuses a missing macroblock too.
         let mut dec = api();
         let mut nals = sets.to_vec();
         nals.extend([idr_mbs(1, 3), mixed_slice(7, 0), mixed_slice(7, 2)]);
         assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
-        dec.flush().unwrap();
-        assert_eq!(drain(&mut dec), [0, 4]);
+        assert_eq!(dec.flush(), short);
+        assert_eq!(drain(&mut dec), [0]);
     }
 
     #[test]
@@ -1093,13 +1095,28 @@ mod tests {
     fn a_push_finishes_the_picture_push_nal_left_open_without_its_tag() {
         let [sps, pps] = param_sets_for(66, (3, 1), false);
         let mut dec = api();
-        // The open picture lacks a macroblock, which push_nal fills with zeros.
-        let nals = [sps, pps, idr_mbs(1, 2)];
+        let nals = [sps, pps, idr_mbs(1, 3)];
         assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
         let unit = [&[0, 0, 1][..], &idr_mbs(2, 3)].concat();
         dec.push(&unit, 7, &AtomicBool::new(false)).unwrap();
         dec.flush().unwrap();
         assert_eq!(pull_all(&mut dec), [(0, 0), (7, 0)]);
+    }
+
+    #[test]
+    fn a_push_that_fails_on_the_picture_push_nal_left_open_reads_nothing() {
+        let [sps, pps] = param_sets_for(66, (3, 1), false);
+        let mut dec = api();
+        let nals = [sps, pps, idr_mbs(1, 1)];
+        assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
+        let unit = [&[0, 0, 1][..], &idr_mbs(2, 3)].concat();
+        let cancel = AtomicBool::new(false);
+        let uncovered = Err(Error::InvalidData("picture not covered by its slices"));
+        assert_eq!(dec.push(&unit, 7, &cancel), uncovered);
+        // Sent again, the access unit is decoded once.
+        dec.push(&unit, 7, &cancel).unwrap();
+        dec.flush().unwrap();
+        assert_eq!(pull_all(&mut dec), [(7, 0)]);
     }
 
     #[test]

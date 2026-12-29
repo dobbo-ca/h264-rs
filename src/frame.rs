@@ -293,7 +293,7 @@ pub(crate) struct Frame {
     /// FrameHeightInMbs.
     pub height_mbs: usize,
     /// Y, Cb and Cr samples (all 0 in a new frame; a reused one keeps the old samples until
-    /// they are decoded over or [`Frame::zero_undecoded`] clears them).
+    /// they are decoded over: a picture with a macroblock left NotDecoded is dropped).
     pub planes: [Vec<u8>; 3],
     /// Samples per row: `16 * width_mbs`, then `8 * width_mbs` for Cb and Cr.
     pub stride: [usize; 3],
@@ -441,27 +441,6 @@ impl Frame {
             return None;
         }
         Some(m)
-    }
-
-    /// Zeroes the samples of every macroblock still NotDecoded, at the end of a picture: a
-    /// reused frame holds the samples of an earlier picture there.
-    pub(crate) fn zero_undecoded(&mut self) {
-        let width = self.width_mbs.max(1);
-        for (addr, m) in self.mbs.iter().enumerate() {
-            if m.kind != MbKind::NotDecoded {
-                continue;
-            }
-            let (x, y) = (addr % width, addr / width);
-            for (c, (plane, stride)) in self.planes.iter_mut().zip(self.stride).enumerate() {
-                let n = if c == 0 { 16 } else { 8 };
-                for row in n * y..n * (y + 1) {
-                    let start = row * stride + n * x;
-                    if let Some(line) = plane.get_mut(start..start + n) {
-                        line.fill(0);
-                    }
-                }
-            }
-        }
     }
 
     /// Copies the frame cropped to the conformance window (after deblocking) into an output
