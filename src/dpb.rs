@@ -207,6 +207,15 @@ pub(crate) struct Decoded {
     pub log2_max_frame_num: u32,
 }
 
+/// What [`Dpb::finish_picture`] needs to take a picture's marking back.
+struct Before {
+    entries: Vec<Entry>,
+    max_long_term_frame_idx: Option<u32>,
+    prev_ref_frame_num: u32,
+    /// Pictures in the output queue.
+    queued: usize,
+}
+
 /// The decoded picture buffer, its frame pool and the marking state.
 pub(crate) struct Dpb {
     ledger: Arc<Ledger>,
@@ -318,9 +327,14 @@ impl Dpb {
         while unused != cur {
             let n = u32::try_from(unused).map_err(|_| Error::InvalidData("frame_num"))?;
             let nums = PicNums::new(n, 0, log2_max_frame_num);
+            let (entries, queued) = (self.entries.clone(), out.len());
             self.sliding_window(nums, max_num_ref_frames)?;
             self.entries.retain(|e| e.output || e.is_reference());
-            self.make_room(out)?;
+            if let Err(e) = self.make_room(out) {
+                // Else a retry slides the window again.
+                self.rewind(entries, out, queued);
+                return Err(e);
+            }
             self.entries.push(Entry {
                 slot: None,
                 frame_num: n,
@@ -420,7 +434,8 @@ impl Dpb {
     ///
     /// Output pictures are cropped copies ([`Frame::output`]) appended to `out`. Errors:
     /// [`Error::InvalidData`] for an MMCO that names no picture or a full DPB that bumping
-    /// cannot empty; the ledger errors of the output copies.
+    /// cannot empty; the ledger errors of the output copies. After an error the picture is
+    /// not stored, and a non-IDR picture has marked nothing.
     pub(crate) fn finish_picture(&mut self, pic: Decoded, out: &mut OutQueue) -> Result<()> {
         let Decoded {
             slot,
@@ -444,13 +459,14 @@ impl Dpb {
             Marking::Unused
         };
         let mut mmco5 = false;
-        // The markings before this picture: marking that fails is undone, and a change sets
-        // `Entry::marked_others`.
-        let max_long_term_frame_idx = self.max_long_term_frame_idx;
-        let mut before = [[Marking::Unused; 2]; 16];
-        for (b, e) in before.iter_mut().zip(&self.entries) {
-            *b = e.marking;
-        }
+        // The DPB before this picture: what fails is undone (`Dpb::undo`), and a change of
+        // marking sets `Entry::marked_others`.
+        let before = Before {
+            entries: self.entries.clone(),
+            max_long_term_frame_idx: self.max_long_term_frame_idx,
+            prev_ref_frame_num: self.prev_ref_frame_num,
+            queued: out.len(),
+        };
         if idr {
             let (no_output, long_term) = match marking {
                 Some(RefMarking::Idr {
@@ -506,21 +522,14 @@ impl Dpb {
                 }
                 Err(e) => {
                     // An operation list that fails partway leaves no trace.
-                    for (entry, b) in self.entries.iter_mut().zip(before) {
-                        entry.marking = b;
-                    }
-                    self.max_long_term_frame_idx = max_long_term_frame_idx;
-                    // The frame stays that of the first field, which is not output.
-                    if first.is_some() {
-                        self.put_frame(slot, frame);
-                        self.cancel_output(slot);
-                    }
+                    self.undo(before, out, slot, frame);
                     return Err(e);
                 }
             }
         }
         // An IDR picture has emptied the DPB: nothing to compare.
-        let marked_others = self.entries.iter().zip(before).any(|(e, b)| e.marking != b);
+        let mut marked = self.entries.iter().zip(&before.entries);
+        let marked_others = marked.any(|(e, b)| e.marking != b.marking);
         if mmco5 {
             // 8.2.1: the picture is inferred to have had frame_num 0, and its order counts
             // become relative to its own PicOrderCnt.
@@ -532,8 +541,21 @@ impl Dpb {
             self.prev_ref_frame_num = frame_num;
         }
         self.entries.retain(|e| e.output || e.is_reference());
-        if mmco5 {
-            while self.bump(out)? {}
+        // The output copies of a reference picture, which a limit can fail: the only places
+        // left to fail once a non-IDR picture has marked others (an IDR picture has emptied
+        // the DPB by now). A second field needs no room.
+        let room = if mmco5 { self.flush(out) } else { Ok(()) }.and_then(|()| {
+            if reference && !self.entries.iter().any(|e| e.slot == Some(slot)) {
+                self.make_room(out)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = room {
+            if !idr {
+                self.undo(before, out, slot, frame);
+            }
+            return Err(e);
         }
 
         // C.4.5.1: the second field goes into the frame buffer of the first.
@@ -547,9 +569,7 @@ impl Dpb {
             self.put_frame(slot, frame);
             return Ok(());
         }
-        if reference {
-            self.make_room(out)?;
-        } else {
+        if !reference {
             // C.4.5.2.
             let lowest = poc[0].min(poc[1]);
             while self.entries.len() >= self.size {
@@ -576,6 +596,32 @@ impl Dpb {
         entry.mark(parity, cur);
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// The picture in `slot` is not stored after all: its marking is taken back, so that no
+    /// later picture misses a reference. What was output meanwhile stays output.
+    fn undo(&mut self, before: Before, out: &OutQueue, slot: u8, frame: Frame) {
+        self.max_long_term_frame_idx = before.max_long_term_frame_idx;
+        self.prev_ref_frame_num = before.prev_ref_frame_num;
+        self.rewind(before.entries, out, before.queued);
+        // The frame stays that of the first field, which is not output.
+        if self.entries.iter().any(|e| e.slot == Some(slot)) {
+            self.put_frame(slot, frame);
+            self.cancel_output(slot);
+        }
+    }
+
+    /// Puts `entries` back, except that the pictures queued since `out` held `queued` stay
+    /// output.
+    fn rewind(&mut self, entries: Vec<Entry>, out: &OutQueue, queued: usize) {
+        self.entries = entries;
+        // Bumping takes the same pictures in the same order again.
+        for _ in queued..out.len() {
+            if let Some(e) = self.next_output().and_then(|i| self.entries.get_mut(i)) {
+                e.output = false;
+            }
+        }
+        self.entries.retain(|e| e.output || e.is_reference());
     }
 
     /// End of stream (C.4.5.3 repeated): outputs every frame "needed for output" in POC order
@@ -606,17 +652,20 @@ impl Dpb {
         Ok(())
     }
 
-    /// C.4.5.3: outputs the picture with the smallest POC (the earliest stored on a tie) among
-    /// those needed for output, and empties its buffer when it is unused for reference.
-    /// Returns false when no picture is waiting.
+    /// The entry C.4.5.3 outputs next: the smallest POC (the earliest stored on a tie) among
+    /// those needed for output.
+    fn next_output(&self) -> Option<usize> {
+        let waiting = self.entries.iter().enumerate().filter(|(_, e)| e.output);
+        waiting.min_by_key(|(_, e)| e.poc()).map(|(i, _)| i)
+    }
+
+    /// C.4.5.3: outputs the picture of [`Dpb::next_output`] and empties its buffer when it is
+    /// unused for reference. Returns false when no picture is waiting.
     fn bump(&mut self, out: &mut OutQueue) -> Result<bool> {
-        let Some((i, e)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.output)
-            .min_by_key(|(_, e)| e.poc())
-        else {
+        let Some(i) = self.next_output() else {
+            return Ok(false);
+        };
+        let Some(e) = self.entries.get(i) else {
             return Ok(false);
         };
         let frame = e
@@ -1069,6 +1118,89 @@ pub(crate) mod tests {
         ];
         adaptive(&mut d, 2, ops).unwrap();
         assert_eq!(state(&d), [(2, Marking::Long(0))]);
+    }
+
+    /// An output copy that fails for a limit: the picture is not stored, so it marked nothing
+    /// and the same picture can be finished again.
+    #[test]
+    fn a_failed_output_copy_undoes_the_marking() {
+        let cfg = (2, 2);
+        for ops in [
+            None,
+            Some(vec![
+                Mmco::MaxLongIdx { plus1: 1 },
+                Mmco::ShortUnused { diff_minus1: 0 },
+            ]),
+            Some(vec![Mmco::ClearAll]),
+        ] {
+            let marking = ops.map_or(RefMarking::SlidingWindow, RefMarking::Adaptive);
+            let run = |fail: bool| {
+                let mut d = new_dpb();
+                let mut out = OutQueue::new();
+                put(&mut d, &mut out, 0, 0, idr(false), cfg).unwrap();
+                let second = Some(RefMarking::SlidingWindow);
+                put(&mut d, &mut out, 4, 1, second, cfg).unwrap();
+                if fail {
+                    // The frame of the next picture exists already; then there is room for
+                    // one output copy at most, and for none without mmco5.
+                    let (slot, frame) = d.take_frame(1, 1).unwrap();
+                    d.put_frame(slot, frame);
+                    let copy =
+                        384 + size_of::<(Picture, Held, u64)>() + 3 * size_of::<crate::Plane>();
+                    let spare = if marking == RefMarking::Adaptive(vec![Mmco::ClearAll]) {
+                        copy
+                    } else {
+                        0
+                    };
+                    let free = SMALL + (1 << 20) - d.ledger.used() as usize - spare;
+                    d.ledger.reserve(free).unwrap();
+                    let before = (state(&d), d.prev_ref_frame_num, d.max_long_term_frame_idx);
+                    let r = put(&mut d, &mut out, 8, 2, Some(marking.clone()), cfg);
+                    assert_eq!(r, Err(Error::AllocLimit), "{marking:?}");
+                    assert_eq!(out.len(), usize::from(spare > 0), "{marking:?}");
+                    let after = (state(&d), d.prev_ref_frame_num, d.max_long_term_frame_idx);
+                    assert_eq!(after, before, "{marking:?}");
+                    d.ledger.release(free);
+                }
+                put(&mut d, &mut out, 8, 2, Some(marking.clone()), cfg).unwrap();
+                d.flush(&mut out).unwrap();
+                (state(&d), pocs(&out))
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    /// The same in a frame_num gap, with more references than max_num_ref_frames: the window
+    /// must not slide again when the gap is retried.
+    #[test]
+    fn a_failed_output_copy_in_a_gap_undoes_the_window() {
+        let cfg = (2, 1);
+        for spare in [0, 1] {
+            let run = |fail: bool| {
+                let mut d = new_dpb();
+                let mut out = OutQueue::new();
+                put(&mut d, &mut out, 4, 0, idr(false), cfg).unwrap();
+                // Adaptive marking slides no window: two references where one is allowed.
+                let ops = vec![Mmco::MaxLongIdx { plus1: 0 }];
+                put(&mut d, &mut out, 0, 1, Some(RefMarking::Adaptive(ops)), cfg).unwrap();
+                if fail {
+                    let copy =
+                        384 + size_of::<(Picture, Held, u64)>() + 3 * size_of::<crate::Plane>();
+                    let free = SMALL + (1 << 20) - d.ledger.used() as usize - spare * copy;
+                    d.ledger.reserve(free).unwrap();
+                    let before = (state(&d), d.prev_ref_frame_num);
+                    let r = d.frame_num_gap(3, 4, 1, &mut out);
+                    assert_eq!(r, Err(Error::AllocLimit), "{spare}");
+                    assert_eq!(out.len(), spare, "{spare}");
+                    assert_eq!((state(&d), d.prev_ref_frame_num), before, "{spare}");
+                    d.ledger.release(free);
+                }
+                d.frame_num_gap(3, 4, 1, &mut out).unwrap();
+                d.flush(&mut out).unwrap();
+                (state(&d), d.prev_ref_frame_num, pocs(&out))
+            };
+            assert_eq!(run(true), run(false));
+        }
     }
 
     #[test]
