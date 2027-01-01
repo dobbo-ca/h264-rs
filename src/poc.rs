@@ -20,17 +20,10 @@ pub(crate) struct PocState {
 impl PocState {
     /// [TopFieldOrderCnt, BottomFieldOrderCnt] of the picture whose first slice header is `h`,
     /// and the prev* update for the next picture. A field has only its own value, given in both
-    /// places, so the minimum is PicOrderCnt (8-1) for a frame and a field alike. With `mmco5`
-    /// the values are still those the picture is decoded with (temporal direct and implicit
-    /// weights use them); `Dpb::finish_picture` applies the reset of 8.2.1 when it stores the
-    /// picture.
-    pub(crate) fn next(
-        &mut self,
-        h: &SliceHeader,
-        sps: &Sps,
-        nal_ref_idc: u8,
-        mmco5: bool,
-    ) -> Result<[i32; 2]> {
+    /// places, so the minimum is PicOrderCnt (8-1) for a frame and a field alike. For an mmco5
+    /// picture these are still the values it is decoded with (temporal direct and implicit
+    /// weights use them); [`PocState::reset`] follows once it is stored.
+    pub(crate) fn next(&mut self, h: &SliceHeader, sps: &Sps, nal_ref_idc: u8) -> Result<[i32; 2]> {
         let is_ref = nal_ref_idc != 0;
         let frame_num = i64::from(h.frame_num);
         let max_frame_num = 1i64 << sps.log2_max_frame_num;
@@ -62,12 +55,7 @@ impl PocState {
                 let top = msb.saturating_add(lsb);
                 let bottom = top.saturating_add(i64::from(h.delta_pic_order_cnt_bottom));
                 if is_ref {
-                    // After mmco5: TopFieldOrderCnt of the picture after the reset.
-                    (self.prev_msb, self.prev_lsb) = if mmco5 {
-                        (0, top.saturating_sub(top.min(bottom)))
-                    } else {
-                        (msb, lsb)
-                    };
+                    (self.prev_msb, self.prev_lsb) = (msb, lsb);
                 }
                 (top, bottom)
             }
@@ -118,13 +106,7 @@ impl PocState {
                 (t, t)
             }
         };
-        // 7.4.3: after mmco5 the picture is inferred to have had frame_num 0, and the next
-        // prevFrameNumOffset is 0.
-        (self.prev_frame_num, self.prev_frame_num_offset) = if mmco5 {
-            (0, 0)
-        } else {
-            (frame_num, frame_num_offset)
-        };
+        (self.prev_frame_num, self.prev_frame_num_offset) = (frame_num, frame_num_offset);
         // 8-4, 8-5, 8-10 and 8-13: a field has the value of its own parity only.
         let (top, bottom) = match h.parity() {
             1 => (top, top),
@@ -133,6 +115,16 @@ impl PocState {
         };
         let fit = |v| i32::try_from(v).map_err(|_| Error::InvalidData("picture order count"));
         Ok([fit(top)?, fit(bottom)?])
+    }
+
+    /// The reset of 8.2.1 and 7.4.3 for the next picture, after an mmco5 picture with these
+    /// order counts (from [`PocState::next`]) was stored.
+    pub(crate) fn reset(&mut self, [top, bottom]: [i32; 2]) {
+        self.prev_msb = 0;
+        // TopFieldOrderCnt of the picture after the reset.
+        self.prev_lsb = i64::from(top) - i64::from(top.min(bottom));
+        // The picture is inferred to have had frame_num 0.
+        (self.prev_frame_num, self.prev_frame_num_offset) = (0, 0);
     }
 }
 
@@ -182,21 +174,12 @@ pub(crate) mod tests {
         // 6-bit lsb: MaxPicOrderCntLsb 64.
         let sps = sps(0);
         let mut s = PocState::default();
-        assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), [0; 2]);
-        assert_eq!(
-            s.next(&header(false, 1, 4), &sps, 2, false).unwrap(),
-            [4; 2]
-        );
+        assert_eq!(s.next(&header(true, 0, 0), &sps, 3).unwrap(), [0; 2]);
+        assert_eq!(s.next(&header(false, 1, 4), &sps, 2).unwrap(), [4; 2]);
         // A non-reference picture does not move prevPicOrderCnt.
-        assert_eq!(
-            s.next(&header(false, 2, 2), &sps, 0, false).unwrap(),
-            [2; 2]
-        );
+        assert_eq!(s.next(&header(false, 2, 2), &sps, 0).unwrap(), [2; 2]);
         // lsb 62 after prev lsb 4: 62 - 4 > 32, so PicOrderCntMsb is -64 (8-3).
-        assert_eq!(
-            s.next(&header(false, 2, 62), &sps, 1, false).unwrap(),
-            [-2; 2]
-        );
+        assert_eq!(s.next(&header(false, 2, 62), &sps, 1).unwrap(), [-2; 2]);
     }
 
     #[test]
@@ -204,41 +187,25 @@ pub(crate) mod tests {
         // 4-bit frame_num: MaxFrameNum 16.
         let sps = sps(2);
         let mut s = PocState::default();
-        assert_eq!(s.next(&header(true, 0, 0), &sps, 3, false).unwrap(), [0; 2]);
-        assert_eq!(
-            s.next(&header(false, 1, 0), &sps, 2, false).unwrap(),
-            [2; 2]
-        );
-        assert_eq!(
-            s.next(&header(false, 2, 0), &sps, 0, false).unwrap(),
-            [3; 2]
-        );
-        assert_eq!(
-            s.next(&header(false, 2, 0), &sps, 1, false).unwrap(),
-            [4; 2]
-        );
+        assert_eq!(s.next(&header(true, 0, 0), &sps, 3).unwrap(), [0; 2]);
+        assert_eq!(s.next(&header(false, 1, 0), &sps, 2).unwrap(), [2; 2]);
+        assert_eq!(s.next(&header(false, 2, 0), &sps, 0).unwrap(), [3; 2]);
+        assert_eq!(s.next(&header(false, 2, 0), &sps, 1).unwrap(), [4; 2]);
         // frame_num wraps: FrameNumOffset 16, so 2 * (16 + 0).
-        assert_eq!(
-            s.next(&header(false, 0, 0), &sps, 1, false).unwrap(),
-            [32; 2]
-        );
+        assert_eq!(s.next(&header(false, 0, 0), &sps, 1).unwrap(), [32; 2]);
     }
 
     #[test]
     fn mmco5_resets_the_order_count() {
         let sps = sps(0);
         let mut s = PocState::default();
-        s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
-        assert_eq!(
-            s.next(&header(false, 1, 10), &sps, 2, true).unwrap(),
-            [10; 2]
-        );
+        s.next(&header(true, 0, 0), &sps, 3).unwrap();
+        let poc = s.next(&header(false, 1, 10), &sps, 2).unwrap();
+        assert_eq!(poc, [10; 2]);
+        s.reset(poc);
         // After the reset prevPicOrderCntMsb is 0 and prevPicOrderCntLsb the picture's
         // tempPicOrderCnt (0 for a frame whose bottom field is not before the top).
-        assert_eq!(
-            s.next(&header(false, 1, 6), &sps, 2, false).unwrap(),
-            [6; 2]
-        );
+        assert_eq!(s.next(&header(false, 1, 6), &sps, 2).unwrap(), [6; 2]);
     }
 
     /// [`header`] of a top or bottom field.
@@ -255,13 +222,13 @@ pub(crate) mod tests {
         let mut s = PocState::default();
         // An IDR pair with equal field order counts (8-4, 8-5).
         let h = field(false, true, 0, 0);
-        assert_eq!(s.next(&h, &sps, 3, false).unwrap(), [0; 2]);
+        assert_eq!(s.next(&h, &sps, 3).unwrap(), [0; 2]);
         let h = field(true, false, 0, 0);
-        assert_eq!(s.next(&h, &sps, 3, false).unwrap(), [0; 2]);
+        assert_eq!(s.next(&h, &sps, 3).unwrap(), [0; 2]);
         let h = field(false, false, 1, 4);
-        assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [4; 2]);
+        assert_eq!(s.next(&h, &sps, 2).unwrap(), [4; 2]);
         let h = field(true, false, 1, 5);
-        assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [5; 2]);
+        assert_eq!(s.next(&h, &sps, 2).unwrap(), [5; 2]);
     }
 
     #[test]
@@ -275,17 +242,17 @@ pub(crate) mod tests {
         };
         let mut s = PocState::default();
         let h = field(false, true, 0, 0);
-        assert_eq!(s.next(&h, &sps, 3, false).unwrap(), [0; 2]);
+        assert_eq!(s.next(&h, &sps, 3).unwrap(), [0; 2]);
         let h = field(true, false, 0, 0);
-        assert_eq!(s.next(&h, &sps, 3, false).unwrap(), [3; 2]);
+        assert_eq!(s.next(&h, &sps, 3).unwrap(), [3; 2]);
         // 8-10: expectedPicOrderCnt 10, in a frame both deltas apply.
         let mut h = header(false, 1, 0);
         h.delta_pic_order_cnt = [1, 2];
-        assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [11, 16]);
+        assert_eq!(s.next(&h, &sps, 2).unwrap(), [11, 16]);
         // A field has delta_pic_order_cnt[0] only.
         let mut h = field(true, false, 1, 0);
         h.delta_pic_order_cnt = [1, 0];
-        assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [14; 2]);
+        assert_eq!(s.next(&h, &sps, 2).unwrap(), [14; 2]);
     }
 
     #[test]
@@ -299,7 +266,7 @@ pub(crate) mod tests {
             (true, false, 1, 2),
         ] {
             let h = field(bottom, idr, frame_num, 0);
-            assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [want; 2]);
+            assert_eq!(s.next(&h, &sps, 2).unwrap(), [want; 2]);
         }
     }
 
@@ -308,20 +275,24 @@ pub(crate) mod tests {
         let sps = sps(0);
         for h in [field(false, false, 1, 20), field(true, false, 1, 20)] {
             let mut s = PocState::default();
-            s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
-            assert_eq!(s.next(&h, &sps, 2, true).unwrap(), [20; 2]);
+            s.next(&header(true, 0, 0), &sps, 3).unwrap();
+            let poc = s.next(&h, &sps, 2).unwrap();
+            assert_eq!(poc, [20; 2]);
+            s.reset(poc);
             // prevPicOrderCntLsb 0: 50 - 0 > 32, so PicOrderCntMsb is -64.
             let h = header(false, 1, 50);
-            assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [-14; 2]);
+            assert_eq!(s.next(&h, &sps, 2).unwrap(), [-14; 2]);
         }
         // Bottom field before the top: prevPicOrderCntLsb is TopFieldOrderCnt after the
         // reset, 20 - 14 = 6, so 37 is within half the range of it.
         let mut s = PocState::default();
-        s.next(&header(true, 0, 0), &sps, 3, false).unwrap();
+        s.next(&header(true, 0, 0), &sps, 3).unwrap();
         let mut h = header(false, 1, 20);
         h.delta_pic_order_cnt_bottom = -6;
-        assert_eq!(s.next(&h, &sps, 2, true).unwrap(), [20, 14]);
+        let poc = s.next(&h, &sps, 2).unwrap();
+        assert_eq!(poc, [20, 14]);
+        s.reset(poc);
         let h = header(false, 1, 37);
-        assert_eq!(s.next(&h, &sps, 2, false).unwrap(), [37; 2]);
+        assert_eq!(s.next(&h, &sps, 2).unwrap(), [37; 2]);
     }
 }

@@ -466,8 +466,7 @@ impl Decoder {
             }
             self.dpb.frame_num_gap(h.frame_num, lg, n, &mut self.out)?;
         }
-        // mmco5 is repeated in every slice header of the picture (7.4.3.3).
-        let poc = self.poc.next(h, sps, nal_ref_idc, mmco5(&h.marking))?;
+        let poc = self.poc.next(h, sps, nal_ref_idc)?;
         let (slot, mut frame, woven) = if h.field_pic {
             let (old, rows) = (self.scratch.take(), sps.height_mbs / 2);
             let field = Frame::recycle(old, sps.width_mbs, rows, &self.ledger)?;
@@ -535,6 +534,9 @@ impl Decoder {
                 deblock::deblock_frame(&mut cur.frame, cur.parity != 0);
             }
         }
+        // The DPB applies mmco5 only when it stores the picture; the order counts follow, so
+        // that a picture dropped before that can be sent again.
+        let reset = mmco5(&cur.marking).then_some(cur.poc);
         let mut pic = Decoded {
             slot: cur.slot,
             frame: cur.frame,
@@ -550,14 +552,18 @@ impl Decoder {
             dpb_frames: cur.dpb_frames,
             log2_max_frame_num: cur.log2_max_frame_num,
         };
-        if cur.second {
-            return self.finish_second_field(pic);
+        let stored = if cur.second {
+            self.finish_second_field(pic)
+        } else if let Some(woven) = cur.woven {
+            self.finish_first_field(pic, woven)
+        } else {
+            pic.frame.tag = self.tag.unwrap_or(0);
+            self.dpb.finish_picture(pic, &mut self.out)
+        };
+        if let (Ok(()), Some(poc)) = (&stored, reset) {
+            self.poc.reset(poc);
         }
-        if let Some(woven) = cur.woven {
-            return self.finish_first_field(pic, woven);
-        }
-        pic.frame.tag = self.tag.unwrap_or(0);
-        self.dpb.finish_picture(pic, &mut self.out)
+        stored
     }
 
     /// Weaves the first field `pic` into `woven` and keeps the frame open for the second field.
@@ -930,6 +936,93 @@ mod tests {
         assert!(push_all(&mut dec, &nals).iter().all(|r| r.is_ok()));
         dec.flush().unwrap();
         assert_eq!(drain(&mut dec).len(), 4);
+    }
+
+    /// An mmco5 picture whose output copies fail for `max_alloc` is dropped. Sent again after
+    /// the caller has pulled, it must decode as in a run without the failure: its order count,
+    /// and so its reference lists, must not start from the reset of 8.2.1.
+    #[test]
+    fn an_mmco5_picture_sent_again_after_a_failed_output_decodes_the_same() {
+        // A reference I picture of one I_PCM macroblock.
+        let i_pcm = |frame_num: u32, lsb: u32, luma: u32| {
+            let mut w = BitWriter::default();
+            w.ue(0);
+            w.ue(7); // slice_type: I
+            w.ue(0);
+            w.u(4, frame_num);
+            w.u(6, lsb);
+            w.flag(false); // adaptive_ref_pic_marking_mode_flag
+            w.se(0);
+            w.ue(1);
+            w.ue(25); // mb_type I_PCM
+            w.align();
+            (0..384).for_each(|_| w.u(8, luma));
+            nal_unit(0x41, &w.finish())
+        };
+        // A reference B picture with mmco5, POC 92 (lsb 28 after POC 60): one B_L0_16x16
+        // macroblock of ref_idx 0, the picture before it in output order.
+        let mut b = BitWriter::default();
+        b.ue(0);
+        b.ue(6); // slice_type: B
+        b.ue(0);
+        b.u(4, 3);
+        b.u(6, 28);
+        b.flag(true); // direct_spatial_mv_pred_flag
+        b.flag(false); // num_ref_idx_active_override_flag
+        b.flag(false); // ref_pic_list_modification_flag_l0
+        b.flag(false); // ref_pic_list_modification_flag_l1
+        b.flag(true); // adaptive_ref_pic_marking_mode_flag
+        b.ue(5);
+        b.ue(0);
+        b.se(0);
+        b.ue(1);
+        b.ue(0); // mb_skip_run
+        b.ue(1); // mb_type B_L0_16x16
+        b.ue(0); // ref_idx_l0
+        b.se(0); // mvd_l0
+        b.se(0);
+        b.ue(0); // coded_block_pattern 0
+        let [sps, pps] = param_sets_for(77, (1, 1), false);
+        let samples = [
+            vec![sps, pps, idr(1)],
+            vec![i_pcm(1, 30, 60)],
+            vec![i_pcm(2, 60, 200)],
+            vec![nal_unit(0x41, &b.finish())],
+        ]
+        .map(|nals| sample(4, &nals));
+        // The (tag, first luma sample) of every picture, the failed pushes and the peak bytes.
+        let run = |max_alloc: usize| {
+            let cancel = AtomicBool::new(false);
+            let limits = Limits {
+                max_alloc,
+                ..Limits::default()
+            };
+            let record = avcc(4, &param_sets_for(77, (1, 1), false));
+            let mut dec = Api::with_avcc(&record, &Options::default(), &limits).unwrap();
+            let (mut got, mut failed) = (Vec::new(), Vec::new());
+            for (tag, data) in (0..).zip(&samples) {
+                let mut r = dec.push(data, tag, &cancel);
+                if let Err(e) = r {
+                    failed.push((tag, e));
+                    got.extend(std::iter::from_fn(|| dec.pull()));
+                    r = dec.push(data, tag, &cancel);
+                }
+                assert_eq!(r, Ok(()));
+                got.extend(std::iter::from_fn(|| dec.pull()));
+            }
+            dec.flush().unwrap();
+            got.extend(std::iter::from_fn(|| dec.pull()));
+            let luma = |(tag, p): (u64, Picture)| (tag, p.planes[0].data[0]);
+            let got: Vec<_> = got.into_iter().map(luma).collect();
+            (got, failed, dec.peak_alloc())
+        };
+        let (want, failed, peak) = run(Limits::default().max_alloc);
+        assert_eq!(want, [(0, 128), (1, 60), (2, 200), (3, 200)]);
+        assert_eq!(failed, []);
+        // One byte less: the last of the three output copies of the mmco5 picture fails.
+        let (got, failed, _) = run(peak - 1);
+        assert_eq!(failed, [(3, Error::AllocLimit)]);
+        assert_eq!(got, want);
     }
 
     #[test]
